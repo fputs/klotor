@@ -1,0 +1,374 @@
+namespace klotor
+
+/// Bitmask flags on an Odyssey MDL node's `node_type`.
+pub const MDL_NODE_HEADER: u16 = 0x0001u16
+pub const MDL_NODE_LIGHT: u16 = 0x0002u16
+pub const MDL_NODE_EMITTER: u16 = 0x0004u16
+pub const MDL_NODE_REFERENCE: u16 = 0x0008u16
+pub const MDL_NODE_TRIMESH: u16 = 0x0020u16
+pub const MDL_NODE_SKIN: u16 = 0x0040u16
+pub const MDL_NODE_ANIM: u16 = 0x0080u16
+pub const MDL_NODE_DANGLY: u16 = 0x0100u16
+pub const MDL_NODE_AABB: u16 = 0x0200u16
+pub const MDL_NODE_SABER: u16 = 0x0800u16
+
+/// MDL binary header prefix size; all internal MDL offsets are relative to byte 12.
+priv const MDL_BASE: u64 = 12u64
+
+/// A single renderable sub-mesh extracted from an Odyssey `.mdl` + `.mdx` pair,
+/// with vertices already baked into model-local space (parent node transforms applied).
+pub struct MdlSubMesh {
+    pub node_name: str
+    pub diffuse_tex: str
+    pub lightmap_tex: str
+    pub has_lightmap: bool
+    pub render: bool
+    pub transparency_hint: u32
+    /// Packed 10 floats per vertex: `px, py, pz, nx, ny, nz, u0, v0, u1, v1`.
+    pub vertices: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+/// Parsed Odyssey binary model (`.mdl` + `.mdx`).
+pub struct MdlModel {
+    pub name: str
+    pub supermodel: str
+    pub is_kotor2: bool
+    pub node_count: u32
+    pub bb_min: [f32; 3]
+    pub bb_max: [f32; 3]
+    pub meshes: Vec<MdlSubMesh>
+}
+
+/// Simple 4x4 column-major transform matrix helper for MDL node hierarchy composition.
+priv fn mat4_identity() -> [f32; 16] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+}
+
+priv fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out = mat4_identity()
+    for col in 0u64..4u64 {
+        for row in 0u64..4u64 {
+            let sum = a[0u64 * 4u64 + row] * b[col * 4u64 + 0u64]
+                + a[1u64 * 4u64 + row] * b[col * 4u64 + 1u64]
+                + a[2u64 * 4u64 + row] * b[col * 4u64 + 2u64]
+                + a[3u64 * 4u64 + row] * b[col * 4u64 + 3u64]
+            out[col * 4u64 + row] = sum
+        }
+    }
+    out
+}
+
+/// Build a column-major TRS matrix from position `(px, py, pz)` and quaternion `(qw, qx, qy, qz)`.
+priv fn mat4_from_pos_quat(px: f32, py: f32, pz: f32, qw: f32, qx: f32, qy: f32, qz: f32) -> [f32; 16] {
+    let xx = qx * qx
+    let yy = qy * qy
+    let zz = qz * qz
+    let xy = qx * qy
+    let xz = qx * qz
+    let yz = qy * qz
+    let wx = qw * qx
+    let wy = qw * qy
+    let wz = qw * qz
+
+    [
+        1.0f32 - 2.0f32 * (yy + zz), 2.0f32 * (xy + wz),          2.0f32 * (xz - wy),          0.0f32,
+        2.0f32 * (xy - wz),          1.0f32 - 2.0f32 * (xx + zz), 2.0f32 * (yz + wx),          0.0f32,
+        2.0f32 * (xz + wy),          2.0f32 * (yz - wx),          1.0f32 - 2.0f32 * (xx + yy), 0.0f32,
+        px,                          py,                          pz,                          1.0f32,
+    ]
+}
+
+priv fn transform_point(m: [f32; 16], x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let ox = m[0] * x + m[4] * y + m[8] * z + m[12]
+    let oy = m[1] * x + m[5] * y + m[9] * z + m[13]
+    let oz = m[2] * x + m[6] * y + m[10] * z + m[14]
+    (ox, oy, oz)
+}
+
+priv fn transform_normal(m: [f32; 16], x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let ox = m[0] * x + m[4] * y + m[8] * z
+    let oy = m[1] * x + m[5] * y + m[9] * z
+    let oz = m[2] * x + m[6] * y + m[10] * z
+    let len = std.f32.sqrt(ox * ox + oy * oy + oz * oz)
+    if len > 0.00001f32 {
+        (ox / len, oy / len, oz / len)
+    } else {
+        (0.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+/// Detect whether a binary MDL uses KotOR 2 header layout (340-byte trimesh header)
+/// vs. KotOR 1 (332-byte trimesh header) from `fn_ptr1` in the geometry header,
+/// falling back to `profile`.
+priv fn detect_is_kotor2_mdl(fn_ptr1: u32, profile: GameProfile) -> bool {
+    // Known PC KotOR 2 geometry fn_ptr1 values (Windows/Aspyr: 4285200 / 0x416310, 4284816).
+    // Known PC KotOR 1 geometry fn_ptr1 values: 4273776 / 0x413670, 4273392.
+    if fn_ptr1 == 4285200u32 || fn_ptr1 == 4284816u32 {
+        return true
+    }
+    if fn_ptr1 == 4273776u32 || fn_ptr1 == 4273392u32 {
+        return false
+    }
+    profile == .Kotor2
+}
+
+/// Read the node name table stored in the model header (`name_offsets_array` at `BASE + 184`).
+priv fn read_mdl_node_names(mdl: [u8]) -> Vec<str> fails { FormatError } {
+    let off = read_u32_le_at(mdl, MDL_BASE + 184u64)?.to_u64()
+    let count = read_u32_le_at(mdl, MDL_BASE + 188u64)?.to_u64()
+    let out = Vec.with_capacity<str>(count)
+    if off == 0u64 || count == 0u64 || MDL_BASE + off + count * 4u64 > mdl.len() {
+        return out
+    }
+    for i in 0u64..count {
+        let name_off = read_u32_le_at(mdl, MDL_BASE + off + i * 4u64)?.to_u64()
+        let abs = MDL_BASE + name_off
+        if abs >= mdl.len() {
+            out.push("")
+            continue
+        }
+        let end = abs
+        while end < mdl.len() && mdl[end] != 0u8 {
+            end = end + 1u64
+        }
+        out.push(ascii_lower(std.text.from_utf8_lossy(mdl[abs..end])))
+    }
+    out
+}
+
+priv fn walk_mdl_node(
+    mdl: [u8],
+    mdx: [u8],
+    node_off: u64,
+    parent_mat: [f32; 16],
+    is_kotor2: bool,
+    node_names: [str],
+    depth: u32,
+    mut meshes: Vec<MdlSubMesh>,
+) fails { FormatError } {
+    if depth > 64u32 || node_off == 0u64 {
+        return
+    }
+    let abs = MDL_BASE + node_off
+    if abs + 80u64 > mdl.len() {
+        return
+    }
+
+    let node_type = read_u16_le_at(mdl, abs)?
+    let node_num = read_u16_le_at(mdl, abs + 4u64)?.to_u64()
+    let px = read_f32_le_at(mdl, abs + 16u64)?
+    let py = read_f32_le_at(mdl, abs + 20u64)?
+    let pz = read_f32_le_at(mdl, abs + 24u64)?
+    // Odyssey MDL stores orientation quaternions as (w, x, y, z).
+    let qw = read_f32_le_at(mdl, abs + 28u64)?
+    let qx = read_f32_le_at(mdl, abs + 32u64)?
+    let qy = read_f32_le_at(mdl, abs + 36u64)?
+    let qz = read_f32_le_at(mdl, abs + 40u64)?
+
+    let local_mat = mat4_from_pos_quat(px, py, pz, qw, qx, qy, qz)
+    let world_mat = mat4_mul(parent_mat, local_mat)
+
+    let node_name = if node_num < node_names.len() {
+        node_names[node_num].clone()
+    } else {
+        "node_$node_num"
+    }
+
+    // Parse Trimesh (including Skin/Dangly base geometry, excluding invisible AABB walkmesh nodes).
+    let is_trimesh = (node_type & MDL_NODE_TRIMESH) != 0u16
+    let is_aabb = (node_type & MDL_NODE_AABB) != 0u16
+    let is_saber = (node_type & MDL_NODE_SABER) != 0u16
+    let trimesh_hdr_size: u64 = if is_kotor2 { 340u64 } else { 332u64 }
+
+    if is_trimesh && !is_aabb && !is_saber && abs + 80u64 + trimesh_hdr_size <= mdl.len() {
+        let tm = abs + 80u64
+        let faces_off = read_u32_le_at(mdl, tm + 8u64)?.to_u64()
+        let faces_count = read_u32_le_at(mdl, tm + 12u64)?.to_u64()
+        let transparency_hint = read_u32_le_at(mdl, tm + 84u64)?
+        let diffuse_tex = read_resref_bytes(mdl[tm + 88u64..tm + 120u64])
+        let lightmap_tex = read_resref_bytes(mdl[tm + 120u64..tm + 152u64])
+
+        let mdx_stride = read_u32_le_at(mdl, tm + 252u64)?.to_u64()
+        let mdx_bitmap = read_u32_le_at(mdl, tm + 256u64)?
+        let mdx_pos_off = read_i32_le_at(mdl, tm + 260u64)?
+        let mdx_nrm_off = read_i32_le_at(mdl, tm + 264u64)?
+        let mdx_uv1_off = read_i32_le_at(mdl, tm + 272u64)?
+        let mdx_uv2_off = read_i32_le_at(mdl, tm + 276u64)?
+        let vert_count = read_u16_le_at(mdl, tm + 304u64)?.to_u64()
+        let has_lightmap = mdl[tm + 308u64] != 0u8 && lightmap_tex != "" && lightmap_tex != "null"
+        let render = mdl[tm + 313u64] != 0u8
+
+        // KotOR 2 inserts 8 bytes of dirt/hologram fields after `render` (+313),
+        // shifting `mdx_data_offset` from +324 -> +332 and `mdl_verts_offset` from +328 -> +336.
+        let mdx_data_off_pos = if is_kotor2 { tm + 332u64 } else { tm + 324u64 }
+        let mdl_verts_off_pos = if is_kotor2 { tm + 336u64 } else { tm + 328u64 }
+        let mdx_data_off = read_u32_le_at(mdl, mdx_data_off_pos)?.to_u64()
+        let mdl_verts_off = read_u32_le_at(mdl, mdl_verts_off_pos)?.to_u64()
+
+        if render && vert_count > 0u64 && faces_count > 0u64 {
+            let verts = Vec.with_capacity<f32>(vert_count * 10u64)
+            let use_mdx = mdx_stride > 0u64
+                && mdx_data_off != 0xFFFF_FFFFu64
+                && mdx_data_off + vert_count * mdx_stride <= mdx.len()
+
+            if use_mdx {
+                for vi in 0u64..vert_count {
+                    let vbase = mdx_data_off + vi * mdx_stride
+                    let vx = if (mdx_bitmap & 1u32) != 0u32 && mdx_pos_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_pos_off.to_u64())?
+                    } else { 0.0f32 }
+                    let vy = if (mdx_bitmap & 1u32) != 0u32 && mdx_pos_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_pos_off.to_u64() + 4u64)?
+                    } else { 0.0f32 }
+                    let vz = if (mdx_bitmap & 1u32) != 0u32 && mdx_pos_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_pos_off.to_u64() + 8u64)?
+                    } else { 0.0f32 }
+
+                    let nx = if (mdx_bitmap & 0x20u32) != 0u32 && mdx_nrm_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_nrm_off.to_u64())?
+                    } else { 0.0f32 }
+                    let ny = if (mdx_bitmap & 0x20u32) != 0u32 && mdx_nrm_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_nrm_off.to_u64() + 4u64)?
+                    } else { 0.0f32 }
+                    let nz = if (mdx_bitmap & 0x20u32) != 0u32 && mdx_nrm_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_nrm_off.to_u64() + 8u64)?
+                    } else { 1.0f32 }
+
+                    let u0 = if (mdx_bitmap & 2u32) != 0u32 && mdx_uv1_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_uv1_off.to_u64())?
+                    } else { 0.0f32 }
+                    let v0 = if (mdx_bitmap & 2u32) != 0u32 && mdx_uv1_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_uv1_off.to_u64() + 4u64)?
+                    } else { 0.0f32 }
+
+                    let u1 = if (mdx_bitmap & 4u32) != 0u32 && mdx_uv2_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_uv2_off.to_u64())?
+                    } else { 0.0f32 }
+                    let v1 = if (mdx_bitmap & 4u32) != 0u32 && mdx_uv2_off >= 0i32 {
+                        read_f32_le_at(mdx, vbase + mdx_uv2_off.to_u64() + 4u64)?
+                    } else { 0.0f32 }
+
+                    let tp = transform_point(world_mat, vx, vy, vz)
+                    let tn = transform_normal(world_mat, nx, ny, nz)
+                    verts.push(tp.0)
+                    verts.push(tp.1)
+                    verts.push(tp.2)
+                    verts.push(tn.0)
+                    verts.push(tn.1)
+                    verts.push(tn.2)
+                    verts.push(u0)
+                    verts.push(v0)
+                    verts.push(u1)
+                    verts.push(v1)
+                }
+            } else if mdl_verts_off > 0u64 && MDL_BASE + mdl_verts_off + vert_count * 12u64 <= mdl.len() {
+                for vi in 0u64..vert_count {
+                    let vbase = MDL_BASE + mdl_verts_off + vi * 12u64
+                    let vx = read_f32_le_at(mdl, vbase)?
+                    let vy = read_f32_le_at(mdl, vbase + 4u64)?
+                    let vz = read_f32_le_at(mdl, vbase + 8u64)?
+                    let tp = transform_point(world_mat, vx, vy, vz)
+                    verts.push(tp.0)
+                    verts.push(tp.1)
+                    verts.push(tp.2)
+                    verts.push(0.0f32)
+                    verts.push(0.0f32)
+                    verts.push(1.0f32)
+                    verts.push(0.0f32)
+                    verts.push(0.0f32)
+                    verts.push(0.0f32)
+                    verts.push(0.0f32)
+                }
+            }
+
+            let indices = Vec.with_capacity<u32>(faces_count * 3u64)
+            let faces_abs = MDL_BASE + faces_off
+            if !verts.is_empty() && faces_abs + faces_count * 32u64 <= mdl.len() {
+                for fi in 0u64..faces_count {
+                    let fbase = faces_abs + fi * 32u64
+                    let i0 = read_u16_le_at(mdl, fbase + 26u64)?.to_u32()
+                    let i1 = read_u16_le_at(mdl, fbase + 28u64)?.to_u32()
+                    let i2 = read_u16_le_at(mdl, fbase + 30u64)?.to_u32()
+                    if i0.to_u64() < vert_count && i1.to_u64() < vert_count && i2.to_u64() < vert_count {
+                        indices.push(i0)
+                        indices.push(i1)
+                        indices.push(i2)
+                    }
+                }
+            }
+
+            if !indices.is_empty() {
+                meshes.push(MdlSubMesh {
+                    node_name,
+                    diffuse_tex,
+                    lightmap_tex,
+                    has_lightmap,
+                    render,
+                    transparency_hint,
+                    vertices: move verts,
+                    indices: move indices,
+                })
+            }
+        }
+    }
+
+    // Recurse into child nodes.
+    let children_off = read_u32_le_at(mdl, abs + 44u64)?.to_u64()
+    let children_count = read_u32_le_at(mdl, abs + 48u64)?.to_u64()
+    let ch_abs = MDL_BASE + children_off
+    if children_off > 0u64 && children_count > 0u64 && ch_abs + children_count * 4u64 <= mdl.len() {
+        for ci in 0u64..children_count {
+            let child_off = read_u32_le_at(mdl, ch_abs + ci * 4u64)?.to_u64()
+            walk_mdl_node(mdl, mdx, child_off, world_mat, is_kotor2, node_names, depth + 1u32, mut meshes)?
+        }
+    }
+}
+
+/// Parse an Odyssey binary `.mdl` + `.mdx` model pair.
+pub fn parse_mdl(mdl: [u8], mdx: [u8], profile: GameProfile) -> MdlModel fails { FormatError } {
+    if mdl.len() < MDL_BASE + 196u64 {
+        fail .Truncated
+    }
+    let marker = read_u32_le_at(mdl, 0u64)?
+    if marker != 0u32 {
+        fail .BadMagic
+    }
+
+    let fn_ptr1 = read_u32_le_at(mdl, MDL_BASE)?
+    let is_kotor2 = detect_is_kotor2_mdl(fn_ptr1, profile)
+    let name = read_resref_bytes(mdl[MDL_BASE + 8u64..MDL_BASE + 40u64])
+    let root_node_off = read_u32_le_at(mdl, MDL_BASE + 40u64)?.to_u64()
+    let node_count = read_u32_le_at(mdl, MDL_BASE + 44u64)?
+
+    let bb_min: [f32; 3] = [
+        read_f32_le_at(mdl, MDL_BASE + 104u64)?,
+        read_f32_le_at(mdl, MDL_BASE + 108u64)?,
+        read_f32_le_at(mdl, MDL_BASE + 112u64)?,
+    ]
+    let bb_max: [f32; 3] = [
+        read_f32_le_at(mdl, MDL_BASE + 116u64)?,
+        read_f32_le_at(mdl, MDL_BASE + 120u64)?,
+        read_f32_le_at(mdl, MDL_BASE + 124u64)?,
+    ]
+    let supermodel = read_resref_bytes(mdl[MDL_BASE + 136u64..MDL_BASE + 168u64])
+    let node_names = read_mdl_node_names(mdl)?
+
+    let meshes = Vec.new<MdlSubMesh>()
+    walk_mdl_node(mdl, mdx, root_node_off, mat4_identity(), is_kotor2, node_names.view_of(), 0u32, mut meshes)?
+
+    MdlModel {
+        name,
+        supermodel,
+        is_kotor2,
+        node_count,
+        bb_min,
+        bb_max,
+        meshes,
+    }
+}

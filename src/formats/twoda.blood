@@ -1,0 +1,123 @@
+namespace klotor
+
+/// Parsed binary `2DA V2.b` table (e.g. `placeables.2da`, `genericdoors.2da`).
+pub struct TwoDaTable {
+    pub columns: Vec<str>
+    pub row_labels: Vec<str>
+    pub cells: Vec<str>
+}
+
+/// Look up column index case-insensitively.
+pub fn TwoDaTable.column_index(t: TwoDaTable, name: str) -> Option<u64> {
+    let needle = ascii_lower(name)
+    for i in 0u64..t.columns.len() {
+        if t.columns[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Read cell value at `(row, col_name)`, returning `.None` if out of bounds or empty/`"****"`.
+pub fn TwoDaTable.cell(t: TwoDaTable, row: u64, col_name: str) -> Option<str> {
+    let .Some(col_idx) = t.column_index(col_name) else {
+        return .None
+    }
+    let cols = t.columns.len()
+    if row >= t.row_labels.len() || cols == 0u64 {
+        return .None
+    }
+    let idx = row * cols + col_idx
+    if idx >= t.cells.len() {
+        return .None
+    }
+    let val = t.cells[idx].clone()
+    if val == "" || val == "****" {
+        return .None
+    }
+    .Some(val)
+}
+
+/// Parse an Odyssey binary `2DA V2.b` table.
+pub fn parse_2da(data: [u8]) -> TwoDaTable fails { FormatError } {
+    if data.len() < 13u64 {
+        fail .Truncated
+    }
+    if !match_magic4(data, 0u64, b"2DA ") {
+        fail .BadMagic
+    }
+    if !match_magic4(data, 4u64, b"V2.b") || data[8] != 10u8 {
+        fail .BadVersion
+    }
+
+    // Column names: tab-separated ASCII terminated by NUL byte.
+    let pos: u64 = 9u64
+    let columns = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let found_nul = false
+    while pos < data.len() {
+        let b = data[pos]
+        pos = pos + 1u64
+        if b == 0u8 {
+            if cur.len() > 0u64 {
+                columns.push(ascii_lower(cur.to_str() ?? ""))
+                cur.clear()
+            }
+            found_nul = true
+            break
+        } else if b == 9u8 {
+            columns.push(ascii_lower(cur.to_str() ?? ""))
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !found_nul {
+        fail .Truncated
+    }
+
+    let row_count = read_u32_le_at(data, pos)?.to_u64()
+    pos = pos + 4u64
+
+    // Row labels: `row_count` tab-terminated strings.
+    let row_labels = Vec.with_capacity<str>(row_count)
+    for _r in 0u64..row_count {
+        cur.clear()
+        while pos < data.len() {
+            let b = data[pos]
+            pos = pos + 1u64
+            if b == 9u8 {
+                break
+            }
+            cur.push_byte(b)
+        }
+        row_labels.push(cur.to_str() ?? "")
+    }
+
+    let col_count = columns.len()
+    let cell_count = row_count * col_count
+    let offsets_bytes = cell_count * 2u64
+    if pos + offsets_bytes + 2u64 > data.len() {
+        fail .Truncated
+    }
+    let offsets_start = pos
+    pos = pos + offsets_bytes
+    let _data_size = read_u16_le_at(data, pos)?
+    let blob_start = pos + 2u64
+
+    let cells = Vec.with_capacity<str>(cell_count)
+    for i in 0u64..cell_count {
+        let rel = read_u16_le_at(data, offsets_start + i * 2u64)?.to_u64()
+        let start = blob_start + rel
+        if start > data.len() {
+            fail .InvalidOffset
+        }
+        let end = start
+        while end < data.len() && data[end] != 0u8 {
+            end = end + 1u64
+        }
+        cells.push(std.text.from_utf8_lossy(data[start..end]))
+    }
+
+    TwoDaTable { columns, row_labels, cells }
+}

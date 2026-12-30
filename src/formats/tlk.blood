@@ -1,0 +1,68 @@
+namespace klotor
+
+/// One entry in a `TLK V3.0` string table.
+pub struct TlkEntry {
+    pub flags: u32
+    pub sound_resref: str
+    pub text: str
+}
+
+/// Parsed `TLK V3.0` table (`dialog.tlk`).
+pub struct TlkTable {
+    pub language_id: u32
+    pub entries: Vec<TlkEntry>
+}
+
+/// Parse a `TLK V3.0` binary string table.
+pub fn parse_tlk(data: [u8]) -> TlkTable fails { FormatError } {
+    if data.len() < 20u64 {
+        fail .Truncated
+    }
+    if !match_magic4(data, 0u64, b"TLK ") {
+        fail .BadMagic
+    }
+    if !match_magic4(data, 4u64, b"V3.0") {
+        fail .BadVersion
+    }
+
+    let language_id = read_u32_le_at(data, 8u64)?
+    let count = read_u32_le_at(data, 12u64)?.to_u64()
+    let text_base = read_u32_le_at(data, 16u64)?.to_u64()
+
+    if 20u64 + count * 40u64 > data.len() || text_base > data.len() {
+        fail .InvalidOffset
+    }
+
+    let entries = Vec.with_capacity<TlkEntry>(count)
+    for i in 0u64..count {
+        let off = 20u64 + i * 40u64
+        let flags = read_u32_le_at(data, off)?
+        let sound_resref = read_resref_bytes(data[off + 4u64..off + 20u64])
+        let str_off = read_u32_le_at(data, off + 28u64)?.to_u64()
+        let str_len = read_u32_le_at(data, off + 32u64)?.to_u64()
+        let text = if (flags & 1u32) != 0u32 && str_len > 0u64 {
+            let abs = text_base + str_off
+            if abs + str_len > data.len() {
+                fail .InvalidOffset
+            }
+            std.text.from_utf8_lossy(data[abs..abs + str_len])
+        } else {
+            ""
+        }
+        entries.push(TlkEntry { flags, sound_resref, text })
+    }
+
+    TlkTable { language_id, entries }
+}
+
+/// Look up a StrRef in a parsed `TlkTable`. Returns `.None` for sentinel `0xFFFFFFFF` or OOB.
+pub fn TlkTable.get_text(t: TlkTable, strref: u32) -> Option<str> {
+    if strref == 0xFFFF_FFFFu32 {
+        return .None
+    }
+    let idx = strref.to_u64()
+    if idx >= t.entries.len() {
+        return .None
+    }
+    .Some(t.entries[idx].text.clone())
+}

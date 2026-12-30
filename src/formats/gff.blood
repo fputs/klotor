@@ -1,0 +1,381 @@
+namespace klotor
+
+/// Localized string entry inside a GFF `CExoLocString`.
+pub struct GffLocSubString {
+    pub lang_id: u32
+    pub text: str
+}
+
+/// Value of a field in an Aurora `GFF V3.2` struct.
+pub enum GffValue {
+    Byte(u8)
+    Char(i8)
+    Word(u16)
+    Short(i16)
+    DWord(u32)
+    Int(i32)
+    DWord64(u64)
+    Int64(i64)
+    Float(f32)
+    Double(f64)
+    ExoString(str)
+    ResRef(str)
+    LocString { strref: u32, substrings: Vec<GffLocSubString> }
+    Void(Vec<u8>)
+    StructRef(u32)
+    List(Vec<u32>)
+    Orientation { x: f32, y: f32, z: f32, w: f32 }
+    Vector { x: f32, y: f32, z: f32 }
+}
+
+/// Named field inside a `GffStruct`.
+pub struct GffField {
+    pub label: str
+    pub value: GffValue
+}
+
+/// Struct node in a parsed `GffDoc`.
+pub struct GffStruct {
+    pub type_id: u32
+    pub fields: Vec<GffField>
+}
+
+/// Parsed `GFF V3.2` document (`.are`, `.git`, `.ifo`, `.utp`, `.utd`, `.utc`, `.dlg`, `.gui`, etc.).
+pub struct GffDoc {
+    pub file_type: str
+    pub structs: Vec<GffStruct>
+}
+
+/// Look up a field by exact label inside a `GffStruct`.
+pub fn GffStruct.find_field(s: GffStruct, label: str) -> Option<u64> {
+    for i in 0u64..s.fields.len() {
+        if s.fields[i].label == label {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Helper: read a `ResRef` or `ExoString` field from struct `struct_idx`.
+pub fn GffDoc.get_str(doc: GffDoc, struct_idx: u32, label: str) -> Option<str> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return .None
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return .None
+    }
+    match doc.structs[idx].fields[fi].value {
+        .ResRef(s) => .Some(s.clone())
+        .ExoString(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// Helper: read a `Float` field from struct `struct_idx`.
+pub fn GffDoc.get_f32(doc: GffDoc, struct_idx: u32, label: str) -> Option<f32> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return .None
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return .None
+    }
+    match doc.structs[idx].fields[fi].value {
+        .Float(v) => .Some(v)
+        .Double(v) => .Some(v.to_f32())
+        _ => .None
+    }
+}
+
+/// Helper: read an unsigned integer field (`Byte`/`Word`/`DWord`/`Int`) as `u32`.
+pub fn GffDoc.get_u32(doc: GffDoc, struct_idx: u32, label: str) -> Option<u32> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return .None
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return .None
+    }
+    match doc.structs[idx].fields[fi].value {
+        .Byte(v) => .Some(v.to_u32())
+        .Word(v) => .Some(v.to_u32())
+        .DWord(v) => .Some(v)
+        .Int(v) => if v >= 0i32 { .Some(v.to_u32()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Helper: read a `List` of child struct indices from struct `struct_idx`.
+pub fn GffDoc.get_list(doc: GffDoc, struct_idx: u32, label: str) -> Vec<u32> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return []
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return []
+    }
+    match doc.structs[idx].fields[fi].value {
+        .List(items) => items.clone()
+        _ => []
+    }
+}
+
+/// Helper: read a `LocString`'s `strref` and first inline substring (if any).
+pub fn GffDoc.get_loc_strref(doc: GffDoc, struct_idx: u32, label: str) -> Option<u32> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return .None
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return .None
+    }
+    match doc.structs[idx].fields[fi].value {
+        .LocString { strref, .. } => .Some(strref)
+        _ => .None
+    }
+}
+
+priv fn decode_gff_field(
+    data: [u8],
+    field_type: u32,
+    data_or_off: u32,
+    field_data_off: u64,
+    field_data_len: u64,
+    list_idx_off: u64,
+    list_idx_len: u64,
+) -> GffValue fails { FormatError } {
+    match field_type {
+        0u32 => .Byte((data_or_off & 0xFFu32).to_u8())
+        1u32 => .Char((data_or_off & 0xFFu32).to_i8())
+        2u32 => .Word((data_or_off & 0xFFFFu32).to_u16())
+        3u32 => .Short((data_or_off & 0xFFFFu32).to_i16())
+        4u32 => .DWord(data_or_off)
+        5u32 => .Int(data_or_off.to_i32())
+        6u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 8u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            .DWord64(read_u64_le_at(data, field_data_off + rel)?)
+        }
+        7u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 8u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            .Int64(read_u64_le_at(data, field_data_off + rel)?.to_i64())
+        }
+        8u32 => .Float(std.f32.from_bits(data_or_off))
+        9u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 8u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            .Double(read_f64_le_at(data, field_data_off + rel)?)
+        }
+        10u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 4u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            let abs = field_data_off + rel
+            let slen = read_u32_le_at(data, abs)?.to_u64()
+            if rel + 4u64 + slen > field_data_len {
+                fail .InvalidOffset
+            }
+            .ExoString(std.text.from_utf8_lossy(data[abs + 4u64..abs + 4u64 + slen]))
+        }
+        11u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 1u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            let abs = field_data_off + rel
+            let slen = data[abs].to_u64()
+            if rel + 1u64 + slen > field_data_len {
+                fail .InvalidOffset
+            }
+            .ResRef(read_resref_bytes(data[abs + 1u64..abs + 1u64 + slen]))
+        }
+        12u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 12u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            let abs = field_data_off + rel
+            let total_size = read_u32_le_at(data, abs)?.to_u64()
+            if rel + 4u64 + total_size > field_data_len {
+                fail .InvalidOffset
+            }
+            let strref = read_u32_le_at(data, abs + 4u64)?
+            let sub_count = read_u32_le_at(data, abs + 8u64)?.to_u64()
+            let cur = abs + 12u64
+            let end_limit = abs + 4u64 + total_size
+            let subs = Vec.with_capacity<GffLocSubString>(sub_count)
+            for _s in 0u64..sub_count {
+                if cur + 8u64 > end_limit {
+                    fail .InvalidOffset
+                }
+                let lang_id = read_u32_le_at(data, cur)?
+                let slen = read_u32_le_at(data, cur + 4u64)?.to_u64()
+                cur = cur + 8u64
+                if cur + slen > end_limit {
+                    fail .InvalidOffset
+                }
+                let text = std.text.from_utf8_lossy(data[cur..cur + slen])
+                cur = cur + slen
+                subs.push(GffLocSubString { lang_id, text })
+            }
+            .LocString { strref, substrings: subs }
+        }
+        13u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 4u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            let abs = field_data_off + rel
+            let vlen = read_u32_le_at(data, abs)?.to_u64()
+            if rel + 4u64 + vlen > field_data_len {
+                fail .InvalidOffset
+            }
+            let bytes = std.bytes.Bytes.with_capacity(vlen)
+            bytes.push_bytes(data[abs + 4u64..abs + 4u64 + vlen])
+            .Void(std.bytes.Bytes.into_vec(move bytes))
+        }
+        14u32 => .StructRef(data_or_off)
+        15u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 4u64 > list_idx_len {
+                fail .InvalidOffset
+            }
+            let abs = list_idx_off + rel
+            let count = read_u32_le_at(data, abs)?.to_u64()
+            if rel + 4u64 + count * 4u64 > list_idx_len {
+                fail .InvalidOffset
+            }
+            let items = Vec.with_capacity<u32>(count)
+            for j in 0u64..count {
+                items.push(read_u32_le_at(data, abs + 4u64 + j * 4u64)?)
+            }
+            .List(items)
+        }
+        16u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 16u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            let abs = field_data_off + rel
+            let w = read_f32_le_at(data, abs)?
+            let x = read_f32_le_at(data, abs + 4u64)?
+            let y = read_f32_le_at(data, abs + 8u64)?
+            let z = read_f32_le_at(data, abs + 12u64)?
+            .Orientation { x, y, z, w }
+        }
+        17u32 => {
+            let rel = data_or_off.to_u64()
+            if rel + 12u64 > field_data_len {
+                fail .InvalidOffset
+            }
+            let abs = field_data_off + rel
+            let x = read_f32_le_at(data, abs)?
+            let y = read_f32_le_at(data, abs + 4u64)?
+            let z = read_f32_le_at(data, abs + 8u64)?
+            .Vector { x, y, z }
+        }
+        _ => fail .UnsupportedField
+    }
+}
+
+/// Parse an Aurora `GFF V3.2` binary document.
+pub fn parse_gff(data: [u8]) -> GffDoc fails { FormatError } {
+    if data.len() < 56u64 {
+        fail .Truncated
+    }
+    if !match_magic4(data, 4u64, b"V3.2") {
+        fail .BadVersion
+    }
+
+    let file_type = std.text.from_utf8_lossy(data[0u64..4u64])
+    let struct_off = read_u32_le_at(data, 8u64)?.to_u64()
+    let struct_count = read_u32_le_at(data, 12u64)?.to_u64()
+    let field_off = read_u32_le_at(data, 16u64)?.to_u64()
+    let field_count = read_u32_le_at(data, 20u64)?.to_u64()
+    let label_off = read_u32_le_at(data, 24u64)?.to_u64()
+    let label_count = read_u32_le_at(data, 28u64)?.to_u64()
+    let field_data_off = read_u32_le_at(data, 32u64)?.to_u64()
+    let field_data_len = read_u32_le_at(data, 36u64)?.to_u64()
+    let field_idx_off = read_u32_le_at(data, 40u64)?.to_u64()
+    let field_idx_len = read_u32_le_at(data, 44u64)?.to_u64()
+    let list_idx_off = read_u32_le_at(data, 48u64)?.to_u64()
+    let list_idx_len = read_u32_le_at(data, 52u64)?.to_u64()
+
+    if struct_off + struct_count * 12u64 > data.len()
+        || field_off + field_count * 12u64 > data.len()
+        || label_off + label_count * 16u64 > data.len()
+        || field_data_off + field_data_len > data.len()
+        || field_idx_off + field_idx_len > data.len()
+        || list_idx_off + list_idx_len > data.len()
+    {
+        fail .InvalidOffset
+    }
+
+    let labels = Vec.with_capacity<str>(label_count)
+    for i in 0u64..label_count {
+        let off = label_off + i * 16u64
+        // Preserve original case of GFF field labels (e.g. `TemplateResRef`, `XPosition`).
+        let end = off
+        let lim = off + 16u64
+        while end < lim && data[end] != 0u8 {
+            end = end + 1u64
+        }
+        labels.push(std.text.from_utf8_lossy(data[off..end]))
+    }
+
+    let structs = Vec.with_capacity<GffStruct>(struct_count)
+    for s_idx in 0u64..struct_count {
+        let s_off = struct_off + s_idx * 12u64
+        let type_id = read_u32_le_at(data, s_off)?
+        let data_or_idx = read_u32_le_at(data, s_off + 4u64)?.to_u64()
+        let f_count = read_u32_le_at(data, s_off + 8u64)?.to_u64()
+        let fields = Vec.with_capacity<GffField>(f_count)
+
+        if f_count == 1u64 {
+            if data_or_idx >= field_count {
+                fail .InvalidOffset
+            }
+            let f_off = field_off + data_or_idx * 12u64
+            let f_type = read_u32_le_at(data, f_off)?
+            let lbl_idx = read_u32_le_at(data, f_off + 4u64)?.to_u64()
+            let f_val = read_u32_le_at(data, f_off + 8u64)?
+            if lbl_idx >= label_count {
+                fail .InvalidOffset
+            }
+            let val = decode_gff_field(data, f_type, f_val, field_data_off, field_data_len, list_idx_off, list_idx_len)?
+            fields.push(GffField { label: labels[lbl_idx].clone(), value: move val })
+        } else if f_count > 1u64 {
+            if data_or_idx + f_count * 4u64 > field_idx_len {
+                fail .InvalidOffset
+            }
+            for j in 0u64..f_count {
+                let fi = read_u32_le_at(data, field_idx_off + data_or_idx + j * 4u64)?.to_u64()
+                if fi >= field_count {
+                    fail .InvalidOffset
+                }
+                let f_off = field_off + fi * 12u64
+                let f_type = read_u32_le_at(data, f_off)?
+                let lbl_idx = read_u32_le_at(data, f_off + 4u64)?.to_u64()
+                let f_val = read_u32_le_at(data, f_off + 8u64)?
+                if lbl_idx >= label_count {
+                    fail .InvalidOffset
+                }
+                let val = decode_gff_field(data, f_type, f_val, field_data_off, field_data_len, list_idx_off, list_idx_len)?
+                fields.push(GffField { label: labels[lbl_idx].clone(), value: move val })
+            }
+        }
+
+        structs.push(GffStruct { type_id, fields })
+    }
+
+    GffDoc { file_type, structs }
+}

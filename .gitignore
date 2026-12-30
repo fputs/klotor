@@ -1,0 +1,14 @@
+# Build outputs
+/klotor
+/target/
+/.blood/
+
+# Generated shaders & visual verification captures
+/shaders/*.spv
+*.ppm
+*.png
+
+# Editor & OS clutter
+.DS_Store
+*.swp
+*~

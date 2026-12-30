@@ -1,0 +1,449 @@
+namespace klotor
+
+/// Decoded RGBA8 texture with embedded TXI material hints.
+pub struct DecodedTexture {
+    pub width: u32
+    pub height: u32
+    pub encoding: u8
+    pub alpha_test: f32
+    pub blending_additive: bool
+    pub blending_punchthrough: bool
+    pub has_envmap: bool
+    pub is_decal: bool
+    pub txi_text: str
+    pub rgba: Vec<u8>
+}
+
+priv fn rgb565_to_r(c: u16) -> u8 {
+    let v = ((c >> 11u16) & 31u16).to_u32()
+    ((v * 255u32 + 15u32) / 31u32).to_u8()
+}
+
+priv fn rgb565_to_g(c: u16) -> u8 {
+    let v = ((c >> 5u16) & 63u16).to_u32()
+    ((v * 255u32 + 31u32) / 63u32).to_u8()
+}
+
+priv fn rgb565_to_b(c: u16) -> u8 {
+    let v = (c & 31u16).to_u32()
+    ((v * 255u32 + 15u32) / 31u32).to_u8()
+}
+
+priv fn decode_dxt1_block(
+    block: [u8],
+    bx: u32,
+    by: u32,
+    w: u32,
+    h: u32,
+    four_color_always: bool,
+    mut rgba: [u8],
+) fails { FormatError } {
+    let c0 = read_u16_le_at(block, 0u64)?
+    let c1 = read_u16_le_at(block, 2u64)?
+    let bits = read_u32_le_at(block, 4u64)?
+
+    let r0 = rgb565_to_r(c0).to_u32()
+    let g0 = rgb565_to_g(c0).to_u32()
+    let b0 = rgb565_to_b(c0).to_u32()
+    let r1 = rgb565_to_r(c1).to_u32()
+    let g1 = rgb565_to_g(c1).to_u32()
+    let b1 = rgb565_to_b(c1).to_u32()
+
+    let r2: u32 = 0u32
+    let g2: u32 = 0u32
+    let b2: u32 = 0u32
+    let r3: u32 = 0u32
+    let g3: u32 = 0u32
+    let b3: u32 = 0u32
+    let a3: u8 = 255u8
+
+    if four_color_always || c0 > c1 {
+        r2 = (2u32 * r0 + r1 + 1u32) / 3u32
+        g2 = (2u32 * g0 + g1 + 1u32) / 3u32
+        b2 = (2u32 * b0 + b1 + 1u32) / 3u32
+        r3 = (r0 + 2u32 * r1 + 1u32) / 3u32
+        g3 = (g0 + 2u32 * g1 + 1u32) / 3u32
+        b3 = (b0 + 2u32 * b1 + 1u32) / 3u32
+    } else {
+        r2 = (r0 + r1) / 2u32
+        g2 = (g0 + g1) / 2u32
+        b2 = (b0 + b1) / 2u32
+        r3 = 0u32
+        g3 = 0u32
+        b3 = 0u32
+        a3 = 0u8
+    }
+
+    for py in 0u32..4u32 {
+        let y = by * 4u32 + py
+        if y >= h {
+            continue
+        }
+        for px in 0u32..4u32 {
+            let x = bx * 4u32 + px
+            if x >= w {
+                continue
+            }
+            let shift = (py * 4u32 + px) * 2u32
+            let code = (bits >> shift) & 3u32
+            let dst = ((y * w + x) * 4u32).to_u64()
+            match code {
+                0u32 => {
+                    rgba[dst] = r0.to_u8()
+                    rgba[dst + 1u64] = g0.to_u8()
+                    rgba[dst + 2u64] = b0.to_u8()
+                    rgba[dst + 3u64] = 255u8
+                }
+                1u32 => {
+                    rgba[dst] = r1.to_u8()
+                    rgba[dst + 1u64] = g1.to_u8()
+                    rgba[dst + 2u64] = b1.to_u8()
+                    rgba[dst + 3u64] = 255u8
+                }
+                2u32 => {
+                    rgba[dst] = r2.to_u8()
+                    rgba[dst + 1u64] = g2.to_u8()
+                    rgba[dst + 2u64] = b2.to_u8()
+                    rgba[dst + 3u64] = 255u8
+                }
+                _ => {
+                    rgba[dst] = r3.to_u8()
+                    rgba[dst + 1u64] = g3.to_u8()
+                    rgba[dst + 2u64] = b3.to_u8()
+                    rgba[dst + 3u64] = a3
+                }
+            }
+        }
+    }
+}
+
+priv fn decode_dxt5_alpha(
+    block: [u8],
+    bx: u32,
+    by: u32,
+    w: u32,
+    h: u32,
+    mut rgba: [u8],
+) {
+    let a0 = block[0].to_u32()
+    let a1 = block[1].to_u32()
+    let lut: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    lut[0] = a0.to_u8()
+    lut[1] = a1.to_u8()
+    if a0 > a1 {
+        lut[2] = ((6u32 * a0 + 1u32 * a1) / 7u32).to_u8()
+        lut[3] = ((5u32 * a0 + 2u32 * a1) / 7u32).to_u8()
+        lut[4] = ((4u32 * a0 + 3u32 * a1) / 7u32).to_u8()
+        lut[5] = ((3u32 * a0 + 4u32 * a1) / 7u32).to_u8()
+        lut[6] = ((2u32 * a0 + 5u32 * a1) / 7u32).to_u8()
+        lut[7] = ((1u32 * a0 + 6u32 * a1) / 7u32).to_u8()
+    } else {
+        lut[2] = ((4u32 * a0 + 1u32 * a1) / 5u32).to_u8()
+        lut[3] = ((3u32 * a0 + 2u32 * a1) / 5u32).to_u8()
+        lut[4] = ((2u32 * a0 + 3u32 * a1) / 5u32).to_u8()
+        lut[5] = ((1u32 * a0 + 4u32 * a1) / 5u32).to_u8()
+        lut[6] = 0u8
+        lut[7] = 255u8
+    }
+
+    // 48-bit little-endian alpha index bitfield at block[2..8].
+    let lo = block[2].to_u64()
+        | (block[3].to_u64() << 8u64)
+        | (block[4].to_u64() << 16u64)
+        | (block[5].to_u64() << 24u64)
+        | (block[6].to_u64() << 32u64)
+        | (block[7].to_u64() << 40u64)
+
+    for py in 0u32..4u32 {
+        let y = by * 4u32 + py
+        if y >= h {
+            continue
+        }
+        for px in 0u32..4u32 {
+            let x = bx * 4u32 + px
+            if x >= w {
+                continue
+            }
+            let shift = (py * 4u32 + px).to_u64() * 3u64
+            let idx = (lo >> shift) & 7u64
+            let dst = ((y * w + x) * 4u32).to_u64()
+            rgba[dst + 3u64] = lut[idx]
+        }
+    }
+}
+
+priv fn mip_byte_size(w: u32, h: u32, encoding: u8, compressed: bool) -> u64 {
+    let ww = if w == 0u32 { 1u32 } else { w }
+    let hh = if h == 0u32 { 1u32 } else { h }
+    if compressed {
+        let bw = ((ww + 3u32) / 4u32).to_u64()
+        let bh = ((hh + 3u32) / 4u32).to_u64()
+        let block_bytes = if encoding == 2u8 { 8u64 } else { 16u64 }
+        bw * bh * block_bytes
+    } else {
+        let bpp: u64 = match encoding {
+            1u8 => 1u64
+            2u8 => 3u64
+            4u8 => 4u64
+            12u8 => 4u64
+            _ => 4u64
+        }
+        ww.to_u64() * hh.to_u64() * bpp
+    }
+}
+
+priv fn txi_contains_word(txi: str, needle: str) -> bool {
+    let low = ascii_lower(txi)
+    let raw = std.bytes.of_str(low)
+    let pat = std.bytes.of_str(needle)
+    std.bytes.find(raw, 0u64, raw.len(), pat) < raw.len()
+}
+
+/// Parse an Odyssey `.tpc` texture into RGBA8 (mip 0) + trailing TXI metadata.
+pub fn parse_tpc(data: [u8]) -> DecodedTexture fails { FormatError } {
+    if data.len() < 128u64 {
+        fail .Truncated
+    }
+    let data_size = read_u32_le_at(data, 0u64)?
+    let alpha_test = read_f32_le_at(data, 4u64)?
+    let raw_w = read_u16_le_at(data, 8u64)?.to_u32()
+    let raw_h = read_u16_le_at(data, 10u64)?.to_u32()
+    let encoding = data[12]
+    let mip_count_raw = data[13]
+    let mip_count = if mip_count_raw == 0u8 { 1u8 } else { mip_count_raw }
+
+    if raw_w == 0u32 || raw_h == 0u32 {
+        fail .InvalidOffset
+    }
+
+    // Cubemaps pack 6 square faces vertically (height == 6 * width). Decode face 0 for 2D preview.
+    let is_cube = raw_h == raw_w * 6u32
+    let face_count: u32 = if is_cube { 6u32 } else { 1u32 }
+    let w = raw_w
+    let h = if is_cube { raw_w } else { raw_h }
+    let compressed = data_size > 0u32 && (encoding == 2u8 || encoding == 4u8)
+
+    let mip0_size = mip_byte_size(w, h, encoding, compressed)
+    if 128u64 + mip0_size > data.len() {
+        fail .Truncated
+    }
+
+    let pixel_bytes = w.to_u64() * h.to_u64() * 4u64
+    let out = std.bytes.Bytes.zeroed(pixel_bytes)
+    let pix = data[128u64..128u64 + mip0_size]
+
+    if compressed {
+        let bw = (w + 3u32) / 4u32
+        let bh = (h + 3u32) / 4u32
+        if encoding == 2u8 {
+            // DXT1
+            for by in 0u32..bh {
+                for bx in 0u32..bw {
+                    let b_off = ((by * bw + bx) * 8u32).to_u64()
+                    decode_dxt1_block(
+                        pix[b_off..b_off + 8u64],
+                        bx, by, w, h, false,
+                        mut out.slice_mut(0u64, pixel_bytes),
+                    )?
+                }
+            }
+        } else {
+            // DXT5
+            for by in 0u32..bh {
+                for bx in 0u32..bw {
+                    let b_off = ((by * bw + bx) * 16u32).to_u64()
+                    decode_dxt1_block(
+                        pix[b_off + 8u64..b_off + 16u64],
+                        bx, by, w, h, true,
+                        mut out.slice_mut(0u64, pixel_bytes),
+                    )?
+                    decode_dxt5_alpha(
+                        pix[b_off..b_off + 8u64],
+                        bx, by, w, h,
+                        mut out.slice_mut(0u64, pixel_bytes),
+                    )
+                }
+            }
+        }
+    } else {
+        let rgba = out.slice_mut(0u64, pixel_bytes)
+        let count = w.to_u64() * h.to_u64()
+        match encoding {
+            1u8 => {
+                for i in 0u64..count {
+                    let v = pix[i]
+                    let d = i * 4u64
+                    rgba[d] = v
+                    rgba[d + 1u64] = v
+                    rgba[d + 2u64] = v
+                    rgba[d + 3u64] = 255u8
+                }
+            }
+            2u8 => {
+                for i in 0u64..count {
+                    let s = i * 3u64
+                    let d = i * 4u64
+                    rgba[d] = pix[s]
+                    rgba[d + 1u64] = pix[s + 1u64]
+                    rgba[d + 2u64] = pix[s + 2u64]
+                    rgba[d + 3u64] = 255u8
+                }
+            }
+            4u8 => {
+                for i in 0u64..count {
+                    let d = i * 4u64
+                    rgba[d] = pix[d]
+                    rgba[d + 1u64] = pix[d + 1u64]
+                    rgba[d + 2u64] = pix[d + 2u64]
+                    rgba[d + 3u64] = pix[d + 3u64]
+                }
+            }
+            12u8 => {
+                for i in 0u64..count {
+                    let d = i * 4u64
+                    rgba[d] = pix[d + 2u64]
+                    rgba[d + 1u64] = pix[d + 1u64]
+                    rgba[d + 2u64] = pix[d]
+                    rgba[d + 3u64] = pix[d + 3u64]
+                }
+            }
+            _ => fail .UnsupportedField
+        }
+    }
+
+    // Compute total pixel payload bytes across all faces & mipmaps to locate trailing TXI text.
+    let face_bytes: u64 = 0u64
+    let mw = w
+    let mh = h
+    for _m in 0u8..mip_count {
+        face_bytes = face_bytes + mip_byte_size(mw, mh, encoding, compressed)
+        mw = if mw > 1u32 { mw >> 1u32 } else { 1u32 }
+        mh = if mh > 1u32 { mh >> 1u32 } else { 1u32 }
+    }
+    let txi_off = 128u64 + face_bytes * face_count.to_u64()
+    let txi_text = if txi_off < data.len() {
+        std.text.from_utf8_lossy(data[txi_off..data.len()])
+    } else {
+        ""
+    }
+    let blending_additive = txi_contains_word(txi_text, "additive")
+    let blending_punchthrough = txi_contains_word(txi_text, "punchthrough")
+    let has_envmap = txi_contains_word(txi_text, "envmaptexture") || txi_contains_word(txi_text, "bumpmaptexture")
+    let is_decal = txi_contains_word(txi_text, "decal")
+
+    DecodedTexture {
+        width: w,
+        height: h,
+        encoding,
+        alpha_test,
+        blending_additive,
+        blending_punchthrough,
+        has_envmap,
+        is_decal,
+        txi_text,
+        rgba: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
+/// Parse an uncompressed or RLE 24/32-bit `.tga` override texture into RGBA8.
+pub fn parse_tga(data: [u8]) -> DecodedTexture fails { FormatError } {
+    if data.len() < 18u64 {
+        fail .Truncated
+    }
+    let id_len = data[0].to_u64()
+    let img_type = data[2]
+    let w = read_u16_le_at(data, 12u64)?.to_u32()
+    let h = read_u16_le_at(data, 14u64)?.to_u32()
+    let bpp = data[16]
+    let desc = data[17]
+    let top_origin = (desc & 32u8) != 0u8
+    if w == 0u32 || h == 0u32 || (bpp != 24u8 && bpp != 32u8) {
+        fail .UnsupportedField
+    }
+    let bytes_pp = (bpp / 8u8).to_u64()
+    let src_off = 18u64 + id_len
+    let count = w.to_u64() * h.to_u64()
+    let pixel_bytes = count * 4u64
+    let out = std.bytes.Bytes.zeroed(pixel_bytes)
+    let rgba = out.slice_mut(0u64, pixel_bytes)
+
+    if img_type == 2u8 {
+        if src_off + count * bytes_pp > data.len() {
+            fail .Truncated
+        }
+        for i in 0u64..count {
+            let s = src_off + i * bytes_pp
+            let row = i / w.to_u64()
+            let col = i % w.to_u64()
+            let dst_row = if top_origin { row } else { h.to_u64() - 1u64 - row }
+            let d = (dst_row * w.to_u64() + col) * 4u64
+            rgba[d] = data[s + 2u64]
+            rgba[d + 1u64] = data[s + 1u64]
+            rgba[d + 2u64] = data[s]
+            rgba[d + 3u64] = if bytes_pp == 4u64 { data[s + 3u64] } else { 255u8 }
+        }
+    } else if img_type == 10u8 {
+        let p = src_off
+        let written: u64 = 0u64
+        while written < count && p < data.len() {
+            let hdr = data[p]
+            p = p + 1u64
+            let run = (hdr & 127u8).to_u64() + 1u64
+            if (hdr & 128u8) != 0u8 {
+                if p + bytes_pp > data.len() {
+                    fail .Truncated
+                }
+                let b = data[p]
+                let g = data[p + 1u64]
+                let r = data[p + 2u64]
+                let a = if bytes_pp == 4u64 { data[p + 3u64] } else { 255u8 }
+                p = p + bytes_pp
+                for _k in 0u64..run {
+                    if written >= count {
+                        break
+                    }
+                    let row = written / w.to_u64()
+                    let col = written % w.to_u64()
+                    let dst_row = if top_origin { row } else { h.to_u64() - 1u64 - row }
+                    let d = (dst_row * w.to_u64() + col) * 4u64
+                    rgba[d] = r
+                    rgba[d + 1u64] = g
+                    rgba[d + 2u64] = b
+                    rgba[d + 3u64] = a
+                    written = written + 1u64
+                }
+            } else {
+                for _k in 0u64..run {
+                    if written >= count || p + bytes_pp > data.len() {
+                        break
+                    }
+                    let row = written / w.to_u64()
+                    let col = written % w.to_u64()
+                    let dst_row = if top_origin { row } else { h.to_u64() - 1u64 - row }
+                    let d = (dst_row * w.to_u64() + col) * 4u64
+                    rgba[d] = data[p + 2u64]
+                    rgba[d + 1u64] = data[p + 1u64]
+                    rgba[d + 2u64] = data[p]
+                    rgba[d + 3u64] = if bytes_pp == 4u64 { data[p + 3u64] } else { 255u8 }
+                    p = p + bytes_pp
+                    written = written + 1u64
+                }
+            }
+        }
+    } else {
+        fail .UnsupportedField
+    }
+
+    DecodedTexture {
+        width: w,
+        height: h,
+        encoding: 4u8,
+        alpha_test: 0.0f32,
+        blending_additive: false,
+        blending_punchthrough: false,
+        has_envmap: false,
+        is_decal: false,
+        txi_text: "",
+        rgba: std.bytes.Bytes.into_vec(move out),
+    }
+}

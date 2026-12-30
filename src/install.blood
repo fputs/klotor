@@ -1,0 +1,220 @@
+namespace klotor
+
+/// Detected KotOR 2 installation layout.
+@derive(Copy, Eq, Show)
+pub enum InstallEdition {
+    AspyrLinuxSteam
+    ClassicOrWindows
+}
+
+/// Discovered mod overlay directory (e.g. Steam Workshop TSLRCM `485537937`).
+pub struct ModLayerInfo {
+    pub name: str
+    pub path: str
+    pub has_dialog_tlk: bool
+    pub has_modules: bool
+    pub has_override: bool
+}
+
+/// Result of verifying a user-owned KotOR 2 installation (read-only).
+pub struct VerifiedInstall {
+    pub profile: GameProfile
+    pub edition: InstallEdition
+    pub root_dir: str
+    pub data_dir: str
+    pub chitin_key_path: str
+    pub dialog_tlk_path: str
+    pub mods: Vec<ModLayerInfo>
+}
+
+/// Error returned if a KotOR 2 installation cannot be found or fails ownership checks.
+pub enum InstallError {
+    NotFound(str)
+    MissingRequiredFile(str)
+}
+
+/// Case-insensitive lookup for a single child entry inside `dir`.
+pub fn find_child_ci(dir: str, target_lower: str) -> Option<str> needs { std.sys.Fs } {
+    let direct = std.path.join(dir, target_lower)
+    let ok_direct = try { std.sys.Fs.exists(direct)? } catch { std.sys.IoError { .. } => false }
+    if ok_direct {
+        return .Some(direct)
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    for e in entries {
+        if ascii_lower(e.name) == target_lower {
+            return .Some(std.path.join(dir, e.name))
+        }
+    }
+    .None
+}
+
+/// Case-insensitive resolution of a relative slash-separated path (e.g. `data/2da.bif`) under `base`.
+pub fn resolve_rel_ci(base: str, rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.bytes.of_str(rel_path)
+    let cur_dir = base.clone()
+    let seg = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 47u8 || b == 92u8 {
+            if seg.len() > 0u64 {
+                let part = ascii_lower(seg.to_str() ?? "")
+                seg.clear()
+                let .Some(next) = find_child_ci(cur_dir, part) else {
+                    return .None
+                }
+                cur_dir = next
+            }
+        } else {
+            seg.push_byte(b)
+        }
+    }
+    if seg.len() > 0u64 {
+        let part = ascii_lower(seg.to_str() ?? "")
+        let .Some(next) = find_child_ci(cur_dir, part) else {
+            return .None
+        }
+        cur_dir = next
+    }
+    .Some(cur_dir)
+}
+
+/// Probe default Steam install locations for KotOR 2 when `--game` is omitted.
+pub fn discover_default_game_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let env_dir = std.sys.Env.var("KLOTOR_KOTOR2_DIR")
+    if env_dir is .Some(p) {
+        if p != "" {
+            return .Some(p)
+        }
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        return .None
+    }
+    let candidates: Vec<str> = [
+        std.path.join(home, ".local/share/Steam/steamapps/common/Knights of the Old Republic II"),
+        std.path.join(home, ".steam/steam/steamapps/common/Knights of the Old Republic II"),
+    ]
+    for c in candidates {
+        let ok = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Inspect a mod overlay directory (such as Steam Workshop `485537937` for TSLRCM).
+pub fn inspect_mod_dir(name: str, dir: str) -> Option<ModLayerInfo> needs { std.sys.Fs } {
+    let ok = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        return .None
+    }
+    let has_dialog_tlk = find_child_ci(dir, "dialog.tlk").is_some()
+    let has_modules = find_child_ci(dir, "modules").is_some()
+    let has_override = find_child_ci(dir, "override").is_some()
+    .Some(ModLayerInfo {
+        name: name.clone(),
+        path: dir.clone(),
+        has_dialog_tlk,
+        has_modules,
+        has_override,
+    })
+}
+
+/// Auto-detect Steam Workshop TSLRCM (`485537937`) sibling to a Steam KotOR 2 install.
+pub fn discover_workshop_tslrcm(root_dir: str) -> Option<ModLayerInfo> needs { std.sys.Env, std.sys.Fs } {
+    let env_mod = std.sys.Env.var("KLOTOR_TSLRCM_DIR")
+    if env_mod is .Some(p) {
+        if p != "" {
+            return inspect_mod_dir("TSLRCM (env)", p)
+        }
+    }
+    // Check `<steamapps>/workshop/content/208580/485537937` relative to `<steamapps>/common/Knights of the Old Republic II`.
+    let maybe_steamapps: Option<str> = try {
+        let common = std.path.parent(root_dir)?
+        Option.Some(std.path.parent(common)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    if maybe_steamapps is .Some(steamapps) {
+        let ws = std.path.join(steamapps, "workshop/content/208580/485537937")
+        let info = inspect_mod_dir("TSLRCM (Workshop 485537937)", ws)
+        if info.is_some() {
+            return info
+        }
+    }
+    .None
+}
+
+/// Verify ownership & structural integrity of a user-owned KotOR 2 installation.
+pub fn verify_kotor2_install(game_arg: str, explicit_mod: str) -> VerifiedInstall needs {
+    std.sys.Env,
+    std.sys.Fs,
+} fails { InstallError } {
+    let chosen_root = if game_arg != "" {
+        game_arg.clone()
+    } else {
+        let .Some(found) = discover_default_game_dir() else {
+            fail .NotFound("No KotOR 2 directory specified or found in default Steam paths (pass --game <path>)")
+        }
+        found
+    }
+
+    let root_ok = try { std.sys.Fs.exists(chosen_root)? } catch { std.sys.IoError { .. } => false }
+    if !root_ok {
+        fail .NotFound("KotOR 2 path does not exist: $chosen_root")
+    }
+
+    // Aspyr Linux/macOS stores assets under `steamassets/`; Windows/GOG puts `chitin.key` at root.
+    let (edition, data_dir) = if find_child_ci(chosen_root, "steamassets") is .Some(sa) {
+        (InstallEdition.AspyrLinuxSteam, sa)
+    } else {
+        (InstallEdition.ClassicOrWindows, chosen_root.clone())
+    }
+
+    let .Some(chitin_key_path) = find_child_ci(data_dir, "chitin.key") else {
+        fail .MissingRequiredFile("chitin.key not found in $data_dir")
+    }
+    let .Some(dialog_tlk_path) = find_child_ci(data_dir, "dialog.tlk") else {
+        fail .MissingRequiredFile("dialog.tlk not found in $data_dir")
+    }
+
+    // Verify essential KotOR 2 ownership markers exist without copying or mutating any files.
+    let required: Vec<str> = [
+        "data/2da.bif",
+        "data/models.bif",
+        "data/lightmaps.bif",
+        "modules/101per.rim",
+        "texturepacks/swpc_tex_tpa.erf",
+    ]
+    for req in required {
+        if resolve_rel_ci(data_dir, req).is_none() {
+            fail .MissingRequiredFile("Required KotOR 2 asset missing: $req (under $data_dir)")
+        }
+    }
+
+    let mods = Vec.new<ModLayerInfo>()
+    if explicit_mod != "" {
+        let .Some(m) = inspect_mod_dir("User Mod", explicit_mod) else {
+            fail .NotFound("Mod directory not found: $explicit_mod")
+        }
+        mods.push(move m)
+    } else {
+        if discover_workshop_tslrcm(chosen_root) is .Some(tsl) {
+            mods.push(move tsl)
+        }
+    }
+
+    VerifiedInstall {
+        profile: .Kotor2,
+        edition,
+        root_dir: chosen_root,
+        data_dir,
+        chitin_key_path,
+        dialog_tlk_path,
+        mods,
+    }
+}

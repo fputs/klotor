@@ -1,0 +1,122 @@
+namespace klotor
+
+/// A single resource record indexed inside an ERF, MOD, SAV, or RIM container.
+pub struct ArchiveEntry {
+    pub resref: str
+    pub res_type: u16
+    pub offset: u32
+    pub size: u32
+}
+
+/// Parsed ERF/MOD/SAV header offsets so huge texturepack ERFs can be indexed
+/// via two small random-access reads instead of reading hundreds of megabytes.
+@derive(Copy, Eq, Show)
+pub struct ErfHeader {
+    pub entry_count: u32
+    pub key_list_offset: u32
+    pub res_list_offset: u32
+}
+
+/// Parsed RIM header offsets.
+@derive(Copy, Eq, Show)
+pub struct RimHeader {
+    pub entry_count: u32
+    pub res_list_offset: u32
+}
+
+/// Parse the 160-byte ERF/MOD/SAV header.
+pub fn parse_erf_header(header: [u8]) -> ErfHeader fails { FormatError } {
+    if header.len() < 32u64 {
+        fail .Truncated
+    }
+    let valid_magic = match_magic4(header, 0u64, b"ERF ")
+        || match_magic4(header, 0u64, b"MOD ")
+        || match_magic4(header, 0u64, b"SAV ")
+        || match_magic4(header, 0u64, b"HAK ")
+    if !valid_magic {
+        fail .BadMagic
+    }
+    if !match_magic4(header, 4u64, b"V1.0") {
+        fail .BadVersion
+    }
+    let entry_count = read_u32_le_at(header, 16u64)?
+    let key_list_offset = read_u32_le_at(header, 24u64)?
+    let res_list_offset = read_u32_le_at(header, 28u64)?
+    ErfHeader { entry_count, key_list_offset, res_list_offset }
+}
+
+/// Parse ERF/MOD/SAV key + resource tables (`entry_count * 24` and `entry_count * 8` bytes).
+pub fn parse_erf_tables(key_bytes: [u8], res_bytes: [u8], entry_count: u32) -> Vec<ArchiveEntry> fails { FormatError } {
+    let n = entry_count.to_u64()
+    if key_bytes.len() < n * 24u64 || res_bytes.len() < n * 8u64 {
+        fail .Truncated
+    }
+    let out = Vec.with_capacity<ArchiveEntry>(n)
+    for i in 0u64..n {
+        let k_off = i * 24u64
+        let r_off = i * 8u64
+        let resref = read_resref_bytes(key_bytes[k_off..k_off + 16u64])
+        let res_type = read_u16_le_at(key_bytes, k_off + 20u64)?
+        let offset = read_u32_le_at(res_bytes, r_off)?
+        let size = read_u32_le_at(res_bytes, r_off + 4u64)?
+        out.push(ArchiveEntry { resref, res_type, offset, size })
+    }
+    out
+}
+
+/// Parse an entire in-memory ERF/MOD/SAV archive index.
+priv fn parse_erf_index(data: [u8]) -> Vec<ArchiveEntry> fails { FormatError } {
+    let hdr = parse_erf_header(data)?
+    let n = hdr.entry_count.to_u64()
+    let k_off = hdr.key_list_offset.to_u64()
+    let r_off = hdr.res_list_offset.to_u64()
+    if k_off + n * 24u64 > data.len() || r_off + n * 8u64 > data.len() {
+        fail .InvalidOffset
+    }
+    parse_erf_tables(data[k_off..k_off + n * 24u64], data[r_off..r_off + n * 8u64], hdr.entry_count)?
+}
+
+/// Parse the 120-byte RIM header.
+pub fn parse_rim_header(header: [u8]) -> RimHeader fails { FormatError } {
+    if header.len() < 20u64 {
+        fail .Truncated
+    }
+    if !match_magic4(header, 0u64, b"RIM ") {
+        fail .BadMagic
+    }
+    if !match_magic4(header, 4u64, b"V1.0") {
+        fail .BadVersion
+    }
+    let entry_count = read_u32_le_at(header, 12u64)?
+    let res_list_offset = read_u32_le_at(header, 16u64)?
+    RimHeader { entry_count, res_list_offset }
+}
+
+/// Parse RIM resource table (`entry_count * 32` bytes).
+pub fn parse_rim_table(table_bytes: [u8], entry_count: u32) -> Vec<ArchiveEntry> fails { FormatError } {
+    let n = entry_count.to_u64()
+    if table_bytes.len() < n * 32u64 {
+        fail .Truncated
+    }
+    let out = Vec.with_capacity<ArchiveEntry>(n)
+    for i in 0u64..n {
+        let off = i * 32u64
+        let resref = read_resref_bytes(table_bytes[off..off + 16u64])
+        let res_type = read_u16_le_at(table_bytes, off + 16u64)?
+        let offset = read_u32_le_at(table_bytes, off + 24u64)?
+        let size = read_u32_le_at(table_bytes, off + 28u64)?
+        out.push(ArchiveEntry { resref, res_type, offset, size })
+    }
+    out
+}
+
+/// Parse an entire in-memory RIM archive index.
+priv fn parse_rim_index(data: [u8]) -> Vec<ArchiveEntry> fails { FormatError } {
+    let hdr = parse_rim_header(data)?
+    let n = hdr.entry_count.to_u64()
+    let r_off = hdr.res_list_offset.to_u64()
+    if r_off + n * 32u64 > data.len() {
+        fail .InvalidOffset
+    }
+    parse_rim_table(data[r_off..r_off + n * 32u64], hdr.entry_count)?
+}

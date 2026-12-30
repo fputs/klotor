@@ -1,0 +1,284 @@
+namespace klotor
+
+@derive(cli.Command)
+@cli.Command(
+    name: "klotor",
+    version: "0.1.0",
+    about: "KlotOR — clean-room Odyssey Engine reimplementation for KotOR 2 in Blood",
+)
+pub enum Cli {
+    /// Verify a KotOR 2 installation and report detected mods and VFS layers
+    Verify {
+        /// Path to KotOR 2 root or steamassets directory
+        @cli.Command(short: "g", long: "game", default: "")
+        game: str
+
+        /// Optional mod directory (e.g. Steam Workshop 485537937 for TSLRCM)
+        @cli.Command(short: "m", long: "mod", default: "")
+        mod_dir: str
+
+        /// Module to test-mount during verification (default: 101per)
+        @cli.Command(long: "module", default: "101per")
+        module_name: str
+    }
+
+    /// Inspect a resource through the layered VFS
+    Inspect {
+        /// Resource name (e.g. 101per.are, 101per.lyt, placeables.2da, dialog.tlk)
+        @cli.Command(positional: true)
+        resource: str
+
+        /// Active module name (e.g. 101per)
+        @cli.Command(long: "module", default: "101per")
+        module_name: str
+
+        /// Path to KotOR 2 root or steamassets directory
+        @cli.Command(short: "g", long: "game", default: "")
+        game: str
+
+        /// Optional mod directory (e.g. TSLRCM)
+        @cli.Command(short: "m", long: "mod", default: "")
+        mod_dir: str
+    }
+
+    /// View a KotOR 2 module in 3D via SDL3 SDL_GPU
+    View {
+        /// Module name to load (default: 101per — Peragus Administration Level)
+        @cli.Command(long: "module", default: "101per")
+        module_name: str
+
+        /// Path to KotOR 2 root or steamassets directory
+        @cli.Command(short: "g", long: "game", default: "")
+        game: str
+
+        /// Optional mod directory (e.g. TSLRCM)
+        @cli.Command(short: "m", long: "mod", default: "")
+        mod_dir: str
+
+        /// Render headlessly and write a deterministic RGB24 PPM screenshot
+        @cli.Command(long: "screenshot", default: "")
+        screenshot: str
+
+        /// Number of frames to render before taking screenshot
+        @cli.Command(long: "frames", default: "3")
+        frames: str
+    }
+}
+
+priv struct InspectSpec {
+    resource: str
+    module_name: str
+    game: str
+    mod_dir: str
+}
+
+priv fn cmd_verify(game: str, mod_dir: str, module_name: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+} fails { std.sys.IoError, InstallError, FormatError } {
+    let install = verify_kotor2_install(game, mod_dir)?
+    let vfs = mount_vfs(install, module_name)?
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("KlotOR Ownership & VFS Verification: OK\n")
+    out.push_str("  Profile:    ${install.profile}\n")
+    out.push_str("  Edition:    ${install.edition}\n")
+    out.push_str("  Game Root:  ${install.root_dir}\n")
+    out.push_str("  Data Root:  ${install.data_dir}\n")
+    out.push_str("  dialog.tlk: ${vfs.active_dialog_tlk_layer}\n")
+    out.push_str("  Mods (${install.mods.len()}):\n")
+    for m in install.mods {
+        out.push_str("    - ${m.name} (${m.path}) [tlk=${m.has_dialog_tlk}, modules=${m.has_modules}, override=${m.has_override}]\n")
+    }
+    out.push_str("  Mounted VFS Layers (${vfs.layers.len()}):\n")
+    for l in vfs.layers {
+        out.push_str("    - [${l.kind}] ${l.name}: ${l.entry_count} resources\n")
+    }
+    out.push_str("  Total unique indexed resources: ${vfs.index.len()}\n")
+
+    // Check provenance of key module resources to demonstrate TSLRCM override.
+    let probes: Vec<str> = [
+        "${module_name}.are",
+        "${module_name}.git",
+        "${module_name}.lyt",
+        "${module_name}.vis",
+        "placeables.2da",
+    ]
+    out.push_str("  Sample provenance:\n")
+    for p in probes {
+        let prov = vfs.provenance(p) ?? "(missing)"
+        out.push_str("    - $p -> $prov\n")
+    }
+
+    // Verify active dialog.tlk parses cleanly.
+    let tlk_bytes = std.sys.Fs.read(vfs.active_dialog_tlk)?
+    let tlk = parse_tlk(tlk_bytes)?
+    out.push_str("  Parsed dialog.tlk: ${tlk.entries.len()} string entries (lang=${tlk.language_id})\n")
+
+    std.sys.Stdio.write_out(out.view_of())?
+    0u8
+}
+
+priv fn cmd_inspect(spec: InspectSpec) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+} fails { std.sys.IoError, InstallError, FormatError } {
+    let install = verify_kotor2_install(spec.game, spec.mod_dir)?
+    let vfs = mount_vfs(install, spec.module_name)?
+    let low = ascii_lower(spec.resource)
+
+    if low == "dialog.tlk" {
+        let tlk_bytes = std.sys.Fs.read(vfs.active_dialog_tlk)?
+        let tlk = parse_tlk(tlk_bytes)?
+        let s0 = tlk.get_text(0u32) ?? ""
+        std.sys.Stdio.write_out("dialog.tlk (${vfs.active_dialog_tlk_layer}): ${tlk.entries.len()} entries; entry[0]=\"$s0\"\n")?
+        return 0u8
+    }
+
+    let prov = vfs.provenance(low) ?? ""
+    let .Some(data) = vfs.read_resource(low)? else {
+        std.sys.Stdio.eprintln("klotor: resource not found in VFS: $low")
+        return 1u8
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let raw_low = std.bytes.of_str(low)
+    let dot = std.bytes.find_byte(raw_low, 0u64, raw_low.len(), 46u8)
+    let ext_id = if dot + 1u64 < raw_low.len() {
+        ext_to_res_type(std.text.from_utf8_lossy(raw_low[dot + 1u64..raw_low.len()])) ?? 0u16
+    } else {
+        0u16
+    }
+    out.push_str("Resource: $low (type=$ext_id, ${data.len()} bytes)\n")
+    out.push_str("Source:   $prov\n")
+
+    if low.ends_with(".lyt") {
+        let lyt = parse_lyt(data)
+        out.push_str("LYT: ${lyt.rooms.len()} rooms, ${lyt.door_hooks.len()} doorhooks\n")
+        for r in lyt.rooms {
+            out.push_str("  room ${r.model} @ (${r.x}, ${r.y}, ${r.z})\n")
+        }
+    } else if low.ends_with(".vis") {
+        let vis = parse_vis(data)
+        out.push_str("VIS: ${vis.entries.len()} room visibility lists\n")
+        for e in vis.entries {
+            out.push_str("  ${e.room}: sees ${e.visible_rooms.len()} rooms\n")
+        }
+    } else if low.ends_with(".2da") {
+        let tbl = parse_2da(data)?
+        out.push_str("2DA: ${tbl.row_labels.len()} rows x ${tbl.columns.len()} cols\n")
+        out.push_str("  columns:")
+        for c in tbl.columns {
+            out.push_str(" $c")
+        }
+        out.push_str("\n")
+    } else if low.ends_with(".are") || low.ends_with(".git") || low.ends_with(".ifo") || low.ends_with(".utp") || low.ends_with(".utd") || low.ends_with(".utc") || low.ends_with(".dlg") || low.ends_with(".gui") {
+        let gff = parse_gff(data)?
+        out.push_str("GFF (${gff.file_type}): ${gff.structs.len()} structs\n")
+        if !gff.structs.is_empty() {
+            out.push_str("  root fields (${gff.structs[0].fields.len()}):\n")
+            for f in gff.structs[0].fields {
+                out.push_str("    - ${f.label}\n")
+            }
+        }
+    } else if low.ends_with(".tpc") {
+        let tex = parse_tpc(data)?
+        out.push_str("TPC: ${tex.width}x${tex.height} enc=${tex.encoding} alpha_test=${tex.alpha_test} rgba=${tex.rgba.len()}B additive=${tex.blending_additive} punch=${tex.blending_punchthrough}\n")
+        if tex.txi_text != "" {
+            out.push_str("  TXI: ${tex.txi_text}\n")
+        }
+    } else if low.ends_with(".tga") {
+        let tex = parse_tga(data)?
+        out.push_str("TGA: ${tex.width}x${tex.height} rgba=${tex.rgba.len()}B\n")
+    } else if low.ends_with(".wok") || low.ends_with(".pwk") || low.ends_with(".dwk") {
+        let wok = parse_wok(data)?
+        let walkable: u64 = 0u64
+        for f in wok.faces {
+            if wok_material_is_walkable(f.material) {
+                walkable = walkable + 1u64
+            }
+        }
+        out.push_str("WOK: type=${wok.walkmesh_type} verts=${wok.vertices.len() / 3u64} faces=${wok.faces.len()} (walkable=$walkable) aabb=${wok.aabb_count}\n")
+    } else if low.ends_with(".mdl") {
+        let base_len = low.len() - 4u64
+        let stem = std.text.from_utf8_lossy(std.bytes.of_str(low)[0u64..base_len])
+        let mdx = vfs.read_resource("${stem}.mdx")? ?? []
+        let model = parse_mdl(data, mdx, vfs.profile)?
+        out.push_str("MDL: name=${model.name} k2=${model.is_kotor2} nodes=${model.node_count} meshes=${model.meshes.len()} mdx=${mdx.len()}B\n")
+        for m in model.meshes {
+            let vcnt = m.vertices.len() / 10u64
+            let tcnt = m.indices.len() / 3u64
+            out.push_str("  mesh ${m.node_name}: verts=$vcnt tris=$tcnt diff=${m.diffuse_tex} lm=${m.lightmap_tex} (has_lm=${m.has_lightmap})\n")
+        }
+    } else {
+        out.push_str("Raw resource loaded successfully.\n")
+    }
+
+    std.sys.Stdio.write_out(out.view_of())?
+    0u8
+}
+
+priv fn run_cli(move args: Cli) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    GpuHostSys,
+} fails { std.sys.IoError, InstallError, FormatError } {
+    match args {
+        .Verify { game, mod_dir, module_name } => cmd_verify(game, mod_dir, module_name)?
+        .Inspect { resource, module_name, game, mod_dir } => cmd_inspect(InspectSpec { resource, module_name, game, mod_dir })?
+        .View { module_name, game, mod_dir, screenshot, frames } => {
+            let install = verify_kotor2_install(game, mod_dir)?
+            let vfs = mount_vfs(install, module_name)?
+            run_module_viewer(vfs, module_name, screenshot, frames)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        GpuHostSys,
+    } {
+        try {
+            cli.run_as<Cli>("klotor", "0.1.0") { args =>
+                run_cli(move args)?
+            }
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("klotor: I/O error on $path: $kind")
+                1u8
+            }
+            InstallError.NotFound(msg) => {
+                std.sys.Stdio.eprintln("klotor: $msg")
+                1u8
+            }
+            InstallError.MissingRequiredFile(msg) => {
+                std.sys.Stdio.eprintln("klotor: $msg")
+                1u8
+            }
+            FormatError.Truncated => {
+                std.sys.Stdio.eprintln("klotor: format error: truncated file")
+                1u8
+            }
+            FormatError.BadMagic => {
+                std.sys.Stdio.eprintln("klotor: format error: bad magic")
+                1u8
+            }
+            FormatError.BadVersion => {
+                std.sys.Stdio.eprintln("klotor: format error: unsupported version")
+                1u8
+            }
+            FormatError.InvalidOffset => {
+                std.sys.Stdio.eprintln("klotor: format error: invalid offset")
+                1u8
+            }
+            FormatError.UnsupportedField => {
+                std.sys.Stdio.eprintln("klotor: format error: unsupported field")
+                1u8
+            }
+        }
+    }
+}

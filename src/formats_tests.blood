@@ -1,0 +1,307 @@
+namespace klotor
+
+priv fn push_fixed_ascii(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..width {
+        if i < raw.len() {
+            out.push_byte(raw[i])
+        } else {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+test "profile: resref normalization and type lookup" {
+    assert ascii_lower("101PER_LM1") == "101per_lm1"
+    assert read_resref_bytes(b"Per_Tr02\0\0\0\0\0\0\0\0") == "per_tr02"
+    assert res_type_ext(RES_MDL) == "mdl"
+    assert res_type_ext(RES_TPC) == "tpc"
+    assert ext_to_res_type("WOK") == .Some(RES_WOK)
+    assert res_key("101PER", RES_ARE) == "101per.are"
+}
+
+test "key_bif: parse synthetic KEY and BIF tables" {
+    // Build a synthetic KEY V1 with 1 BIF ("data\2da.bif") and 1 resource ("placeables.2da").
+    let key = std.bytes.Bytes.new()
+    key.push_bytes(b"KEY V1  ")
+    key.push_u32_le(1u32)  // bif_count
+    key.push_u32_le(1u32)  // key_count
+    key.push_u32_le(64u32) // file_table_offset
+    key.push_u32_le(96u32) // key_table_offset
+    // Pad header to 64 bytes
+    while key.len() < 64u64 { key.push_byte(0u8) }
+
+    // File table entry (12 bytes) at offset 64; filename string at offset 76 ("data\2da.bif\0" = 13 bytes)
+    key.push_u32_le(1024u32) // file_size
+    key.push_u32_le(76u32)   // filename_offset
+    key.push_u16_le(13u16)   // filename_size
+    key.push_u16_le(1u16)    // drives
+    key.push_bytes(b"data\\2da.bif\0")
+    while key.len() < 96u64 { key.push_byte(0u8) }
+
+    // Key entry (22 bytes) at offset 96: bif_index=0, fixed_index=0
+    push_fixed_ascii(mut key, "PLACEABLES", 16u64)
+    key.push_u16_le(RES_2DA)
+    key.push_u32_le(0u32)
+
+    let parsed_key = parse_key(key.view_of())?
+    assert parsed_key.bifs.len() == 1u64
+    assert parsed_key.bifs[0].filename == "data/2da.bif"
+    assert parsed_key.resources.len() == 1u64
+    assert parsed_key.resources[0].resref == "placeables"
+    assert parsed_key.resources[0].res_type == RES_2DA
+    assert parsed_key.resources[0].bif_index == 0u32
+    assert parsed_key.resources[0].fixed_index == 0u32
+
+    // Build a synthetic BIFF V1 with 1 variable resource at offset 36, size 4
+    let bif = std.bytes.Bytes.new()
+    bif.push_bytes(b"BIFFV1  ")
+    bif.push_u32_le(1u32)  // var_count
+    bif.push_u32_le(0u32)  // fix_count
+    bif.push_u32_le(20u32) // var_table_offset
+    bif.push_u32_le(0u32)  // id
+    bif.push_u32_le(36u32) // offset
+    bif.push_u32_le(4u32)  // size
+    bif.push_u32_le(RES_2DA.to_u32())
+    bif.push_bytes(b"TEST")
+
+    let parsed_bif = parse_bif_index(bif.view_of())?
+    assert parsed_bif.entries.len() == 1u64
+    assert parsed_bif.entries[0].offset == 36u32
+    assert parsed_bif.entries[0].size == 4u32
+}
+
+test "erf_rim: parse synthetic MOD and RIM containers" {
+    // Synthetic MOD V1.0 with 1 entry ("101per.are")
+    let mod_buf = std.bytes.Bytes.new()
+    mod_buf.push_bytes(b"MOD V1.0")
+    mod_buf.push_u32_le(0u32)   // lang_count
+    mod_buf.push_u32_le(0u32)   // loc_str_size
+    mod_buf.push_u32_le(1u32)   // entry_count
+    mod_buf.push_u32_le(160u32) // loc_str_off
+    mod_buf.push_u32_le(160u32) // key_list_off
+    mod_buf.push_u32_le(184u32) // res_list_off
+    while mod_buf.len() < 160u64 { mod_buf.push_byte(0u8) }
+    push_fixed_ascii(mut mod_buf, "101PER", 16u64)
+    mod_buf.push_u32_le(0u32)
+    mod_buf.push_u16_le(RES_ARE)
+    mod_buf.push_u16_le(0u16)
+    mod_buf.push_u32_le(192u32) // offset
+    mod_buf.push_u32_le(5u32)   // size
+    mod_buf.push_bytes(b"HELLO")
+
+    let erf_entries = parse_erf_index(mod_buf.view_of())?
+    assert erf_entries.len() == 1u64
+    assert erf_entries[0].resref == "101per"
+    assert erf_entries[0].res_type == RES_ARE
+    assert erf_entries[0].offset == 192u32
+    assert erf_entries[0].size == 5u32
+
+    // Synthetic RIM V1.0 with 1 entry ("101per.git")
+    let rim_buf = std.bytes.Bytes.new()
+    rim_buf.push_bytes(b"RIM V1.0")
+    rim_buf.push_u32_le(0u32)
+    rim_buf.push_u32_le(1u32)   // entry_count
+    rim_buf.push_u32_le(120u32) // res_list_off
+    while rim_buf.len() < 120u64 { rim_buf.push_byte(0u8) }
+    push_fixed_ascii(mut rim_buf, "101per", 16u64)
+    rim_buf.push_u16_le(RES_GIT)
+    rim_buf.push_u16_le(0u16)
+    rim_buf.push_u32_le(0u32)
+    rim_buf.push_u32_le(152u32)
+    rim_buf.push_u32_le(4u32)
+    rim_buf.push_bytes(b"DATA")
+
+    let rim_entries = parse_rim_index(rim_buf.view_of())?
+    assert rim_entries.len() == 1u64
+    assert rim_entries[0].resref == "101per"
+    assert rim_entries[0].res_type == RES_GIT
+    assert rim_entries[0].size == 4u32
+}
+
+test "tlk: parse synthetic TLK V3.0" {
+    let tlk = std.bytes.Bytes.new()
+    tlk.push_bytes(b"TLK V3.0")
+    tlk.push_u32_le(0u32)  // lang_id
+    tlk.push_u32_le(2u32)  // count
+    tlk.push_u32_le(100u32) // text_base = 20 + 2*40
+    // Entry 0: flags=1 (text present), offset=0, size=7 ("Peragus")
+    tlk.push_u32_le(1u32)
+    push_fixed_ascii(mut tlk, "vo_kreia", 16u64)
+    tlk.push_u32_le(0u32)
+    tlk.push_u32_le(0u32)
+    tlk.push_u32_le(0u32)
+    tlk.push_u32_le(7u32)
+    tlk.push_u32_le(0u32)
+    // Entry 1: flags=0 (empty)
+    for _i in 0u64..40u64 { tlk.push_byte(0u8) }
+    tlk.push_bytes(b"Peragus")
+
+    let parsed = parse_tlk(tlk.view_of())?
+    assert parsed.entries.len() == 2u64
+    assert parsed.get_text(0u32) == .Some("Peragus")
+    assert parsed.entries[0].sound_resref == "vo_kreia"
+    assert parsed.get_text(1u32) == .Some("")
+    assert parsed.get_text(0xFFFF_FFFFu32) == .None
+}
+
+test "2da: parse synthetic 2DA V2.b table" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(b"2DA V2.b\n")
+    buf.push_bytes(b"Label\tModelName\t\0")
+    buf.push_u32_le(2u32) // row_count
+    buf.push_bytes(b"0\t1\t")
+    // Blob: "kolto\0plc_kolto\0****\0"
+    // offsets: "kolto"=0, "plc_kolto"=6, "****"=16
+    buf.push_u16_le(0u16)
+    buf.push_u16_le(6u16)
+    buf.push_u16_le(0u16)
+    buf.push_u16_le(16u16)
+    buf.push_u16_le(21u16) // data_size
+    buf.push_bytes(b"kolto\0plc_kolto\0****\0")
+
+    let tbl = parse_2da(buf.view_of())?
+    assert tbl.columns.len() == 2u64
+    assert tbl.row_labels.len() == 2u64
+    assert tbl.cell(0u64, "modelname") == .Some("plc_kolto")
+    assert tbl.cell(1u64, "ModelName") == .None
+}
+
+test "gff: parse synthetic GFF V3.2 with scalar, ResRef, and List" {
+    // 2 structs: root (type 0xFFFFFFFF, 2 fields: "Mod_Entry_X" float 12.5, "Items" list [1])
+    // child struct 1 (type 0, 1 field: "TemplateResRef" ResRef "plc_tank")
+    let g = std.bytes.Bytes.new()
+    g.push_bytes(b"IFO V3.2")
+    g.push_u32_le(56u32)  // struct_off (2*12 = 24 -> ends 80)
+    g.push_u32_le(2u32)   // struct_count
+    g.push_u32_le(80u32)  // field_off (3*12 = 36 -> ends 116)
+    g.push_u32_le(3u32)   // field_count
+    g.push_u32_le(116u32) // label_off (3*16 = 48 -> ends 164)
+    g.push_u32_le(3u32)   // label_count
+    g.push_u32_le(164u32) // field_data_off (9 bytes -> ends 173)
+    g.push_u32_le(9u32)   // field_data_len
+    g.push_u32_le(173u32) // field_idx_off (2*4 = 8 -> ends 181)
+    g.push_u32_le(8u32)   // field_idx_len
+    g.push_u32_le(181u32) // list_idx_off (2*4 = 8 -> ends 189)
+    g.push_u32_le(8u32)   // list_idx_len
+
+    // Struct 0: field_count=2, offset=0 in field_indices
+    g.push_u32_le(0xFFFF_FFFFu32)
+    g.push_u32_le(0u32)
+    g.push_u32_le(2u32)
+    // Struct 1: field_count=1, direct field index=2
+    g.push_u32_le(0u32)
+    g.push_u32_le(2u32)
+    g.push_u32_le(1u32)
+
+    // Field 0: Float 12.5f32, label 0
+    g.push_u32_le(8u32)
+    g.push_u32_le(0u32)
+    g.push_u32_le(std.f32.to_bits(12.5f32))
+    // Field 1: List at list_idx offset 0, label 1
+    g.push_u32_le(15u32)
+    g.push_u32_le(1u32)
+    g.push_u32_le(0u32)
+    // Field 2: ResRef at field_data offset 0, label 2
+    g.push_u32_le(11u32)
+    g.push_u32_le(2u32)
+    g.push_u32_le(0u32)
+
+    // Labels (3 * 16)
+    push_fixed_ascii(mut g, "Mod_Entry_X", 16u64)
+    push_fixed_ascii(mut g, "Items", 16u64)
+    push_fixed_ascii(mut g, "TemplateResRef", 16u64)
+
+    // Field data: ResRef (1B len=8 + "plc_tank")
+    g.push_byte(8u8)
+    g.push_bytes(b"plc_tank")
+
+    // Field indices for struct 0: [0, 1]
+    g.push_u32_le(0u32)
+    g.push_u32_le(1u32)
+
+    // List indices: count=1, [struct 1]
+    g.push_u32_le(1u32)
+    g.push_u32_le(1u32)
+
+    let doc = parse_gff(g.view_of())?
+    assert doc.file_type == "IFO "
+    assert doc.get_f32(0u32, "Mod_Entry_X") == .Some(12.5f32)
+    let list = doc.get_list(0u32, "Items")
+    assert list.len() == 1u64
+    assert doc.get_str(list[0], "TemplateResRef") == .Some("plc_tank")
+}
+
+test "lyt_vis: parse room layout and visibility" {
+    let lyt = parse_lyt(b"beginlayout\nroomcount 2\n  101pera 1.5 -2.5 0.0\n  101perb 10.0 20.0 3.0\ndoorhookcount 1\n  101pera door01 1.0 2.0 3.0 0.0 0.0 0.0 1.0\ndonelayout\n")
+    assert lyt.rooms.len() == 2u64
+    assert lyt.rooms[0].model == "101pera"
+    assert lyt.rooms[1].z == 3.0f32
+    assert lyt.door_hooks.len() == 1u64
+    assert lyt.door_hooks[0].door_name == "door01"
+
+    let vis = parse_vis(b"101pera 2\n  101pera\n  101perb\n")
+    assert vis.entries.len() == 1u64
+    assert vis.entries[0].room == "101pera"
+    assert vis.entries[0].visible_rooms.len() == 2u64
+}
+
+test "tpc: decode RGBA8 and DXT1 with trailing TXI" {
+    // 4x4 DXT1 texture with single solid red block (RGB565 0xF800) + TXI "blending additive\n"
+    let tpc = std.bytes.Bytes.new()
+    tpc.push_u32_le(8u32) // data_size (DXT1 4x4 = 8 bytes)
+    tpc.push_u32_le(std.f32.to_bits(1.0f32))
+    tpc.push_u16_le(4u16)
+    tpc.push_u16_le(4u16)
+    tpc.push_byte(2u8) // DXT1
+    tpc.push_byte(1u8) // mip_count
+    while tpc.len() < 128u64 { tpc.push_byte(0u8) }
+    // DXT1 block: c0=0xF800 (red), c1=0x0000 (black), all indices=0
+    tpc.push_u16_le(0xF800u16)
+    tpc.push_u16_le(0x0000u16)
+    tpc.push_u32_le(0u32)
+    tpc.push_bytes(b"blending additive\n")
+
+    let tex = parse_tpc(tpc.view_of())?
+    assert tex.width == 4u32
+    assert tex.height == 4u32
+    assert tex.blending_additive
+    assert tex.rgba.len() == 64u64
+    assert tex.rgba[0] == 255u8
+    assert tex.rgba[1] == 0u8
+    assert tex.rgba[2] == 0u8
+    assert tex.rgba[3] == 255u8
+}
+
+test "wok: parse synthetic BWM V1.0 walkmesh" {
+    let w = std.bytes.Bytes.zeroed(136u64)
+    let hdr = w.slice_mut(0u64, 136u64)
+    hdr[0] = 66u8; hdr[1] = 87u8; hdr[2] = 77u8; hdr[3] = 32u8 // "BWM "
+    hdr[4] = 86u8; hdr[5] = 49u8; hdr[6] = 46u8; hdr[7] = 48u8 // "V1.0"
+    // walkmesh_type = 1 at offset 8
+    w.put_u32_le(8u64, 1u32)
+    // vert_count = 3 at 72, vert_off = 136 at 76
+    w.put_u32_le(72u64, 3u32)
+    w.put_u32_le(76u64, 136u32)
+    // face_count = 1 at 80, face_off = 172 at 84, mat_off = 184 at 88
+    w.put_u32_le(80u64, 1u32)
+    w.put_u32_le(84u64, 172u32)
+    w.put_u32_le(88u64, 184u32)
+    w.put_u32_le(100u64, 2u32) // aabb_count
+
+    // 3 vertices (36 bytes at 136..172)
+    for _i in 0u64..9u64 { w.push_u32_le(0u32) }
+    // 1 face (12 bytes at 172..184): v0=0, v1=1, v2=2
+    w.push_u32_le(0u32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(2u32)
+    // 1 material (4 bytes at 184..188): 1 = Dirt (walkable)
+    w.push_u32_le(1u32)
+
+    let wok = parse_wok(w.view_of())?
+    assert wok.walkmesh_type == 1u32
+    assert wok.vertices.len() == 9u64
+    assert wok.faces.len() == 1u64
+    assert wok_material_is_walkable(wok.faces[0].material)
+    assert !wok_material_is_walkable(0u32)
+}

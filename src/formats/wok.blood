@@ -1,0 +1,77 @@
+namespace klotor
+
+/// Walkmesh triangle face (`BWM V1.0`, `.wok` / `.pwk` / `.dwk`).
+@derive(Copy, Eq, Show)
+pub struct WokFace {
+    pub v0: u32
+    pub v1: u32
+    pub v2: u32
+    pub material: u32
+}
+
+/// Parsed Odyssey walkmesh (`BWM V1.0`).
+pub struct WokMesh {
+    pub walkmesh_type: u32
+    /// Packed `x, y, z` floats (`vertex_count * 3`).
+    pub vertices: Vec<f32>
+    pub faces: Vec<WokFace>
+    pub aabb_count: u32
+}
+
+/// Return true if a KotOR 2 walkmesh surface material ID is walkable (dirt, grass, stone,
+/// wood, water, carpet, metal, leaves, etc. vs. non-walk=0, obscure=2, pit=7, etc.).
+pub fn wok_material_is_walkable(mat: u32) -> bool {
+    match mat {
+        1u32 | 3u32 | 4u32 | 5u32 | 6u32 | 9u32 | 10u32 | 11u32 | 12u32 | 13u32 | 14u32 | 16u32 | 18u32 => true
+        _ => false
+    }
+}
+
+/// Parse a `BWM V1.0` walkmesh (`.wok`, `.pwk`, `.dwk`).
+pub fn parse_wok(data: [u8]) -> WokMesh fails { FormatError } {
+    if data.len() < 136u64 {
+        fail .Truncated
+    }
+    if !match_magic4(data, 0u64, b"BWM ") {
+        fail .BadMagic
+    }
+    if !match_magic4(data, 4u64, b"V1.0") {
+        fail .BadVersion
+    }
+
+    let walkmesh_type = read_u32_le_at(data, 8u64)?
+    // 5 x Vec3 (60 bytes) at 0x0C..0x48: rel/abs use positions 1 & 2 + position.
+    let vert_count = read_u32_le_at(data, 72u64)?.to_u64()
+    let vert_off = read_u32_le_at(data, 76u64)?.to_u64()
+    let face_count = read_u32_le_at(data, 80u64)?.to_u64()
+    let face_off = read_u32_le_at(data, 84u64)?.to_u64()
+    let mat_off = read_u32_le_at(data, 88u64)?.to_u64()
+    let aabb_count = read_u32_le_at(data, 100u64)?
+
+    if vert_off + vert_count * 12u64 > data.len()
+        || face_off + face_count * 12u64 > data.len()
+        || mat_off + face_count * 4u64 > data.len()
+    {
+        fail .InvalidOffset
+    }
+
+    let vertices = Vec.with_capacity<f32>(vert_count * 3u64)
+    for i in 0u64..vert_count {
+        let off = vert_off + i * 12u64
+        vertices.push(read_f32_le_at(data, off)?)
+        vertices.push(read_f32_le_at(data, off + 4u64)?)
+        vertices.push(read_f32_le_at(data, off + 8u64)?)
+    }
+
+    let faces = Vec.with_capacity<WokFace>(face_count)
+    for i in 0u64..face_count {
+        let f_off = face_off + i * 12u64
+        let v0 = read_u32_le_at(data, f_off)?
+        let v1 = read_u32_le_at(data, f_off + 4u64)?
+        let v2 = read_u32_le_at(data, f_off + 8u64)?
+        let material = read_u32_le_at(data, mat_off + i * 4u64)?
+        faces.push(WokFace { v0, v1, v2, material })
+    }
+
+    WokMesh { walkmesh_type, vertices, faces, aabb_count }
+}

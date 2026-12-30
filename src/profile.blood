@@ -1,0 +1,189 @@
+namespace klotor
+
+/// Game profile for Odyssey Engine format and rule variations.
+@derive(Copy, Eq, Show)
+pub enum GameProfile {
+    Kotor1
+    Kotor2
+}
+
+/// Canonical Odyssey / Aurora numeric resource type IDs.
+pub const RES_BMP: u16 = 1u16
+pub const RES_TGA: u16 = 3u16
+pub const RES_WAV: u16 = 4u16
+pub const RES_TXT: u16 = 10u16
+pub const RES_MDL: u16 = 2002u16
+pub const RES_NSS: u16 = 2009u16
+pub const RES_NCS: u16 = 2010u16
+pub const RES_ARE: u16 = 2012u16
+pub const RES_SET: u16 = 2013u16
+pub const RES_IFO: u16 = 2014u16
+pub const RES_BIC: u16 = 2015u16
+pub const RES_WOK: u16 = 2016u16
+pub const RES_2DA: u16 = 2017u16
+pub const RES_TXI: u16 = 2022u16
+pub const RES_GIT: u16 = 2023u16
+pub const RES_UTI: u16 = 2025u16
+pub const RES_UTC: u16 = 2027u16
+pub const RES_DLG: u16 = 2029u16
+pub const RES_ITP: u16 = 2030u16
+pub const RES_UTT: u16 = 2032u16
+pub const RES_DDS: u16 = 2033u16
+pub const RES_UTS: u16 = 2035u16
+pub const RES_LTR: u16 = 2036u16
+pub const RES_GFF: u16 = 2037u16
+pub const RES_FAC: u16 = 2038u16
+pub const RES_UTE: u16 = 2040u16
+pub const RES_UTD: u16 = 2042u16
+pub const RES_UTP: u16 = 2044u16
+pub const RES_GIC: u16 = 2047u16
+pub const RES_GUI: u16 = 2048u16
+pub const RES_UTM: u16 = 2051u16
+pub const RES_DWK: u16 = 2052u16
+pub const RES_PWK: u16 = 2053u16
+pub const RES_JRL: u16 = 2056u16
+pub const RES_UTW: u16 = 2058u16
+pub const RES_SSF: u16 = 2060u16
+pub const RES_LYT: u16 = 3000u16
+pub const RES_VIS: u16 = 3001u16
+pub const RES_RIM: u16 = 3002u16
+pub const RES_PTH: u16 = 3003u16
+pub const RES_LIP: u16 = 3004u16
+pub const RES_TPC: u16 = 3007u16
+pub const RES_MDX: u16 = 3008u16
+
+/// Lowercase ASCII normalization for Odyssey ResRefs and filenames.
+pub fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Extract a NUL-terminated fixed-width ASCII string, trimmed and lowercased.
+pub fn read_resref_bytes(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == 0u8 {
+            break
+        }
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Map a canonical Odyssey resource type ID to its lowercase file extension.
+pub fn res_type_ext(res_type: u16) -> str {
+    match res_type {
+        1u16 => "bmp"
+        3u16 => "tga"
+        4u16 => "wav"
+        10u16 => "txt"
+        2002u16 => "mdl"
+        2009u16 => "nss"
+        2010u16 => "ncs"
+        2012u16 => "are"
+        2013u16 => "set"
+        2014u16 => "ifo"
+        2015u16 => "bic"
+        2016u16 => "wok"
+        2017u16 => "2da"
+        2022u16 => "txi"
+        2023u16 => "git"
+        2025u16 => "uti"
+        2027u16 => "utc"
+        2029u16 => "dlg"
+        2030u16 => "itp"
+        2032u16 => "utt"
+        2033u16 => "dds"
+        2035u16 => "uts"
+        2036u16 => "ltr"
+        2037u16 => "gff"
+        2038u16 => "fac"
+        2040u16 => "ute"
+        2042u16 => "utd"
+        2044u16 => "utp"
+        2047u16 => "gic"
+        2048u16 => "gui"
+        2051u16 => "utm"
+        2052u16 => "dwk"
+        2053u16 => "pwk"
+        2056u16 => "jrl"
+        2058u16 => "utw"
+        2060u16 => "ssf"
+        3000u16 => "lyt"
+        3001u16 => "vis"
+        3002u16 => "rim"
+        3003u16 => "pth"
+        3004u16 => "lip"
+        3007u16 => "tpc"
+        3008u16 => "mdx"
+        _ => "bin"
+    }
+}
+
+/// Map a lowercase file extension to its Odyssey resource type ID.
+pub fn ext_to_res_type(ext: str) -> Option<u16> {
+    let e = ascii_lower(ext)
+    if e == "bmp" { return .Some(RES_BMP) }
+    if e == "tga" { return .Some(RES_TGA) }
+    if e == "wav" { return .Some(RES_WAV) }
+    if e == "txt" { return .Some(RES_TXT) }
+    if e == "mdl" { return .Some(RES_MDL) }
+    if e == "nss" { return .Some(RES_NSS) }
+    if e == "ncs" { return .Some(RES_NCS) }
+    if e == "are" { return .Some(RES_ARE) }
+    if e == "set" { return .Some(RES_SET) }
+    if e == "ifo" { return .Some(RES_IFO) }
+    if e == "bic" { return .Some(RES_BIC) }
+    if e == "wok" { return .Some(RES_WOK) }
+    if e == "2da" { return .Some(RES_2DA) }
+    if e == "txi" { return .Some(RES_TXI) }
+    if e == "git" { return .Some(RES_GIT) }
+    if e == "uti" { return .Some(RES_UTI) }
+    if e == "utc" { return .Some(RES_UTC) }
+    if e == "dlg" { return .Some(RES_DLG) }
+    if e == "itp" { return .Some(RES_ITP) }
+    if e == "utt" { return .Some(RES_UTT) }
+    if e == "dds" { return .Some(RES_DDS) }
+    if e == "uts" { return .Some(RES_UTS) }
+    if e == "ltr" { return .Some(RES_LTR) }
+    if e == "gff" { return .Some(RES_GFF) }
+    if e == "fac" { return .Some(RES_FAC) }
+    if e == "ute" { return .Some(RES_UTE) }
+    if e == "utd" { return .Some(RES_UTD) }
+    if e == "utp" { return .Some(RES_UTP) }
+    if e == "gic" { return .Some(RES_GIC) }
+    if e == "gui" { return .Some(RES_GUI) }
+    if e == "utm" { return .Some(RES_UTM) }
+    if e == "dwk" { return .Some(RES_DWK) }
+    if e == "pwk" { return .Some(RES_PWK) }
+    if e == "jrl" { return .Some(RES_JRL) }
+    if e == "utw" { return .Some(RES_UTW) }
+    if e == "ssf" { return .Some(RES_SSF) }
+    if e == "lyt" { return .Some(RES_LYT) }
+    if e == "vis" { return .Some(RES_VIS) }
+    if e == "rim" { return .Some(RES_RIM) }
+    if e == "pth" { return .Some(RES_PTH) }
+    if e == "lip" { return .Some(RES_LIP) }
+    if e == "tpc" { return .Some(RES_TPC) }
+    if e == "mdx" { return .Some(RES_MDX) }
+    .None
+}
+
+/// Build a canonical VFS lookup key (`"<resref>.<ext>"`).
+pub fn res_key(resref: str, res_type: u16) -> str {
+    let low = ascii_lower(resref)
+    let ext = res_type_ext(res_type)
+    "$low.$ext"
+}

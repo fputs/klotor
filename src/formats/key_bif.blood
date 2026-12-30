@@ -1,0 +1,221 @@
+namespace klotor
+
+/// Error returned while decoding Odyssey binary formats.
+@derive(Copy, Eq, Show)
+pub enum FormatError {
+    Truncated
+    BadMagic
+    BadVersion
+    InvalidOffset
+    UnsupportedField
+}
+
+/// Entry in a KEY file's BIF file table.
+pub struct BifFileEntry {
+    pub file_size: u32
+    pub filename: str
+}
+
+/// Entry in a KEY file's resource table.
+pub struct KeyResourceEntry {
+    pub resref: str
+    pub res_type: u16
+    pub bif_index: u32
+    pub fixed_index: u32
+}
+
+/// Parsed `chitin.key` index.
+pub struct KeyArchive {
+    pub bifs: Vec<BifFileEntry>
+    pub resources: Vec<KeyResourceEntry>
+}
+
+/// Entry in a BIF file's variable resource table.
+@derive(Copy, Eq, Show)
+pub struct BifResourceEntry {
+    pub id: u32
+    pub offset: u32
+    pub size: u32
+    pub res_type: u32
+}
+
+/// Parsed `BIFFV1  ` header + variable resource table (without loading payloads).
+pub struct BifIndex {
+    pub var_count: u32
+    pub fix_count: u32
+    pub entries: Vec<BifResourceEntry>
+}
+
+/// Normalize backslashes in KEY BIF filenames (e.g. `data\2da.bif` -> `data/2da.bif`).
+priv fn normalize_bif_filename(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == 0u8 {
+            break
+        }
+        if b == 92u8 {
+            out.push_byte(47u8)
+        } else if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Check whether `src[offset..offset+4]` matches a 4-byte ASCII signature.
+pub fn match_magic4(src: [u8], offset: u64, expected: [u8]) -> bool {
+    if expected.len() != 4u64 || offset + 4u64 > src.len() {
+        return false
+    }
+    src[offset] == expected[0]
+        && src[offset + 1u64] == expected[1]
+        && src[offset + 2u64] == expected[2]
+        && src[offset + 3u64] == expected[3]
+}
+
+/// Read an explicit little-endian u32 at `off` from `src`.
+pub fn read_u32_le_at(src: [u8], off: u64) -> u32 fails { FormatError } {
+    if off + 4u64 > src.len() {
+        fail .Truncated
+    }
+    let b0 = src[off].to_u32()
+    let b1 = src[off + 1u64].to_u32()
+    let b2 = src[off + 2u64].to_u32()
+    let b3 = src[off + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+/// Read an explicit little-endian u16 at `off` from `src`.
+pub fn read_u16_le_at(src: [u8], off: u64) -> u16 fails { FormatError } {
+    if off + 2u64 > src.len() {
+        fail .Truncated
+    }
+    let b0 = src[off].to_u16()
+    let b1 = src[off + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+/// Read an explicit little-endian i32 at `off` from `src`.
+pub fn read_i32_le_at(src: [u8], off: u64) -> i32 fails { FormatError } {
+    read_u32_le_at(src, off)?.to_i32()
+}
+
+/// Read an explicit little-endian u64 at `off` from `src`.
+pub fn read_u64_le_at(src: [u8], off: u64) -> u64 fails { FormatError } {
+    let lo = read_u32_le_at(src, off)?.to_u64()
+    let hi = read_u32_le_at(src, off + 4u64)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+/// Read an IEEE-754 little-endian f32 at `off` from `src`.
+pub fn read_f32_le_at(src: [u8], off: u64) -> f32 fails { FormatError } {
+    let bits = read_u32_le_at(src, off)?
+    std.f32.from_bits(bits)
+}
+
+/// Read an IEEE-754 little-endian f64 at `off` from `src`.
+pub fn read_f64_le_at(src: [u8], off: u64) -> f64 fails { FormatError } {
+    let bits = read_u64_le_at(src, off)?
+    std.f64.from_bits(bits)
+}
+
+/// Parse an Aurora `KEY V1  ` archive index from bytes.
+pub fn parse_key(data: [u8]) -> KeyArchive fails { FormatError } {
+    if data.len() < 64u64 {
+        fail .Truncated
+    }
+    if !match_magic4(data, 0u64, b"KEY ") {
+        fail .BadMagic
+    }
+    if !match_magic4(data, 4u64, b"V1  ") {
+        fail .BadVersion
+    }
+
+    let bif_count = read_u32_le_at(data, 8u64)?.to_u64()
+    let key_count = read_u32_le_at(data, 12u64)?.to_u64()
+    let file_table_off = read_u32_le_at(data, 16u64)?.to_u64()
+    let key_table_off = read_u32_le_at(data, 20u64)?.to_u64()
+
+    if file_table_off + bif_count * 12u64 > data.len() {
+        fail .InvalidOffset
+    }
+    if key_table_off + key_count * 22u64 > data.len() {
+        fail .InvalidOffset
+    }
+
+    let bifs = Vec.with_capacity<BifFileEntry>(bif_count)
+    for i in 0u64..bif_count {
+        let entry_off = file_table_off + i * 12u64
+        let file_size = read_u32_le_at(data, entry_off)?
+        let name_off = read_u32_le_at(data, entry_off + 4u64)?.to_u64()
+        let name_size = read_u16_le_at(data, entry_off + 8u64)?.to_u64()
+        if name_off + name_size > data.len() {
+            fail .InvalidOffset
+        }
+        let filename = normalize_bif_filename(data[name_off..name_off + name_size])
+        bifs.push(BifFileEntry { file_size, filename })
+    }
+
+    let resources = Vec.with_capacity<KeyResourceEntry>(key_count)
+    for i in 0u64..key_count {
+        let entry_off = key_table_off + i * 22u64
+        let resref = read_resref_bytes(data[entry_off..entry_off + 16u64])
+        let res_type = read_u16_le_at(data, entry_off + 16u64)?
+        let res_id = read_u32_le_at(data, entry_off + 18u64)?
+        let bif_index = res_id >> 20u32
+        let fixed_index = res_id & 0xFFFFFu32
+        resources.push(KeyResourceEntry { resref, res_type, bif_index, fixed_index })
+    }
+
+    KeyArchive { bifs, resources }
+}
+
+/// Parse the 20-byte `BIFFV1  ` header, returning `(var_count, fix_count, var_table_offset)`.
+pub fn parse_bif_header(header: [u8]) -> (u32, u32, u32) fails { FormatError } {
+    if header.len() < 20u64 {
+        fail .Truncated
+    }
+    if !match_magic4(header, 0u64, b"BIFF") {
+        fail .BadMagic
+    }
+    if !match_magic4(header, 4u64, b"V1  ") {
+        fail .BadVersion
+    }
+    let var_count = read_u32_le_at(header, 8u64)?
+    let fix_count = read_u32_le_at(header, 12u64)?
+    let var_table_off = read_u32_le_at(header, 16u64)?
+    (var_count, fix_count, var_table_off)
+}
+
+/// Parse a BIF variable resource table slice (`var_count * 16` bytes).
+pub fn parse_bif_var_table(table_bytes: [u8], var_count: u32, fix_count: u32) -> BifIndex fails { FormatError } {
+    let n = var_count.to_u64()
+    if table_bytes.len() < n * 16u64 {
+        fail .Truncated
+    }
+    let entries = Vec.with_capacity<BifResourceEntry>(n)
+    for i in 0u64..n {
+        let off = i * 16u64
+        let id = read_u32_le_at(table_bytes, off)?
+        let offset = read_u32_le_at(table_bytes, off + 4u64)?
+        let size = read_u32_le_at(table_bytes, off + 8u64)?
+        let res_type = read_u32_le_at(table_bytes, off + 12u64)?
+        entries.push(BifResourceEntry { id, offset, size, res_type })
+    }
+    BifIndex { var_count, fix_count, entries }
+}
+
+/// Parse a complete in-memory BIF file's index (useful for tests & small BIFs).
+priv fn parse_bif_index(data: [u8]) -> BifIndex fails { FormatError } {
+    let hdr = parse_bif_header(data)?
+    let var_count = hdr.0
+    let fix_count = hdr.1
+    let var_off = hdr.2.to_u64()
+    let table_len = var_count.to_u64() * 16u64
+    if var_off + table_len > data.len() {
+        fail .InvalidOffset
+    }
+    parse_bif_var_table(data[var_off..var_off + table_len], var_count, fix_count)?
+}

@@ -1,0 +1,364 @@
+namespace klotor
+
+/// One GPU-uploaded drawable mesh instance placed in world space.
+pub struct SceneDrawItem {
+    pub mesh_id: u32
+    pub diffuse_tex: u32
+    pub lightmap_tex: u32
+    pub model_mat: [f32; 16]
+    pub flags: u32
+    pub is_walkmesh: bool
+}
+
+/// Loaded 3D module scene ready to render via `GpuHostSys`.
+pub struct LoadedScene {
+    pub module_name: str
+    pub spawn_x: f32
+    pub spawn_y: f32
+    pub spawn_z: f32
+    pub spawn_yaw: f32
+    pub room_count: u64
+    pub placeable_count: u64
+    pub door_count: u64
+    pub texture_count: u64
+    pub draw_items: Vec<SceneDrawItem>
+}
+
+priv fn make_translation_yaw_mat4(x: f32, y: f32, z: f32, yaw: f32) -> [f32; 16] {
+    let c = std.f64.cos(yaw.to_f64()).to_f32()
+    let s = std.f64.sin(yaw.to_f64()).to_f32()
+    [
+        c,    s,    0.0f32, 0.0f32,
+        -s,   c,    0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        x,    y,    z,      1.0f32,
+    ]
+}
+
+priv fn upload_solid_color_tex(r: u8, g: u8, b: u8, a: u8) -> u32 needs { GpuHostSys } {
+    let px: [u8; 4] = [r, g, b, a]
+    GpuHostSys.upload_texture_rgba8(1u32, 1u32, px)
+}
+
+priv fn load_or_cache_texture(
+    vfs: Vfs,
+    name: str,
+    fallback_tex: u32,
+    mut cache: Map<str, (u32, u32)>,
+) -> (u32, u32) needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
+    let low = ascii_lower(name)
+    if low == "" || low == "null" {
+        return (fallback_tex, 0u32)
+    }
+    if cache.get_view(low.clone()) is .Some(entry) {
+        return (entry.0, entry.1)
+    }
+
+    // Prefer `.tga` override, then `.tpc`.
+    let decoded: Option<DecodedTexture> = if vfs.read_resource("${low}.tga")? is .Some(tga_bytes) {
+        try { Option.Some(parse_tga(tga_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+    } else if vfs.read_resource("${low}.tpc")? is .Some(tpc_bytes) {
+        try { Option.Some(parse_tpc(tpc_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+    } else {
+        Option.None
+    }
+
+    if decoded is .Some(tex) {
+        let tid = GpuHostSys.upload_texture_rgba8(tex.width, tex.height, tex.rgba.view_of())
+        if tid != 0u32 {
+            let tflags: u32 = 0u32
+            if tex.blending_additive {
+                tflags = tflags | 32u32
+            } else if tex.blending_punchthrough || (tex.alpha_test > 0.0f32 && tex.alpha_test < 0.99f32 && !tex.has_envmap) {
+                tflags = tflags | 2u32
+            } else if tex.is_decal && !tex.has_envmap {
+                tflags = tflags | 64u32
+            }
+            cache.insert(move low, (tid, tflags))
+            return (tid, tflags)
+        }
+    }
+
+    cache.insert(move low, (fallback_tex, 0u32))
+    (fallback_tex, 0u32)
+}
+
+priv fn append_mdl_to_scene(
+    vfs: Vfs,
+    model_name: str,
+    model_mat: [f32; 16],
+    white_tex: u32,
+    grey_tex: u32,
+    mut tex_cache: Map<str, (u32, u32)>,
+    mut draw_items: Vec<SceneDrawItem>,
+) -> bool needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
+    let low = ascii_lower(model_name)
+    let .Some(mdl_bytes) = vfs.read_resource("${low}.mdl")? else {
+        return false
+    }
+    let mdx_bytes = vfs.read_resource("${low}.mdx")? ?? []
+    let parsed: Option<MdlModel> = try {
+        Option.Some(parse_mdl(mdl_bytes, mdx_bytes, vfs.profile)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+    let .Some(model) = parsed else {
+        return false
+    }
+
+    for sub in move model.meshes {
+        let vcnt = (sub.vertices.len() / 10u64).to_u32()
+        let icnt = sub.indices.len().to_u32()
+        if vcnt == 0u32 || icnt == 0u32 {
+            continue
+        }
+        let mesh_id = GpuHostSys.upload_mesh(sub.vertices.view_of(), vcnt, sub.indices.view_of(), icnt)
+        if mesh_id == 0u32 {
+            continue
+        }
+        let diff_res = load_or_cache_texture(vfs, sub.diffuse_tex, grey_tex, mut tex_cache)?
+        let lm_res = if sub.has_lightmap {
+            load_or_cache_texture(vfs, sub.lightmap_tex, white_tex, mut tex_cache)?
+        } else {
+            (white_tex, 0u32)
+        }
+        let mesh_alpha_flag: u32 = if sub.transparency_hint > 0u32 && (diff_res.1 & 32u32) == 0u32 {
+            64u32
+        } else {
+            0u32
+        }
+        let flags: u32 = (if sub.has_lightmap { 1u32 } else { 0u32 }) | diff_res.1 | mesh_alpha_flag
+        draw_items.push(SceneDrawItem {
+            mesh_id,
+            diffuse_tex: diff_res.0,
+            lightmap_tex: lm_res.0,
+            model_mat,
+            flags,
+            is_walkmesh: false,
+        })
+    }
+    true
+}
+
+priv fn append_wok_to_scene(
+    vfs: Vfs,
+    room_name: str,
+    model_mat: [f32; 16],
+    white_tex: u32,
+    mut draw_items: Vec<SceneDrawItem>,
+) needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
+    let low = ascii_lower(room_name)
+    let .Some(wok_bytes) = vfs.read_resource("${low}.wok")? else {
+        return
+    }
+    let parsed: Option<WokMesh> = try {
+        Option.Some(parse_wok(wok_bytes)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+    let .Some(wok) = parsed else {
+        return
+    }
+
+    let w_verts = Vec.new<f32>()
+    let w_idx = Vec.new<u32>()
+    let nw_verts = Vec.new<f32>()
+    let nw_idx = Vec.new<u32>()
+    let v_total = wok.vertices.len() / 3u64
+
+    for f in wok.faces {
+        if f.v0.to_u64() >= v_total || f.v1.to_u64() >= v_total || f.v2.to_u64() >= v_total {
+            continue
+        }
+        let walkable = wok_material_is_walkable(f.material)
+        let tri: [u32; 3] = [f.v0, f.v1, f.v2]
+        if walkable {
+            let base = (w_verts.len() / 10u64).to_u32()
+            for vi in tri {
+                let p = vi.to_u64() * 3u64
+                w_verts.push(wok.vertices[p])
+                w_verts.push(wok.vertices[p + 1u64])
+                w_verts.push(wok.vertices[p + 2u64] + 0.04f32)
+                w_verts.push(0.0f32)
+                w_verts.push(0.0f32)
+                w_verts.push(1.0f32)
+                w_verts.push(0.0f32)
+                w_verts.push(0.0f32)
+                w_verts.push(0.0f32)
+                w_verts.push(0.0f32)
+            }
+            w_idx.push(base)
+            w_idx.push(base + 1u32)
+            w_idx.push(base + 2u32)
+        } else {
+            let base = (nw_verts.len() / 10u64).to_u32()
+            for vi in tri {
+                let p = vi.to_u64() * 3u64
+                nw_verts.push(wok.vertices[p])
+                nw_verts.push(wok.vertices[p + 1u64])
+                nw_verts.push(wok.vertices[p + 2u64] + 0.04f32)
+                nw_verts.push(0.0f32)
+                nw_verts.push(0.0f32)
+                nw_verts.push(1.0f32)
+                nw_verts.push(0.0f32)
+                nw_verts.push(0.0f32)
+                nw_verts.push(0.0f32)
+                nw_verts.push(0.0f32)
+            }
+            nw_idx.push(base)
+            nw_idx.push(base + 1u32)
+            nw_idx.push(base + 2u32)
+        }
+    }
+
+    if !w_idx.is_empty() {
+        let mid = GpuHostSys.upload_mesh(w_verts.view_of(), (w_verts.len() / 10u64).to_u32(), w_idx.view_of(), w_idx.len().to_u32())
+        if mid != 0u32 {
+            draw_items.push(SceneDrawItem {
+                mesh_id: mid,
+                diffuse_tex: white_tex,
+                lightmap_tex: white_tex,
+                model_mat,
+                flags: 4u32 | 8u32, // wireframe + walkable
+                is_walkmesh: true,
+            })
+        }
+    }
+    if !nw_idx.is_empty() {
+        let mid = GpuHostSys.upload_mesh(nw_verts.view_of(), (nw_verts.len() / 10u64).to_u32(), nw_idx.view_of(), nw_idx.len().to_u32())
+        if mid != 0u32 {
+            draw_items.push(SceneDrawItem {
+                mesh_id: mid,
+                diffuse_tex: white_tex,
+                lightmap_tex: white_tex,
+                model_mat,
+                flags: 4u32, // wireframe + non-walkable
+                is_walkmesh: true,
+            })
+        }
+    }
+}
+
+/// Load a complete KotOR 2 module (rooms + walkmeshes + placeables + doors) onto the GPU.
+pub fn load_module_scene(vfs: Vfs, module_name: str) -> LoadedScene needs {
+    std.sys.Fs,
+    GpuHostSys,
+} fails { std.sys.IoError, FormatError } {
+    let mod_low = ascii_lower(module_name)
+    let white_tex = upload_solid_color_tex(255u8, 255u8, 255u8, 255u8)
+    let grey_tex = upload_solid_color_tex(180u8, 185u8, 195u8, 255u8)
+    let tex_cache = Map.new<str, (u32, u32)>()
+    let draw_items = Vec.new<SceneDrawItem>()
+
+    // 1. Resolve spawn point from `module.ifo` (fallback to first room if absent).
+    let spawn_x: f32 = 0.0f32
+    let spawn_y: f32 = 0.0f32
+    let spawn_z: f32 = 1.7f32
+    let spawn_yaw: f32 = 0.0f32
+    let has_spawn = false
+
+    if vfs.read_resource("module.ifo")? is .Some(ifo_bytes) {
+        let ifo_opt: Option<GffDoc> = try { Option.Some(parse_gff(ifo_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+        if ifo_opt is .Some(ifo) {
+            if ifo.get_f32(0u32, "Mod_Entry_X") is .Some(ex) {
+                spawn_x = ex
+                spawn_y = ifo.get_f32(0u32, "Mod_Entry_Y") ?? 0.0f32
+                spawn_z = (ifo.get_f32(0u32, "Mod_Entry_Z") ?? 0.0f32) + 1.65f32
+                let dx = ifo.get_f32(0u32, "Mod_Entry_Dir_X") ?? 1.0f32
+                let dy = ifo.get_f32(0u32, "Mod_Entry_Dir_Y") ?? 0.0f32
+                spawn_yaw = std.f64.atan2(dy.to_f64(), dx.to_f64()).to_f32()
+                has_spawn = true
+            }
+        }
+    }
+
+    // 2. Load room models + walkmeshes from `<module>.lyt`.
+    let room_count: u64 = 0u64
+    if vfs.read_resource("${mod_low}.lyt")? is .Some(lyt_bytes) {
+        let lyt = parse_lyt(lyt_bytes)
+        for room in lyt.rooms {
+            if !has_spawn {
+                spawn_x = room.x
+                spawn_y = room.y
+                spawn_z = room.z + 2.0f32
+                has_spawn = true
+            }
+            let mat = make_translation_yaw_mat4(room.x, room.y, room.z, 0.0f32)
+            if append_mdl_to_scene(vfs, room.model, mat, white_tex, grey_tex, mut tex_cache, mut draw_items)? {
+                room_count = room_count + 1u64
+            }
+            append_wok_to_scene(vfs, room.model, mat, white_tex, mut draw_items)?
+        }
+    }
+
+    // 3. Load static placeables and doors from `<module>.git` + `placeables.2da` / `genericdoors.2da`.
+    let placeable_count: u64 = 0u64
+    let door_count: u64 = 0u64
+    let placeables_2da: Option<TwoDaTable> = if vfs.read_resource("placeables.2da")? is .Some(b) {
+        try { Option.Some(parse_2da(b)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+    } else {
+        Option.None
+    }
+    let doors_2da: Option<TwoDaTable> = if vfs.read_resource("genericdoors.2da")? is .Some(b) {
+        try { Option.Some(parse_2da(b)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+    } else {
+        Option.None
+    }
+
+    if vfs.read_resource("${mod_low}.git")? is .Some(git_bytes) {
+        let git = parse_gff(git_bytes)?
+
+        if placeables_2da is .Some(p2da) {
+            let plist = git.get_list(0u32, "Placeable List")
+            for si in plist {
+                let .Some(tpl) = git.get_str(si, "TemplateResRef") else { continue }
+                let x = git.get_f32(si, "X") ?? 0.0f32
+                let y = git.get_f32(si, "Y") ?? 0.0f32
+                let z = git.get_f32(si, "Z") ?? 0.0f32
+                let bearing = git.get_f32(si, "Bearing") ?? 0.0f32
+                let .Some(utp_bytes) = vfs.read_resource("${tpl}.utp")? else { continue }
+                let utp_opt: Option<GffDoc> = try { Option.Some(parse_gff(utp_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+                let .Some(utp) = utp_opt else { continue }
+                let .Some(app_id) = utp.get_u32(0u32, "Appearance") else { continue }
+                let .Some(mdl_name) = p2da.cell(app_id.to_u64(), "modelname") else { continue }
+                let mat = make_translation_yaw_mat4(x, y, z, bearing)
+                if append_mdl_to_scene(vfs, mdl_name, mat, white_tex, grey_tex, mut tex_cache, mut draw_items)? {
+                    placeable_count = placeable_count + 1u64
+                }
+            }
+        }
+
+        if doors_2da is .Some(d2da) {
+            let dlist = git.get_list(0u32, "Door List")
+            for si in dlist {
+                let .Some(tpl) = git.get_str(si, "TemplateResRef") else { continue }
+                let x = git.get_f32(si, "X") ?? 0.0f32
+                let y = git.get_f32(si, "Y") ?? 0.0f32
+                let z = git.get_f32(si, "Z") ?? 0.0f32
+                let bearing = git.get_f32(si, "Bearing") ?? 0.0f32
+                let .Some(utd_bytes) = vfs.read_resource("${tpl}.utd")? else { continue }
+                let utd_opt: Option<GffDoc> = try { Option.Some(parse_gff(utd_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+                let .Some(utd) = utd_opt else { continue }
+                let .Some(app_id) = utd.get_u32(0u32, "GenericType") else { continue }
+                let .Some(mdl_name) = d2da.cell(app_id.to_u64(), "modelname") else { continue }
+                let mat = make_translation_yaw_mat4(x, y, z, bearing)
+                if append_mdl_to_scene(vfs, mdl_name, mat, white_tex, grey_tex, mut tex_cache, mut draw_items)? {
+                    door_count = door_count + 1u64
+                }
+            }
+        }
+    }
+
+    LoadedScene {
+        module_name: mod_low,
+        spawn_x,
+        spawn_y,
+        spawn_z,
+        spawn_yaw,
+        room_count,
+        placeable_count,
+        door_count,
+        texture_count: tex_cache.len(),
+        draw_items,
+    }
+}

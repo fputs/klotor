@@ -1,0 +1,228 @@
+namespace klotor
+
+/// Right-handed Z-up perspective projection for SDL_GPU (Vulkan/D3D/Metal NDC: Z in [0, 1]).
+priv fn mat4_perspective_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let f = (1.0 / std.f64.tan(fov_y_rad.to_f64() * 0.5)).to_f32()
+    let nf = 1.0f32 / (near - far)
+    [
+        f / aspect, 0.0f32, 0.0f32,             0.0f32,
+        0.0f32,     f,      0.0f32,             0.0f32,
+        0.0f32,     0.0f32, far * nf,           -1.0f32,
+        0.0f32,     0.0f32, (near * far) * nf,  0.0f32,
+    ]
+}
+
+/// Right-handed Z-up look-at matrix.
+priv fn mat4_look_at_zup(
+    ex: f32, ey: f32, ez: f32,
+    fx: f32, fy: f32, fz: f32,
+) -> [f32; 16] {
+    // Forward unit vector f; right = normalize(f x up(0,0,1)) = normalize(fy, -fx, 0)
+    let rx_raw = fy
+    let ry_raw = -fx
+    let rlen = std.f32.sqrt(rx_raw * rx_raw + ry_raw * ry_raw)
+    let (rx, ry) = if rlen > 0.0001f32 {
+        (rx_raw / rlen, ry_raw / rlen)
+    } else {
+        (1.0f32, 0.0f32)
+    }
+    // Up = right x forward
+    let ux = ry * fz
+    let uy = -rx * fz
+    let uz = rx * fy - ry * fx
+
+    let tx = -(rx * ex + ry * ey)
+    let ty = -(ux * ex + uy * ey + uz * ez)
+    let tz = fx * ex + fy * ey + fz * ez
+
+    [
+        rx,   ux,   -fx,  0.0f32,
+        ry,   uy,   -fy,  0.0f32,
+        0.0f32, uz, -fz,  0.0f32,
+        tx,   ty,   tz,   1.0f32,
+    ]
+}
+
+priv fn mat4_mul_view(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out: [f32; 16] = [
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    for col in 0u64..4u64 {
+        for row in 0u64..4u64 {
+            out[col * 4u64 + row] = a[0u64 * 4u64 + row] * b[col * 4u64 + 0u64]
+                + a[1u64 * 4u64 + row] * b[col * 4u64 + 1u64]
+                + a[2u64 * 4u64 + row] * b[col * 4u64 + 2u64]
+                + a[3u64 * 4u64 + row] * b[col * 4u64 + 3u64]
+        }
+    }
+    out
+}
+
+/// Launch the interactive or headless SDL3 `SDL_GPU` viewer for a KotOR 2 module.
+pub fn run_module_viewer(
+    vfs: Vfs,
+    module_name: str,
+    screenshot_path: str,
+    frames_str: str,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    GpuHostSys,
+} fails { std.sys.IoError, FormatError } {
+    let headless = screenshot_path != ""
+    let target_frames: u64 = try {
+        std.num.parse_u64(frames_str)?
+    } catch {
+        std.Malformed { .. } => 3u64
+        std.Overflow { .. } => 3u64
+    }
+    let max_frames = if target_frames == 0u64 { 1u64 } else { target_frames }
+
+    let title = std.bytes.of_str("KlotOR — ${module_name}")
+    let ok_init = GpuHostSys.init(1280u32, 720u32, if headless { 1u32 } else { 0u32 }, title)
+    if ok_init == 0u32 {
+        std.sys.Stdio.eprintln("klotor: failed to initialize SDL3 SDL_GPU host")
+        return 1u8
+    }
+
+    let vert_spv = std.sys.Fs.read("shaders/room.vert.spv")?
+    let frag_spv = std.sys.Fs.read("shaders/room.frag.spv")?
+    if GpuHostSys.load_shaders(vert_spv.view_of(), frag_spv.view_of()) == 0u32 {
+        GpuHostSys.shutdown()
+        std.sys.Stdio.eprintln("klotor: failed to load SPIR-V shaders (compile shaders/room.{vert,frag} with glslc)")
+        return 1u8
+    }
+
+    let scene = load_module_scene(vfs, module_name)?
+    std.sys.Stdio.write_out(
+        "Loaded ${scene.module_name}: ${scene.room_count} rooms, ${scene.placeable_count} placeables, ${scene.door_count} doors, ${scene.texture_count} textures, ${scene.draw_items.len()} drawables\n"
+    )?
+    std.sys.Stdio.write_out(
+        "Camera spawn: (${scene.spawn_x}, ${scene.spawn_y}, ${scene.spawn_z}) yaw=${scene.spawn_yaw}\n"
+    )?
+
+    let cam_x = scene.spawn_x
+    let cam_y = scene.spawn_y
+    let cam_z = scene.spawn_z
+    let cam_yaw = scene.spawn_yaw
+    let cam_pitch: f32 = -0.08f32
+    let disable_lightmaps = false
+    let show_walkmesh = false
+
+    let input: [f32; 10] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1280.0f32, 720.0f32, 0.0f32, 0.0f32]
+    let last_ns = GpuHostSys.now_ns()
+    let frame: u64 = 0u64
+
+    while true {
+        let keep_going = GpuHostSys.poll_input(mut input)
+        if keep_going == 0u32 {
+            break
+        }
+
+        let now_ns = GpuHostSys.now_ns()
+        let dt_raw = (now_ns - last_ns).to_f64() / 1_000_000_000.0
+        last_ns = now_ns
+        let dt = if dt_raw > 0.1 { 0.1f32 } else if dt_raw < 0.0001 { 0.016f32 } else { dt_raw.to_f32() }
+
+        if input[8] > 0.5f32 {
+            disable_lightmaps = !disable_lightmaps
+        }
+        if input[9] > 0.5f32 {
+            show_walkmesh = !show_walkmesh
+        }
+
+        cam_yaw = cam_yaw - input[4] * 0.003f32
+        cam_pitch = cam_pitch - input[5] * 0.003f32
+        if cam_pitch > 1.45f32 { cam_pitch = 1.45f32 }
+        if cam_pitch < -1.45f32 { cam_pitch = -1.45f32 }
+
+        let cp = std.f64.cos(cam_pitch.to_f64()).to_f32()
+        let sp = std.f64.sin(cam_pitch.to_f64()).to_f32()
+        let cy = std.f64.cos(cam_yaw.to_f64()).to_f32()
+        let sy = std.f64.sin(cam_yaw.to_f64()).to_f32()
+        let fx = cp * cy
+        let fy = cp * sy
+        let fz = sp
+        let rx = sy
+        let ry = -cy
+
+        let speed = 7.5f32 * input[3] * dt
+        cam_x = cam_x + (fx * input[0] + rx * input[1]) * speed
+        cam_y = cam_y + (fy * input[0] + ry * input[1]) * speed
+        cam_z = cam_z + (fz * input[0] + input[2]) * speed
+
+        let vw = if input[6] > 1.0f32 { input[6] } else { 1280.0f32 }
+        let vh = if input[7] > 1.0f32 { input[7] } else { 720.0f32 }
+        let proj = mat4_perspective_zo(1.0472f32, vw / vh, 0.15f32, 400.0f32)
+        let view = mat4_look_at_zup(cam_x, cam_y, cam_z, fx, fy, fz)
+        let vp = mat4_mul_view(proj, view)
+
+        if GpuHostSys.begin_frame(0.04f32, 0.06f32, 0.09f32, 1.0f32) != 0u32 {
+            let lm_flag: u32 = if disable_lightmaps { 16u32 } else { 0u32 }
+            // Pass 1: Opaque & alpha-tested meshes (depth write on)
+            for item in scene.draw_items {
+                if item.is_walkmesh || (item.flags & 96u32) != 0u32 {
+                    continue
+                }
+                let mvp = mat4_mul_view(vp, item.model_mat)
+                GpuHostSys.draw_mesh(
+                    item.mesh_id,
+                    mvp,
+                    item.diffuse_tex,
+                    item.lightmap_tex,
+                    item.flags | lm_flag,
+                )
+            }
+            // Pass 2: Translucent & additive meshes (depth write off)
+            for item in scene.draw_items {
+                if item.is_walkmesh || (item.flags & 96u32) == 0u32 {
+                    continue
+                }
+                let mvp = mat4_mul_view(vp, item.model_mat)
+                GpuHostSys.draw_mesh(
+                    item.mesh_id,
+                    mvp,
+                    item.diffuse_tex,
+                    item.lightmap_tex,
+                    item.flags | lm_flag,
+                )
+            }
+            // Pass 3: Optional walkmesh wireframe overlay
+            if show_walkmesh {
+                for item in scene.draw_items {
+                    if !item.is_walkmesh {
+                        continue
+                    }
+                    let mvp = mat4_mul_view(vp, item.model_mat)
+                    GpuHostSys.draw_mesh(
+                        item.mesh_id,
+                        mvp,
+                        item.diffuse_tex,
+                        item.lightmap_tex,
+                        item.flags,
+                    )
+                }
+            }
+            GpuHostSys.end_frame()
+        }
+
+        frame = frame + 1u64
+        if headless && frame >= max_frames {
+            let spath = std.bytes.of_str(screenshot_path)
+            let ok_shot = GpuHostSys.save_screenshot_ppm(spath)
+            if ok_shot == 0u32 {
+                GpuHostSys.shutdown()
+                std.sys.Stdio.eprintln("klotor: failed to capture screenshot to $screenshot_path")
+                return 1u8
+            }
+            std.sys.Stdio.write_out("Saved deterministic screenshot to $screenshot_path\n")?
+            break
+        }
+    }
+
+    GpuHostSys.shutdown()
+    0u8
+}

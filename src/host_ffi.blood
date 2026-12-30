@@ -1,0 +1,22 @@
+namespace klotor
+
+/// Native SDL3 + SDL_GPU host FFI (`c_host/kl_gpu.c`).
+pub extern service GpuHostSys {
+    fn init(win_w: u32, win_h: u32, headless: u32, title: [u8]) -> u32 = "kl_gpu_init"
+    fn shutdown() = "kl_gpu_shutdown"
+    fn load_shaders(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_shaders"
+    fn upload_texture_rgba8(w: u32, h: u32, pixels: [u8]) -> u32 = "kl_gpu_upload_texture_rgba8"
+    fn upload_mesh(verts: [f32], vert_count: u32, indices: [u32], idx_count: u32) -> u32 = "kl_gpu_upload_mesh"
+    fn begin_frame(r: f32, g: f32, b: f32, a: f32) -> u32 = "kl_gpu_begin_frame"
+    fn draw_mesh(
+        mesh_id: u32,
+        mvp: [f32],
+        diffuse_tex: u32,
+        lightmap_tex: u32,
+        flags: u32,
+    ) = "kl_gpu_draw_mesh"
+    fn end_frame() = "kl_gpu_end_frame"
+    fn poll_input(mut state: [f32]) -> u32 = "kl_gpu_poll_input"
+    fn save_screenshot_ppm(path: [u8]) -> u32 = "kl_gpu_save_screenshot_ppm"
+    fn now_ns() -> u64 = "kl_gpu_now_ns"
+}

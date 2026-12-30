@@ -1,0 +1,170 @@
+namespace klotor
+
+/// A room placement parsed from a `.lyt` area layout file.
+pub struct LytRoom {
+    pub model: str
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// A doorhook placement parsed from a `.lyt` file.
+pub struct LytDoorHook {
+    pub room: str
+    pub door_name: str
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub qw: f32
+}
+
+/// Parsed `.lyt` room layout.
+pub struct LytLayout {
+    pub rooms: Vec<LytRoom>
+    pub door_hooks: Vec<LytDoorHook>
+}
+
+/// Visibility entry for one room in a `.vis` file.
+pub struct VisEntry {
+    pub room: str
+    pub visible_rooms: Vec<str>
+}
+
+/// Parsed `.vis` room visibility graph.
+pub struct VisGraph {
+    pub entries: Vec<VisEntry>
+}
+
+/// Split an ASCII line on spaces/tabs into non-empty tokens.
+priv fn split_ws(line: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for b in line {
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if cur.len() > 0u64 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn parse_f32_or(s: str, fallback: f32) -> f32 {
+    try {
+        std.num.parse_f64(s)?.to_f32()
+    } catch {
+        std.Malformed { .. } => fallback
+    }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+/// Parse an ASCII `.lyt` room layout file.
+pub fn parse_lyt(data: [u8]) -> LytLayout {
+    let rooms = Vec.new<LytRoom>()
+    let door_hooks = Vec.new<LytDoorHook>()
+    let at: u64 = 0u64
+    let mode: u32 = 0u32 // 0 = idle, 1 = rooms, 2 = doorhooks
+    let remaining: u64 = 0u64
+
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let toks = split_ws(data[start..end])
+        if toks.is_empty() {
+            continue
+        }
+        let head = ascii_lower(toks[0].clone())
+        if head == "#" || head == "beginlayout" || head == "donelayout" || head == "filedependancy" {
+            continue
+        }
+        if head == "roomcount" && toks.len() >= 2u64 {
+            mode = 1u32
+            remaining = parse_u64_or(toks[1].clone(), 0u64)
+            continue
+        }
+        if head == "doorhookcount" && toks.len() >= 2u64 {
+            mode = 2u32
+            remaining = parse_u64_or(toks[1].clone(), 0u64)
+            continue
+        }
+        if head == "trackcount" || head == "obstaclecount" {
+            mode = 0u32
+            remaining = 0u64
+            continue
+        }
+
+        if mode == 1u32 && remaining > 0u64 && toks.len() >= 4u64 {
+            let model = ascii_lower(toks[0].clone())
+            let x = parse_f32_or(toks[1].clone(), 0.0f32)
+            let y = parse_f32_or(toks[2].clone(), 0.0f32)
+            let z = parse_f32_or(toks[3].clone(), 0.0f32)
+            rooms.push(LytRoom { model, x, y, z })
+            remaining = remaining - 1u64
+        } else if mode == 2u32 && remaining > 0u64 && toks.len() >= 9u64 {
+            let room = ascii_lower(toks[0].clone())
+            let door_name = ascii_lower(toks[1].clone())
+            let x = parse_f32_or(toks[2].clone(), 0.0f32)
+            let y = parse_f32_or(toks[3].clone(), 0.0f32)
+            let z = parse_f32_or(toks[4].clone(), 0.0f32)
+            let qx = parse_f32_or(toks[5].clone(), 0.0f32)
+            let qy = parse_f32_or(toks[6].clone(), 0.0f32)
+            let qz = parse_f32_or(toks[7].clone(), 0.0f32)
+            let qw = parse_f32_or(toks[8].clone(), 1.0f32)
+            door_hooks.push(LytDoorHook { room, door_name, x, y, z, qx, qy, qz, qw })
+            remaining = remaining - 1u64
+        }
+    }
+
+    LytLayout { rooms, door_hooks }
+}
+
+/// Parse an ASCII `.vis` room visibility file.
+pub fn parse_vis(data: [u8]) -> VisGraph {
+    let entries = Vec.new<VisEntry>()
+    let at: u64 = 0u64
+    let cur_room = ""
+    let cur_vis = Vec.new<str>()
+    let remaining: u64 = 0u64
+
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let toks = split_ws(data[start..end])
+        if toks.is_empty() {
+            continue
+        }
+        if remaining == 0u64 && toks.len() >= 2u64 {
+            if cur_room != "" {
+                entries.push(VisEntry { room: cur_room, visible_rooms: move cur_vis })
+                cur_vis = Vec.new<str>()
+            }
+            cur_room = ascii_lower(toks[0].clone())
+            remaining = parse_u64_or(toks[1].clone(), 0u64)
+        } else if remaining > 0u64 {
+            cur_vis.push(ascii_lower(toks[0].clone()))
+            remaining = remaining - 1u64
+        }
+    }
+    if cur_room != "" {
+        entries.push(VisEntry { room: cur_room, visible_rooms: move cur_vis })
+    }
+
+    VisGraph { entries }
+}

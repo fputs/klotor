@@ -1,0 +1,19 @@
+Package {
+    name: "klotor"
+    entry: "klotor.main"
+    ffi: .Some {
+        value: Ffi {
+            symbols: ["kl_*"]
+            linux: Link {
+                c_sources: [
+                    "c_host/kl_gpu.c",
+                ]
+                c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
+                libs: ["SDL3", "m"]
+            }
+        }
+    }
+    deps: [
+        Dep { name: "math", source: .Blood }
+    ]
+}
