@@ -118,7 +118,7 @@ Every module is documented in [docs/README.md](docs/README.md) as a live context
 - [ ] **Phase 3 — NWScript Bytecode VM:** Complete `NCS` decoder & stack VM, KotOR 2 `GameProfile` action dispatcher, script event queues, and global variable store.
 - [ ] **Phase 4 — Dialogue & Odyssey `.gui` System:** DPI/widescreen-scaled `.gui` renderer, `.dlg` conversation evaluator (with TSL `P1`–`P5`/`S1` script params), Main Menu, Character Creation, HUD, Journal, and Inventory.
 - [ ] **Phase 5 — d20 Combat, Force Powers, AI, Crafting & Influence:** Real-time-with-pause combat queue, KotOR 2 d20 rules, Lightsaber/Force Forms, companion AI, Influence, and Workbench/Lab crafting.
-- [ ] **Phase 6 — Saves & Full TSLRCM Playthrough:** Versioned BloodTOR save format + read-only original KotOR 2 save folder importer (`GLOBALVARS.res`, `PARTYTABLE.res`, `SAVEGAME.sav`), module transitions, galaxy map, and minigames.
+- [ ] **Phase 6 — Saves & Full TSLRCM Playthrough:** Versioned KlotOR save format + read-only original KotOR 2 save folder importer (`GLOBALVARS.res`, `PARTYTABLE.res`, `SAVEGAME.sav`), module transitions, galaxy map, and minigames.
 - [ ] **Phase 7 — Virtual TSLPatcher & Polish:** Non-destructive virtual `changes.ini` patching (`2DA`/`TLK`/`GFF`), mod load-order UI/CLI, and optional visual enhancements.
 
 ---
