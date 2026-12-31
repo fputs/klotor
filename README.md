@@ -140,21 +140,7 @@ By default, KlotOR auto-detects KotOR 2 installs on Linux (Steam) and Windows (S
 
 ## Architecture & Module Documentation
 
-Every module is documented in [docs/README.md](docs/README.md) as a live contextual reference of its architecture, data structures, and invariants:
-
-- [docs/profile.md](docs/profile.md) — `GameProfile`, Odyssey `ResType` IDs, and `ResRef` normalization
-- [docs/install.md](docs/install.md) — Cross-platform ownership verification, case-insensitive path resolution, and Workshop TSLRCM detection
-- [docs/vfs.md](docs/vfs.md) — OpenMW-style layered read-only VFS, `lips/`, stream audio, and movie resolution
-- [docs/formats/archives.md](docs/formats/archives.md) — `KEY`/`BIF`, `ERF`/`MOD`/`SAV`, and `RIM` parsers
-- [docs/formats/data.md](docs/formats/data.md) — `GFF V3.2`, `TLK V3.0`, `2DA V2.b`, `LYT`, `VIS`, and `NCS V1.0` bytecode parsers
-- [docs/formats/assets.md](docs/formats/assets.md) — `TPC`/`TGA`, binary `MDL`/`MDX` (skeletal animation & skinning), `BWM`/`WOK` AABB, `LIP V1.0`, and Miles audio normalization
-- [docs/script.md](docs/script.md) — NWScript stack VM, `STORE_STATE` closures, 877-action KotOR 2 dispatcher, and cross-module `SessionState`
-- [docs/world.md](docs/world.md) — Supermodel animation evaluator, `.lip` viseme blending, walkmesh collision/wall-sliding, hybrid `ObjectRegistry`, doors, placeables, waypoints, triggers, and party AI
-- [docs/scene.md](docs/scene.md) — Module loader, animated actors/doors, triggers, 3D audio emitters, and texture/audio caches
-- [docs/viewer.md](docs/viewer.md) — CLI subcommands, third-person & free-fly cameras, multi-pass renderer, and movie/audio players
-- [docs/gpu_host.md](docs/gpu_host.md) — `GpuHostSys` FFI boundary, cross-platform SDL3 `SDL_GPU` C host, and SPIR-V/DXIL shaders
-- [docs/audio_video_host.md](docs/audio_video_host.md) — `AudioHostSys` / `VideoHostSys` FFI boundaries, OpenAL Soft 3D audio, and FFmpeg Miles/Bink hosts
-- [docs/debug.md](docs/debug.md) — Debug-build-only structured JSONL logging (`KlLog`), `F10` QA snapshots, and `F9` live mirror
+Every module is documented in [docs/README.md](docs/README.md) as a live contextual reference of its architecture, data structures, FFI contracts, and invariants.
 
 ---
 
