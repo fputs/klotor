@@ -1,0 +1,621 @@
+namespace klotor
+
+/// Action returned by the Main Menu screen.
+pub enum MainMenuAction {
+    None
+    NewGame
+    PlayMovie(str)
+    Quit
+}
+
+/// Action returned by the In-Game Pause/Options menu (`Esc`).
+@derive(Copy, Eq, Show)
+pub enum PauseMenuAction {
+    None
+    Resume
+    OpenPanel(PanelKind)
+    ReturnMainMenu
+    Quit
+}
+
+/// Entry parsed from KotOR 2's `movies.2da` for `titlemovie_p.gui`.
+pub struct TitleMovieEntry {
+    pub resref: str
+    pub strref_name: u32
+    pub order: i32
+    pub always_show: bool
+}
+
+/// Live state for KotOR 2's 3D animated Main Menu (`mainmenu8x6_p.gui` + `mainmenu*.mdl` scene).
+pub struct MainMenuState {
+    pub bg_model: Option<UploadedDynamicModel>
+    pub anim_lib: AnimLibrary
+    pub bg_anim: AnimPlayer
+    pub particles: ParticleSystem
+    pub music_src: u32
+    pub show_movies: bool
+    pub movie_entries: Vec<TitleMovieEntry>
+    pub movie_scroll: u64
+    pub focused_tag: str
+    pub notice_text: str
+    pub notice_timer: f32
+    pub elapsed: f32
+}
+
+priv fn parse_u32_cell(s: str, fallback: u32) -> u32 {
+    let v: u64 = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fallback.to_u64()
+        std.Overflow { .. } => fallback.to_u64()
+    }
+    v.to_u32()
+}
+
+priv fn parse_i32_cell(s: str, fallback: i32) -> i32 {
+    let v: i64 = try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => fallback.to_i64()
+        std.Overflow { .. } => fallback.to_i64()
+    }
+    v.to_i32()
+}
+
+priv fn load_title_movies(vfs: Vfs) -> Vec<TitleMovieEntry> needs { std.sys.Fs } {
+    let entries = Vec.new<TitleMovieEntry>()
+    let raw_opt: Option<Vec<u8>> = try {
+        vfs.read_resource("movies.2da")?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    if raw_opt is .Some(bytes) {
+        let parsed: Option<TwoDaTable> = try {
+            Option.Some(parse_2da(bytes)?)
+        } catch {
+            FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+        }
+        if parsed is .Some(tbl) {
+            for r in 0u64..tbl.row_labels.len() {
+                let stem = ascii_lower(tbl.row_labels[r])
+                if stem == "" { continue }
+                let sr = if tbl.cell(r, "strrefname") is .Some(s) { parse_u32_cell(s, 0xFFFF_FFFFu32) } else { 0xFFFF_FFFFu32 }
+                let ord = if tbl.cell(r, "order") is .Some(s) { parse_i32_cell(s, r.to_i32()) } else { r.to_i32() }
+                let ash = if tbl.cell(r, "alwaysshow") is .Some(s) { parse_i32_cell(s, 0i32) != 0i32 } else { false }
+                entries.push(TitleMovieEntry { resref: stem, strref_name: sr, order: ord, always_show: ash })
+            }
+            // Insertion sort by `order` ascending
+            for i in 1u64..entries.len() {
+                let j = i
+                while j > 0u64 && entries[j].order < entries[j - 1u64].order {
+                    let a_r = entries[j - 1u64].resref.clone()
+                    let a_s = entries[j - 1u64].strref_name
+                    let a_o = entries[j - 1u64].order
+                    let a_w = entries[j - 1u64].always_show
+                    entries[j - 1u64] = TitleMovieEntry {
+                        resref: entries[j].resref.clone(),
+                        strref_name: entries[j].strref_name,
+                        order: entries[j].order,
+                        always_show: entries[j].always_show,
+                    }
+                    entries[j] = TitleMovieEntry { resref: a_r, strref_name: a_s, order: a_o, always_show: a_w }
+                    j = j - 1u64
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        let ord: i32 = 0i32
+        for k in vfs.movies.keys() {
+            entries.push(TitleMovieEntry { resref: k.clone(), strref_name: 0xFFFF_FFFFu32, order: ord, always_show: true })
+            ord = ord + 1i32
+        }
+    }
+    entries
+}
+
+priv fn start_main_menu_music(vfs: Vfs, headless: bool) -> u32 needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if headless {
+        return 0u32
+    }
+    let acache = Map.new<str, u32>()
+    // `ambientmusic.2da` row 0 is `mus_main` ("The Sith Lords" main theme).
+    let mnames: [str; 3] = ["mus_main", "mus_sion", "mus_sith"]
+    for mn in mnames {
+        let bid: u32 = try {
+            load_or_cache_audio(vfs, mn, false, mut acache)?
+        } catch {
+            std.sys.IoError { .. } => 0u32
+        }
+        if bid != 0u32 {
+            return AudioHostSys.play_2d(bid, 0.45f32, 1u32)
+        }
+    }
+    0u32
+}
+
+/// Initialize the Main Menu screen, loading `mainmenu01.mdl`, `movies.2da`, and `mus_main`.
+pub fn MainMenuState.init(
+    vfs: Vfs,
+    white_tex: u32,
+    grey_tex: u32,
+    headless: bool,
+) -> MainMenuState needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let anim_lib = AnimLibrary.new()
+    let bg_model: Option<UploadedDynamicModel> = {
+        let candidates: [str; 4] = ["mainmenu01", "mainmenu", "mainmenu02", "mainmenu_model"]
+        let chosen: Option<UploadedDynamicModel> = .None
+        for cname in candidates {
+            if upload_standalone_dynamic_model(vfs, cname, "", white_tex, grey_tex, mut anim_lib) is .Some(m) {
+                chosen = .Some(move m)
+                break
+            }
+        }
+        chosen
+    }
+
+    let init_anim = if bg_model is .Some(bm) {
+        resolve_first_anim(anim_lib, bm.model.name, ["default", "pause1", "idle"], "default")
+    } else {
+        "default"
+    }
+    let bg_anim = AnimPlayer.new(init_anim, true)
+    let particles = if bg_model is .Some(bm) {
+        let ps = ParticleSystem.from_model(vfs, bm.model)
+        let init_pose = evaluate_model_pose(bm.model, anim_lib, bg_anim, .None, false)
+        ps.prewarm(bm.model, init_pose, 10.0f32)
+        ps
+    } else {
+        ParticleSystem.empty()
+    }
+
+    let music_src = start_main_menu_music(vfs, headless)
+    let movie_entries = load_title_movies(vfs)
+
+    MainMenuState {
+        bg_model,
+        anim_lib,
+        bg_anim,
+        particles,
+        music_src,
+        show_movies: false,
+        movie_entries,
+        movie_scroll: 0u64,
+        focused_tag: "BTN_NEWGAME",
+        notice_text: "",
+        notice_timer: 0.0f32,
+        elapsed: 0.0f32,
+    }
+}
+
+/// Restart Main Menu theme music if stopped (e.g. after returning from an inline Bink movie).
+pub fn MainMenuState.ensure_music(mut mm: MainMenuState, vfs: Vfs, headless: bool) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if mm.music_src == 0u32 && !headless {
+        mm.music_src = start_main_menu_music(vfs, headless)
+    }
+}
+
+/// Stop Main Menu music when leaving the menu.
+pub fn MainMenuState.stop_music(mut mm: MainMenuState) needs { AudioHostSys } {
+    if mm.music_src != 0u32 {
+        AudioHostSys.stop(mm.music_src)
+        mm.music_src = 0u32
+    }
+}
+
+/// Compute `mainmenu*.mdl`'s authentic `camerahook` camera view & draw the animated 3D Main Menu scene
+/// stationary at native MDL scale and pass order (opaque -> lit additive floor -> depth-tested smoke).
+pub fn MainMenuState.draw_3d_bg(
+    mut mm: MainMenuState,
+    dt: f32,
+    _vw: f32,
+    _vh: f32,
+    proj: [f32; 16],
+    view_fallback: [f32; 16],
+    mut bone_scratch: Vec<f32>,
+) needs { GpuHostSys } {
+    mm.elapsed = mm.elapsed + dt
+    if mm.notice_timer > 0.0f32 {
+        mm.notice_timer = mm.notice_timer - dt
+        if mm.notice_timer <= 0.0f32 {
+            mm.notice_text = ""
+        }
+    }
+    let .Some(bm) = mm.bg_model else { return }
+    let clip_len = if mm.anim_lib.find_clip(bm.model.name, mm.bg_anim.current_anim) is .Some(c) {
+        c.2
+    } else {
+        4.0f32
+    }
+    let _done = mm.bg_anim.advance(dt, clip_len)
+    let pose = evaluate_model_pose(bm.model, mm.anim_lib, mm.bg_anim, .None, false)
+
+    let vp_world = if pose.find_node_mat(bm.model, "camerahook") is .Some(cmat) {
+        let ex = cmat[12]
+        let ey = cmat[13]
+        let ez = cmat[14]
+        let view_hook: [f32; 16] = [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, -1.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            -ex,    -ez,    ey,     1.0f32,
+        ]
+        mat4_mul(proj, view_hook)
+    } else {
+        mat4_mul(proj, view_fallback)
+    }
+
+    // Pass 1: Opaque meshes (`Plane01` 4:3 teal-line backdrop and Darth Sion) at native MDL scale.
+    for gm in bm.gpu_meshes {
+        if (gm.flags & 96u32) != 0u32 { continue }
+        let nidx = gm.owner_node_idx.to_u64()
+        if nidx < pose.node_alpha.len() && pose.node_alpha[nidx] <= 0.001f32 {
+            continue
+        }
+        if gm.is_skinned {
+            let bcnt = build_skin_palette(bm.model, pose, gm.sub_idx, mut bone_scratch)
+            GpuHostSys.draw_skinned_mesh(gm.mesh_id, vp_world, bone_scratch.view_of(), bcnt, gm.diffuse_tex, gm.lightmap_tex, gm.flags)
+        } else {
+            let nmat = if nidx < pose.node_world.len() { pose.node_world[nidx] } else { mat4_identity() }
+            GpuHostSys.draw_mesh(gm.mesh_id, mat4_mul(vp_world, nmat), gm.diffuse_tex, gm.lightmap_tex, gm.flags)
+        }
+    }
+
+    // Pass 2: Translucent / additive meshes (`floor_01` with `InnerMenu` dark indigo-purple floor),
+    // illuminated per-vertex by `mainmenu01.mdl`'s `AuroraLight01/03/04` lights BEFORE smoke so the
+    // rolling mist billows cleanly over the floor surface and horizon edge.
+    for gm in bm.gpu_meshes {
+        if (gm.flags & 96u32) == 0u32 { continue }
+        let nidx = gm.owner_node_idx.to_u64()
+        if nidx < pose.node_alpha.len() && pose.node_alpha[nidx] <= 0.001f32 {
+            continue
+        }
+        let nmat = if nidx < pose.node_world.len() { pose.node_world[nidx] } else { mat4_identity() }
+        draw_lit_additive_submesh(
+            bm.model,
+            pose,
+            gm.sub_idx,
+            gm.diffuse_tex,
+            vp_world,
+            nmat,
+            (gm.flags & 32u32) != 0u32,
+        )
+    }
+
+    // Pass 3: Depth-tested MDL smoke/mist particle emitters (`Mist`, `Mist01`, `Fx_PuffySand*`)
+    // billowing over `floor_01` and depth-testing naturally around Darth Sion.
+    mm.particles.step_and_draw(
+        dt,
+        bm.model,
+        pose,
+        vp_world,
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    )
+}
+
+priv fn menu_tlk(tlk: Option<TlkTable>, strref: u32, fallback: str) -> str {
+    if tlk is .Some(table) {
+        if table.get_text(strref) is .Some(s) {
+            let cleaned = strip_odyssey_brace_tags(s)
+            if cleaned != "" {
+                return cleaned
+            }
+        }
+    }
+    fallback.clone()
+}
+
+/// Step & draw KlotOR's Native-Styled Modern Main Menu & Movies overlay over the live 3D Darth Sion scene.
+pub fn MainMenuState.step_and_draw_ui(
+    mut mm: MainMenuState,
+    vfs: Vfs,
+    tlk: Option<TlkTable>,
+    inp: UiInputFrame,
+    mut ui: UiRenderer,
+) -> MainMenuAction needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+    let pal = ui.theme.palette
+
+    if mm.show_movies {
+        if inp.has_key(KL_KEY_ESC) {
+            ui.play_sfx(vfs, ui.theme.sfx_click)
+            mm.show_movies = false
+            return .None
+        }
+        ui.draw_rect(UiRect { x: 0.0f32, y: 0.0f32, w: m.vw, h: m.vh }, pal.scrim, .None)
+
+        let modal_w = if m.vw * 0.62f32 > 760.0f32 * s { 760.0f32 * s } else { m.vw * 0.62f32 }
+        let modal_h = m.vh * 0.76f32
+        let mr = UiRect { x: (m.vw - modal_w) * 0.5f32, y: (m.vh - modal_h) * 0.5f32, w: modal_w, h: modal_h }
+        let movies_title = ui.theme.tlk_label(tlk, "menu.btn_movies", "Movies")
+        let inner = ui.draw_panel(vfs, mr, movies_title, true, s)
+
+        let rows = Vec.new<UiListItem>()
+        let playable_resrefs = Vec.new<str>()
+        for me in mm.movie_entries {
+            if vfs.movies.get_view(me.resref).is_none() {
+                continue
+            }
+            let title = if me.strref_name != 0xFFFF_FFFFu32 {
+                menu_tlk(tlk, me.strref_name, me.resref)
+            } else {
+                me.resref.clone()
+            }
+            rows.push(UiListItem {
+                label: title,
+                sublabel: me.resref.clone(),
+                icon: "",
+                accent_gold: me.always_show,
+                muted: false,
+            })
+            playable_resrefs.push(me.resref.clone())
+        }
+
+        let (top_info, rest) = inner.split_top(24.0f32 * s, 8.0f32 * s)
+        ui.draw_styled_text(
+            vfs, .Small, "Unlocked Movies: ${playable_resrefs.len()} / ${mm.movie_entries.len()}",
+            top_info, s, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(top_info),
+        )
+        let (list_r, footer_r) = rest.split_bottom(m.btn_h, 12.0f32 * s)
+        let picked = ui.scroll_list(vfs, inp, "mm_movie", list_r, rows.view_of(), mut mm.movie_scroll, 0xFFFF_FFFFu64, 34.0f32 * s, s)
+
+        let back_r = UiRect { x: footer_r.x + footer_r.w - 160.0f32 * s, y: footer_r.y, w: 160.0f32 * s, h: footer_r.h }
+        let back_lbl = ui.theme.tlk_label(tlk, "confirm.btn_cancel", "Back")
+        let back_resp = ui.button(vfs, inp, "mm_movies_back", back_r, back_lbl, UiButtonOpts { selected: false, disabled: false, primary: false, icon: "", hotkey: "Esc" }, s)
+        if back_resp.clicked {
+            mm.show_movies = false
+        }
+        if picked is .Some(idx) && idx < playable_resrefs.len() {
+            return .PlayMovie(playable_resrefs[idx].clone())
+        }
+        return .None
+    }
+
+    // Main Menu right-anchored column leaving Darth Sion unobstructed in the live 3D scene.
+    let col_w = 320.0f32 * s
+    let right_margin = 52.0f32 * s
+    let col_x = m.vw - col_w - right_margin
+    // Bundled square `assets/klotor_logo.tga` project emblem + wordmark lockup (falls back to VFS logo if absent).
+    let logo_path = std.path.join("assets", "klotor_logo.tga")
+    let klotor_logo_tex = ui.load_local_tga(logo_path)
+    let logo_w = if klotor_logo_tex != 0u32 { 204.0f32 * s } else { col_w * 0.92f32 }
+    let logo_h = if klotor_logo_tex != 0u32 { 204.0f32 * s } else { logo_w * 0.54f32 }
+    let btn_gap = 10.0f32 * s
+    let btn_h = 44.0f32 * s
+    let menu_ids: [str; 5] = ["BTN_NEWGAME", "BTN_LOADGAME", "BTN_MOVIES", "BTN_OPTIONS", "BTN_EXIT"]
+    let menu_labels: [str; 5] = [
+        ui.theme.tlk_label(tlk, "menu.btn_newgame", "New Game"),
+        ui.theme.tlk_label(tlk, "menu.btn_loadgame", "Load Game"),
+        ui.theme.tlk_label(tlk, "menu.btn_movies", "Movies"),
+        ui.theme.tlk_label(tlk, "menu.btn_options", "Options"),
+        ui.theme.tlk_label(tlk, "menu.btn_exit", "Exit"),
+    ]
+    let stack_h = logo_h + 24.0f32 * s + 5.0f32 * btn_h + 4.0f32 * btn_gap + 28.0f32 * s
+    let start_y = (m.vh - stack_h) * 0.5f32
+
+    // Keyboard Up/Down focus navigation across the 5 menu items.
+    let focus_idx: u64 = 0u64
+    for i in 0u64..5u64 {
+        if ascii_lower(menu_ids[i]) == ascii_lower(mm.focused_tag) {
+            focus_idx = i
+            break
+        }
+    }
+    if inp.has_key(KL_KEY_UP) {
+        focus_idx = if focus_idx == 0u64 { 4u64 } else { focus_idx - 1u64 }
+        mm.focused_tag = menu_ids[focus_idx].clone()
+        ui.play_sfx(vfs, ui.theme.sfx_hover)
+    } else if inp.has_key(KL_KEY_DOWN) {
+        focus_idx = (focus_idx + 1u64) % 5u64
+        mm.focused_tag = menu_ids[focus_idx].clone()
+        ui.play_sfx(vfs, ui.theme.sfx_hover)
+    }
+
+    // Translucent dark KotOR-framed panel behind the right menu stack so controls pop cleanly over rolling mist.
+    let chrome_r = UiRect {
+        x: col_x - 20.0f32 * s,
+        y: start_y - 18.0f32 * s,
+        w: col_w + 40.0f32 * s,
+        h: stack_h + 36.0f32 * s,
+    }
+    ui.draw_rect(chrome_r.inset(3.0f32 * s, 3.0f32 * s), ui_rgba(pal.surface_bg.r, pal.surface_bg.g, pal.surface_bg.b, 0.74f32), .None)
+    ui.draw_gui_border(vfs, chrome_r, ui.theme.panel_frame, s, 0.92f32, false, .None)
+
+    // Title emblem: bundled KlotOR project logo (`assets/klotor_logo.tga`), falling back to VFS logo or styled text.
+    let logo_r = UiRect { x: col_x + (col_w - logo_w) * 0.5f32, y: start_y, w: logo_w, h: logo_h }
+    if klotor_logo_tex != 0u32 {
+        ui.draw_tex(logo_r, klotor_logo_tex, k2_white(1.0f32), 0u32, .Some(logo_r))
+    } else {
+        let logo_info = ui.load_tex_info(vfs, ui.theme.logo_tex)
+        if logo_info.tex_id != 0u32 {
+            let lflags = if logo_info.additive { 1u32 } else { 0u32 }
+            ui.draw_tex_uv(logo_r, logo_info.tex_id, 0.0f32, 0.23f32, 1.0f32, 0.77f32, k2_white(1.0f32), lflags, .Some(logo_r))
+        } else {
+            let (t1, t2) = logo_r.split_top(logo_h * 0.56f32, 4.0f32 * s)
+            ui.draw_styled_text_shadow(vfs, .Heading, "KLOTOR", t1, s, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(t1))
+            ui.draw_styled_text_shadow(vfs, .Small, "ODYSSEY ENGINE", t2, s, pal.primary_bright, UI_ALIGN_HCENTER | UI_ALIGN_TOP, false, .Some(t2))
+        }
+    }
+
+    let div_y = start_y + logo_h + 10.0f32 * s
+    ui.draw_rect(UiRect { x: col_x, y: div_y, w: col_w, h: 1.0f32 }, pal.divider, .None)
+
+    let activate = ""
+    let btn_y = div_y + 14.0f32 * s
+    for i in 0u64..5u64 {
+        let br = UiRect { x: col_x, y: btn_y + i.to_f32() * (btn_h + btn_gap), w: col_w, h: btn_h }
+        let is_sel = i == focus_idx
+        let resp = ui.button(
+            vfs, inp, menu_ids[i], br, menu_labels[i],
+            UiButtonOpts { selected: is_sel, disabled: false, primary: i == 0u64, icon: "", hotkey: "" },
+            s,
+        )
+        if resp.hovered && focus_idx != i {
+            mm.focused_tag = menu_ids[i].clone()
+        }
+        if resp.clicked {
+            activate = ascii_lower(menu_ids[i])
+        }
+    }
+    if activate == "" && inp.has_key(KL_KEY_RETURN) {
+        ui.play_sfx(vfs, ui.theme.sfx_click)
+        activate = ascii_lower(mm.focused_tag)
+    }
+
+    let footer_r = UiRect { x: col_x, y: btn_y + 5.0f32 * (btn_h + btn_gap) + 2.0f32 * s, w: col_w, h: 20.0f32 * s }
+    let prof_lbl = match vfs.profile {
+        .Kotor1 => "KlotOR Engine  -  KotOR I"
+        .Kotor2 => "KlotOR Engine  -  KotOR II"
+    }
+    ui.draw_styled_text(vfs, .Badge, prof_lbl, footer_r, s, pal.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(footer_r))
+
+    let chosen_action: MainMenuAction = .None
+    if activate == "btn_newgame" {
+        chosen_action = .NewGame
+    } else if activate == "btn_loadgame" {
+        mm.notice_text = "Save/Load arrives in Milestone 6 - select New Game to begin."
+        mm.notice_timer = 4.5f32
+    } else if activate == "btn_movies" {
+        mm.show_movies = true
+    } else if activate == "btn_options" {
+        mm.notice_text = "Controls: WASD move, R-drag orbit, Tab party, U/I/C/J/B/M panels, Space pause, F3 free-cam"
+        mm.notice_timer = 5.5f32
+    } else if activate == "btn_exit" {
+        chosen_action = .Quit
+    }
+
+    if inp.has_key(KL_KEY_ESC) {
+        chosen_action = .Quit
+    }
+
+    if mm.notice_text != "" {
+        let nw = if m.vw * 0.72f32 > 820.0f32 * s { 820.0f32 * s } else { m.vw * 0.72f32 }
+        let nr = UiRect { x: (m.vw - nw) * 0.5f32, y: m.vh - 54.0f32 * s, w: nw, h: 36.0f32 * s }
+        ui.draw_rect(nr.inset(2.0f32 * s, 2.0f32 * s), pal.surface_bg, .None)
+        ui.draw_gui_border(vfs, nr, ui.theme.card_frame, s, 0.94f32, false, .None)
+        ui.draw_styled_text(vfs, .Small, mm.notice_text, nr.inset(12.0f32 * s, 2.0f32 * s), s, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(nr))
+    }
+
+    chosen_action
+}
+
+/// Step & draw KlotOR's Native-Styled Modern in-game Pause / Options screen with shared RPG tab bar.
+pub fn step_and_draw_pause_menu(
+    vfs: Vfs,
+    tlk: Option<TlkTable>,
+    session: SessionState,
+    inp: UiInputFrame,
+    mut ui: UiRenderer,
+) -> PauseMenuAction needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    if inp.has_key(KL_KEY_ESC) {
+        ui.play_sfx(vfs, ui.theme.sfx_click)
+        return .Resume
+    }
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+    let pal = ui.theme.palette
+
+    ui.draw_rect(UiRect { x: 0.0f32, y: 0.0f32, w: m.vw, h: m.vh }, pal.scrim, .None)
+
+    let outer = UiRect.safe_modal_frame(m.vw, m.vh, 1120.0f32 * s, m.pad_lg)
+    let (tab_r, main_r) = outer.split_top(m.header_h, m.gap)
+
+    // Shared 7-tab top RPG bar (Options highlighted)
+    let tab_labels: [str; 7] = [
+        ui.theme.tlk_label(tlk, "equ.lbl_title", "Equipment"),
+        ui.theme.tlk_label(tlk, "inv.lbl_inv", "Inventory"),
+        ui.theme.tlk_label(tlk, "char.lbl_title", "Character"),
+        ui.theme.tlk_label(tlk, "jrl.lbl_title", "Journal"),
+        ui.theme.tlk_label(tlk, "msg.lbl_messages", "Messages"),
+        ui.theme.tlk_label(tlk, "map.lbl_title", "Map"),
+        ui.theme.tlk_label(tlk, "opt.lbl_title", "Options"),
+    ]
+    let tab_done: [bool; 7] = [false, false, false, false, false, false, false]
+    let tab_dis: [bool; 7] = [false, false, false, false, false, false, false]
+    let act: PauseMenuAction = .None
+    if ui.tab_bar(vfs, inp, "pause_tab", tab_r, tab_labels, tab_done, tab_dis, 6u64, s) is .Some(ti) {
+        match ti {
+            0u64 => act = .OpenPanel(.Equipment)
+            1u64 => act = .OpenPanel(.Inventory)
+            2u64 => act = .OpenPanel(.Character)
+            3u64 => act = .OpenPanel(.Journal)
+            4u64 => act = .OpenPanel(.Messages)
+            5u64 => act = .OpenPanel(.Map)
+            _ => act = .Resume
+        }
+    }
+
+    let inner = ui.draw_panel(vfs, main_r, ui.theme.tlk_label(tlk, "opt.lbl_title", "Options"), true, s)
+    let (left_col, right_col) = inner.columns2(0.46f32, m.gap)
+
+    // Left column: Game & Session Actions
+    let btn_h = 44.0f32 * s
+    let gap = 10.0f32 * s
+    let y = left_col.y
+    let r_resume = UiRect { x: left_col.x, y, w: left_col.w, h: btn_h }
+    if ui.button(vfs, inp, "pause_resume", r_resume, ui.theme.tlk_label(tlk, "opt.btn_exit", "Return to Game"), UiButtonOpts { selected: false, disabled: false, primary: true, icon: "", hotkey: "Esc" }, s).clicked {
+        act = .Resume
+    }
+    y = y + btn_h + gap
+    let r_save = UiRect { x: left_col.x, y, w: left_col.w, h: btn_h }
+    let _sresp = ui.button(vfs, inp, "pause_save", r_save, ui.theme.tlk_label(tlk, "opt.btn_savegame", "Save Game"), UiButtonOpts { selected: false, disabled: true, primary: false, icon: "", hotkey: "M6" }, s)
+    y = y + btn_h + gap
+    let r_load = UiRect { x: left_col.x, y, w: left_col.w, h: btn_h }
+    let _lresp = ui.button(vfs, inp, "pause_load", r_load, ui.theme.tlk_label(tlk, "opt.btn_loadgame", "Load Game"), UiButtonOpts { selected: false, disabled: true, primary: false, icon: "", hotkey: "M6" }, s)
+    y = y + btn_h + gap * 1.8f32
+    let r_menu = UiRect { x: left_col.x, y, w: left_col.w, h: btn_h }
+    if ui.button(vfs, inp, "pause_menu", r_menu, ui.theme.tlk_label(tlk, "opt.btn_quit", "Quit to Main Menu"), UiButtonOpts.normal(), s).clicked {
+        act = .ReturnMainMenu
+    }
+    y = y + btn_h + gap
+    let r_quit = UiRect { x: left_col.x, y, w: left_col.w, h: btn_h }
+    if ui.button(vfs, inp, "pause_quit", r_quit, ui.theme.tlk_label(tlk, "menu.btn_exit", "Exit Game"), UiButtonOpts.normal(), s).clicked {
+        act = .Quit
+    }
+
+    // Right column: Active Character Summary + Controls Reference
+    let (char_card_r, ctrl_card_r) = right_col.split_top(140.0f32 * s, m.gap)
+    let char_in = ui.draw_panel(vfs, char_card_r, "", false, s)
+    let sh = session.pc_sheet
+    let port_sz = char_in.h
+    let (port_r, info_r) = char_in.split_left(port_sz, 12.0f32 * s)
+    if sh.portrait != "" {
+        let pinfo = ui.load_tex_info(vfs, sh.portrait)
+        if pinfo.tex_id != 0u32 {
+            ui.draw_tex(port_r, pinfo.tex_id, k2_white(1.0f32), 0u32, .Some(port_r))
+        }
+    }
+    ui.draw_gui_border(vfs, port_r, ui.theme.slot_owned, s, 1.0f32, false, .None)
+
+    let (name_r, rest1) = info_r.split_top(26.0f32 * s, 4.0f32 * s)
+    let (cls_r, bars_r) = rest1.split_top(20.0f32 * s, 8.0f32 * s)
+    ui.draw_styled_text(vfs, .Title, sh.name, name_r, s, pal.highlight, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(name_r))
+    ui.draw_styled_text(vfs, .Small, "${class_display_name(sh.class_id)}  -  Level ${sh.level}", cls_r, s, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(cls_r))
+    let (hp_r, fp_r) = bars_r.split_top(20.0f32 * s, 6.0f32 * s)
+    let hp_f = if sh.max_hp > 0i32 { sh.hp.to_f32() / sh.max_hp.to_f32() } else { 1.0f32 }
+    let fp_f = if sh.max_fp > 0i32 { sh.fp.to_f32() / sh.max_fp.to_f32() } else { 1.0f32 }
+    ui.progress_bar(vfs, hp_r, hp_f, pal.hp_red, "VP ${sh.hp} / ${sh.max_hp}", s)
+    ui.progress_bar(vfs, UiRect { x: fp_r.x, y: fp_r.y, w: fp_r.w, h: 20.0f32 * s }, fp_f, pal.fp_blue, "FP ${sh.fp} / ${sh.max_fp}", s)
+
+    let ctrl_in = ui.draw_panel(vfs, ctrl_card_r, "Controls", false, s)
+    let help_lines: [(str, str); 8] = [
+        ("Move / Orbit", "WASD  /  Right-Drag"),
+        ("Interact / Force Lock", "F / Click  /  Shift+F"),
+        ("Tactical Pause", "Space"),
+        ("Switch Party Leader", "Tab"),
+        ("Swap Weapon Set", "X / HUD Button"),
+        ("RPG Panels", "U  I  C  J  B  M"),
+        ("Free-Fly Camera", "F3"),
+        ("QA Snapshot / Mirror", "F10  /  F9  (debug)"),
+    ]
+    let row_h = 26.0f32 * s
+    for hi in 0u64..8u64 {
+        let rr = UiRect { x: ctrl_in.x, y: ctrl_in.y + hi.to_f32() * row_h, w: ctrl_in.w, h: row_h }
+        if rr.y + rr.h > ctrl_in.y + ctrl_in.h { break }
+        ui.stat_row(vfs, rr, help_lines[hi].0, help_lines[hi].1, "", 0i32, s)
+    }
+
+    act
+}

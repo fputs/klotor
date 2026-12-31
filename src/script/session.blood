@@ -135,7 +135,13 @@ pub fn GlobalVarStore.set_location(mut store: GlobalVarStore, name: str, val: Sc
     store.mutated.insert(move mkey, move mval)
 }
 
-/// Persistent cross-module session state (globals, journal, companion influence, party roster, clock).
+/// Feedback or dialogue history line recorded in `SessionState.messages_log`.
+pub struct FeedbackMessage {
+    pub kind: str
+    pub text: str
+}
+
+/// Persistent cross-module session state (globals, journal, companion influence, party roster, RPG sheets, inventory, clock).
 pub struct SessionState {
     pub globals: GlobalVarStore
     pub journal: Map<str, i32>
@@ -143,6 +149,15 @@ pub struct SessionState {
     pub available_npcs: Map<i32, str>
     pub party_members: Vec<i32>
     pub party_leader_npc: i32
+    pub pc_sheet: CharacterSheet
+    pub party_inventory: Vec<ItemInstance>
+    pub party_credits: i32
+    pub custom_tokens: Map<i32, str>
+    pub messages_log: Vec<FeedbackMessage>
+    pub active_party_slot: u64
+    pub solo_mode: bool
+    pub toast_text: str
+    pub toast_timer: f32
     pub game_time_sec: f32
     pub rng_state: u32
 }
@@ -155,9 +170,66 @@ pub fn SessionState.new(move globals: GlobalVarStore) -> SessionState {
         available_npcs: Map.new<i32, str>(),
         party_members: Vec.new<i32>(),
         party_leader_npc: -1i32,
+        pc_sheet: CharacterSheet.default_exile(1i32, CLASS_JEDI_SENTINEL),
+        party_inventory: Vec.new<ItemInstance>(),
+        party_credits: 150i32,
+        custom_tokens: Map.new<i32, str>(),
+        messages_log: Vec.new<FeedbackMessage>(),
+        active_party_slot: 0u64,
+        solo_mode: false,
+        toast_text: "",
+        toast_timer: 0.0f32,
         game_time_sec: 0.0f32,
         rng_state: 0x13579BDFu32,
     }
+}
+
+/// Record a feedback / dialogue history entry and optionally display a HUD toast banner.
+pub fn SessionState.push_message(mut sess: SessionState, kind: str, text: str, show_toast: bool) {
+    if text == "" {
+        return
+    }
+    if sess.messages_log.len() > 250u64 {
+        let _old: Option<FeedbackMessage> = try {
+            Option.Some(sess.messages_log.remove(0u64)?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+    }
+    sess.messages_log.push(FeedbackMessage { kind: kind.clone(), text: text.clone() })
+    if show_toast {
+        sess.toast_text = text.clone()
+        sess.toast_timer = 4.0f32
+    }
+}
+
+pub fn SessionState.set_custom_token(mut sess: SessionState, token_id: i32, val: str) {
+    sess.custom_tokens.insert(token_id, val.clone())
+}
+
+pub fn SessionState.get_custom_token(sess: SessionState, token_id: i32) -> str {
+    if sess.custom_tokens.get_view(token_id) is .Some(v) {
+        v.to_owned()
+    } else {
+        ""
+    }
+}
+
+/// Add an item to shared party inventory (stacking identical resrefs when non-unique).
+pub fn SessionState.add_party_item(mut sess: SessionState, move item: ItemInstance) {
+    for i in 0u64..sess.party_inventory.len() {
+        if sess.party_inventory[i].resref == item.resref && item.resref != "" && !item.plot && item.equipable_slots == 0u32 {
+            sess.party_inventory[i].stack_size = sess.party_inventory[i].stack_size + item.stack_size
+            return
+        }
+    }
+    sess.party_inventory.push(move item)
+}
+
+/// Adjust party credits (`delta` positive or negative, clamped >= 0).
+pub fn SessionState.modify_credits(mut sess: SessionState, delta: i32) {
+    let next = sess.party_credits + delta
+    sess.party_credits = if next < 0i32 { 0i32 } else { next }
 }
 
 /// Deterministic xorshift32 PRNG step used by NWScript `Random(n)` and `d2`..`d100`.

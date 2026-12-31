@@ -1,0 +1,885 @@
+namespace klotor
+
+/// One passing player reply choice presented in the Dialogue or Computer terminal UI.
+pub struct DialogueReplyOption {
+    pub reply_idx: u32
+    pub display_text: str
+    pub is_continue: bool
+}
+
+/// Evaluated cinematic dialogue camera pose (`eye`, `forward`, `fov_rad`).
+@derive(Copy, Show)
+pub struct DialogueCameraPose {
+    pub ex: f32
+    pub ey: f32
+    pub ez: f32
+    pub fx: f32
+    pub fy: f32
+    pub fz: f32
+    pub fov_rad: f32
+}
+
+/// Split a full name into `(first_name, last_name)` at the first ASCII space.
+priv fn split_full_name(full: str) -> (str, str) {
+    let raw = std.bytes.of_str(full)
+    let first = std.bytes.Bytes.new()
+    let last = std.bytes.Bytes.new()
+    let seen_space = false
+    for b in raw {
+        if !seen_space && b == 32u8 {
+            seen_space = true
+        } else if !seen_space {
+            first.push_byte(b)
+        } else {
+            last.push_byte(b)
+        }
+    }
+    let f = first.to_str() ?? "Exile"
+    let l = last.to_str() ?? ""
+    (f, if l != "" { l } else { f.clone() })
+}
+
+/// Resolve a single KotOR `<...>` dialogue token (case-insensitive for standard tokens + `<CUSTOMn>`).
+priv fn resolve_single_token(token: str, session: SessionState) -> Option<str> {
+    let low = ascii_lower(token)
+    let is_fem = session.pc_sheet.gender == 1i32
+    let (first_n, last_n) = split_full_name(session.pc_sheet.name)
+
+    if low == "fullname" { return .Some(session.pc_sheet.name.clone()) }
+    if low == "firstname" { return .Some(first_n) }
+    if low == "lastname" { return .Some(last_n) }
+    if low.starts_with("custom") {
+        let raw = std.bytes.of_str(low)
+        if raw.len() > 6u64 {
+            let num_str = std.text.from_utf8_lossy(raw[6u64..raw.len()])
+            let tid_opt: Option<i64> = try {
+                Option.Some(std.num.parse_i64(num_str)?)
+            } catch {
+                std.Malformed { .. } => Option.None
+                std.Overflow { .. } => Option.None
+            }
+            if tid_opt is .Some(tid) {
+                return .Some(session.get_custom_token(tid.to_i32()))
+            }
+        }
+        return .Some("")
+    }
+
+    // Standard KotOR gender tokens `<MaleForm/FemaleForm>` (preserving capitalization of first letter).
+    let raw = std.bytes.of_str(token)
+    let slash_pos: i64 = -1i64
+    for i in 0u64..raw.len() {
+        if raw[i] == 47u8 { // '/'
+            slash_pos = i.to_i64()
+            break
+        }
+    }
+    if slash_pos > 0i64 && (slash_pos.to_u64() + 1u64) < raw.len() {
+        let m_part = std.text.from_utf8_lossy(raw[0u64..slash_pos.to_u64()])
+        let f_part = std.text.from_utf8_lossy(raw[slash_pos.to_u64() + 1u64..raw.len()])
+        return .Some(if is_fem { f_part } else { m_part })
+    }
+    .None
+}
+
+/// Expand all KotOR 2 dialogue tokens (`<FullName>`, `<FirstName>`, `<CUSTOMn>`, `<He/She>`, etc.)
+/// and strip Odyssey internal `{...}` voice-direction tags.
+pub fn expand_dlg_tokens(text: str, session: SessionState) -> str {
+    let cleaned = strip_odyssey_brace_tags(text)
+    let raw = std.bytes.of_str(cleaned)
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 60u8 { // '<'
+            let close: i64 = -1i64
+            let j = i + 1u64
+            while j < raw.len() && j < i + 40u64 {
+                if raw[j] == 62u8 { // '>'
+                    close = j.to_i64()
+                    break
+                }
+                if raw[j] == 60u8 {
+                    break
+                }
+                j = j + 1u64
+            }
+            if close > (i + 1u64).to_i64() {
+                let tok = std.text.from_utf8_lossy(raw[i + 1u64..close.to_u64()])
+                if resolve_single_token(tok, session) is .Some(rep) {
+                    out.push_bytes(std.bytes.of_str(rep))
+                    i = close.to_u64() + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i = i + 1u64
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Evaluate a KotOR 2 `.dlg` conditional link (`Active` + optional `Active2`, `Not`/`Not2`, `Logic`, `P1..P5`/`S1`).
+pub fn eval_dlg_link(
+    link: DlgLink,
+    owner_id: u32,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+) -> bool needs { std.sys.Fs, AudioHostSys, KlLog } {
+    let has_a = link.active != ""
+    let has_b = link.active2 != ""
+    if !has_a && !has_b {
+        return true
+    }
+
+    let cond_a = if has_a {
+        let ctx = ScriptContext.for_object(link.active, owner_id)
+        ctx.int_params = link.params_a
+        ctx.str_param = link.param_str_a.clone()
+        let raw_a = match rt.run_script(vfs, mut world, mut session, link.active, ctx) {
+            .Cond(b) => b
+            .Void => true
+            .Error(_) => false
+        }
+        if link.not_cond { !raw_a } else { raw_a }
+    } else {
+        true
+    }
+
+    if !has_b {
+        return cond_a
+    }
+
+    let cond_b = {
+        let ctx = ScriptContext.for_object(link.active2, owner_id)
+        ctx.int_params = link.params_b
+        ctx.str_param = link.param_str_b.clone()
+        let raw_b = match rt.run_script(vfs, mut world, mut session, link.active2, ctx) {
+            .Cond(b) => b
+            .Void => true
+            .Error(_) => false
+        }
+        if link.not_cond2 { !raw_b } else { raw_b }
+    }
+
+    if !has_a {
+        return cond_b
+    }
+
+    if link.logic_or {
+        cond_a || cond_b
+    } else {
+        cond_a && cond_b
+    }
+}
+
+/// Execute a `.dlg` node's dual TSL action scripts (`Script` + `Script2`, `ActionParam1..5`/`ActionParamStrA/B`)
+/// and optional `Quest` / `QuestEntry` journal update.
+priv fn exec_dlg_node_actions(
+    node: DlgNode,
+    owner_id: u32,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if node.script != "" {
+        let ctx = ScriptContext.for_object(node.script, owner_id)
+        ctx.int_params = node.action_params_a
+        ctx.str_param = node.action_str_a.clone()
+        let _o = rt.run_script(vfs, mut world, mut session, node.script, ctx)
+    }
+    if node.script2 != "" {
+        let ctx = ScriptContext.for_object(node.script2, owner_id)
+        ctx.int_params = node.action_params_b
+        ctx.str_param = node.action_str_b.clone()
+        let _o = rt.run_script(vfs, mut world, mut session, node.script2, ctx)
+    }
+    if node.quest != "" {
+        session.set_journal(node.quest, node.quest_entry.to_i32())
+        session.push_message("journal", "Journal Updated", true)
+    }
+}
+
+/// Live KotOR 2 `.dlg` conversation controller (Human, Computer terminal, and non-blocking Bark modes).
+pub struct DialogueSession {
+    pub active: bool
+    pub dlg_resref: str
+    pub dlg: DlgFile
+    pub owner_id: u32
+    pub pc_id: u32
+    pub current_entry_idx: i32
+    pub speaker_obj_id: u32
+    pub listener_obj_id: u32
+    pub speaker_name: str
+    pub current_text: str
+    pub replies: Vec<DialogueReplyOption>
+    pub replies_scroll: u64
+    pub message_scroll: u64
+    pub line_elapsed: f32
+    pub line_duration: f32
+    pub voice_src: u32
+    pub fade_type: u8
+    pub fade_length: f32
+    pub fade_delay: f32
+    pub fade_color: [f32; 3]
+    pub fade_alpha: f32
+    pub camera_model: Option<MdlModel>
+    pub camera_anim_time: f32
+    pub current_cam_anim: str
+    pub computer_log: Vec<str>
+    pub audio_cache: Map<str, u32>
+}
+
+priv fn resolve_node_text(node: DlgNode, tlk: Option<TlkTable>, session: SessionState) -> str {
+    let raw = if node.inline_text != "" {
+        node.inline_text.clone()
+    } else if tlk is .Some(t) {
+        t.get_text(node.strref) ?? ""
+    } else {
+        ""
+    }
+    expand_dlg_tokens(raw, session)
+}
+
+/// Start a new `.dlg` conversation from `Vfs`. Returns `.None` if the `.dlg` cannot be loaded or no starting link passes.
+pub fn start_dialogue_session(
+    vfs: Vfs,
+    dlg_resref: str,
+    owner_id: u32,
+    pc_id: u32,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+) -> Option<DialogueSession> needs { std.sys.Fs, AudioHostSys, KlLog } {
+    let stem = file_stem_lower(dlg_resref)
+    if stem == "" {
+        return .None
+    }
+    let raw_opt: Option<Vec<u8>> = try {
+        vfs.read_resource("${stem}.dlg")?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(bytes) = raw_opt else {
+        kl_log_warn("dlg.open", "dialogue resource not found", [.Str { key: "dlg", val: stem }])
+        return .None
+    }
+    let parsed: Option<DlgFile> = try {
+        Option.Some(parse_dlg(bytes)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+    let .Some(dlg) = parsed else {
+        kl_log_warn("dlg.open", "failed to parse .dlg", [.Str { key: "dlg", val: stem }])
+        return .None
+    }
+
+    // Load optional animated cutscene `CameraModel` (`.mdl`)
+    let cam_mdl: Option<MdlModel> = if dlg.camera_model != "" {
+        let mbytes_opt: Option<Vec<u8>> = try {
+            vfs.read_resource("${dlg.camera_model}.mdl")?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if mbytes_opt is .Some(mb) {
+            let mdx_bytes: Vec<u8> = try {
+                vfs.read_resource("${dlg.camera_model}.mdx")? ?? []
+            } catch {
+                std.sys.IoError { .. } => []
+            }
+            try {
+                Option.Some(parse_mdl(mb, mdx_bytes, vfs.profile)?)
+            } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+        } else {
+            Option.None
+        }
+    } else {
+        Option.None
+    }
+
+    rt.in_conversation = dlg.conversation_type != DLG_TYPE_BARK
+    rt.pc_speaker_id = pc_id
+
+    let ds = DialogueSession {
+        active: true,
+        dlg_resref: stem.clone(),
+        dlg,
+        owner_id,
+        pc_id,
+        current_entry_idx: -1i32,
+        speaker_obj_id: owner_id,
+        listener_obj_id: pc_id,
+        speaker_name: "",
+        current_text: "",
+        replies: Vec.new<DialogueReplyOption>(),
+        replies_scroll: 0u64,
+        message_scroll: 0u64,
+        line_elapsed: 0.0f32,
+        line_duration: 2.5f32,
+        voice_src: 0u32,
+        fade_type: 0u8,
+        fade_length: 0.0f32,
+        fade_delay: 0.0f32,
+        fade_color: [0.0f32, 0.0f32, 0.0f32],
+        fade_alpha: 0.0f32,
+        camera_model: cam_mdl,
+        camera_anim_time: 0.0f32,
+        current_cam_anim: "",
+        computer_log: Vec.new<str>(),
+        audio_cache: Map.new<str, u32>(),
+    }
+
+    // Find first passing StartingList entry
+    let chosen_entry: i32 = -1i32
+    for link in ds.dlg.starting_list {
+        if eval_dlg_link(link, owner_id, vfs, mut world, mut session, mut rt) {
+            chosen_entry = link.index.to_i32()
+            break
+        }
+    }
+    if chosen_entry < 0i32 || chosen_entry.to_u64() >= ds.dlg.entries.len() {
+        rt.in_conversation = false
+        kl_log_info("dlg.start", "no starting entry passed conditionals", [.Str { key: "dlg", val: stem }])
+        return .None
+    }
+
+    kl_log_info(
+        "dlg.start",
+        "started conversation",
+        [
+            .Str { key: "dlg", val: stem },
+            .Int { key: "type", val: ds.dlg.conversation_type.to_i64() },
+            .Int { key: "entry", val: chosen_entry.to_i64() },
+        ],
+    )
+    ds.enter_entry(chosen_entry, vfs, mut world, mut session, mut rt)
+    .Some(move ds)
+}
+
+/// Resolve an actor's pool index in `world.actors` from an `ObjectId`.
+priv fn find_actor_idx_by_id(world: WorldState, oid: u32) -> Option<u64> {
+    for i in 0u64..world.actors.len() {
+        if world.actors[i].object_id == oid && world.actors[i].alive {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Resolve a `.dlg` `AnimList.Animation` ID via mounted `dialoganimations.2da` (cached in `rt.twoda_cache`).
+priv fn resolve_dialog_anim_clip(anim_id: u32, vfs: Vfs, mut rt: ScriptRuntime) -> str needs { std.sys.Fs } {
+    if rt.twoda_cache.get_view("dialoganimations").is_none() {
+        let raw_opt: Option<Vec<u8>> = try {
+            vfs.read_resource("dialoganimations.2da")?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if raw_opt is .Some(raw) {
+            let parsed: Option<TwoDaTable> = try {
+                Option.Some(parse_2da(raw)?)
+            } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+            if parsed is .Some(tbl) {
+                rt.twoda_cache.insert("dialoganimations", move tbl)
+            }
+        }
+    }
+    let row = if anim_id >= 10000u32 { (anim_id - 10000u32).to_u64() } else { anim_id.to_u64() }
+    if rt.twoda_cache.get_view("dialoganimations") is .Some(tbl) {
+        if tbl.cell(row, "name") is .Some(nm) {
+            let low = ascii_lower(nm)
+            if low != "" && low != "****" {
+                return low
+            }
+        }
+    }
+    "talknorm"
+}
+
+/// Format an Odyssey `CameraAnimation` ID (`1200 -> cut001w`, `1201 -> cut002w`, ...) and verify against `cm.animations`.
+priv fn resolve_camera_anim_clip(cam_anim_id: u32, cm: MdlModel) -> str {
+    if cam_anim_id >= 1200u32 && cam_anim_id < 1300u32 {
+        let num = cam_anim_id - 1199u32
+        let pad = if num < 10u32 { "00$num" } else if num < 100u32 { "0$num" } else { "$num" }
+        let candidate = "cut${pad}w"
+        for a in cm.animations {
+            if ascii_lower(a.name) == candidate {
+                return candidate
+            }
+        }
+    }
+    if !cm.animations.is_empty() {
+        return ascii_lower(cm.animations[0].name)
+    }
+    "cut001w"
+}
+
+/// Enter `EntryList[entry_idx]`: play VO/LIP, run dual scripts, trigger animations, and evaluate `RepliesList`.
+pub fn DialogueSession.enter_entry(
+    mut ds: DialogueSession,
+    entry_idx: i32,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if ds.voice_src != 0u32 {
+        AudioHostSys.stop(ds.voice_src)
+        ds.voice_src = 0u32
+    }
+    if entry_idx < 0i32 || entry_idx.to_u64() >= ds.dlg.entries.len() {
+        ds.finish(false, vfs, mut world, mut session, mut rt)
+        return
+    }
+    ds.current_entry_idx = entry_idx
+    ds.line_elapsed = 0.0f32
+    ds.replies_scroll = 0u64
+    ds.message_scroll = 0u64
+
+    let eidx = entry_idx.to_u64()
+    // Extract scalar/string metadata from node before mutable borrows.
+    let speaker_tag = ds.dlg.entries[eidx].speaker.clone()
+    let listener_tag = ds.dlg.entries[eidx].listener.clone()
+    let cam_anim_id = ds.dlg.entries[eidx].camera_animation
+    if ds.camera_model is .Some(cm) {
+        let next_cam = resolve_camera_anim_clip(cam_anim_id, cm)
+        if next_cam != ds.current_cam_anim {
+            ds.current_cam_anim = next_cam
+            ds.camera_anim_time = 0.0f32
+        }
+    }
+    let vo_stem = if ds.dlg.entries[eidx].vo_resref != "" {
+        ds.dlg.entries[eidx].vo_resref.clone()
+    } else {
+        ds.dlg.entries[eidx].sound.clone()
+    }
+    let delay_raw = ds.dlg.entries[eidx].delay
+    ds.fade_type = ds.dlg.entries[eidx].fade_type
+    ds.fade_length = ds.dlg.entries[eidx].fade_length
+    ds.fade_delay = ds.dlg.entries[eidx].fade_delay
+    ds.fade_color = ds.dlg.entries[eidx].fade_color
+    // KotOR 2 FadeType: 3 = Fade In (start opaque -> clear), 4 = Fade Out (start clear -> opaque)
+    ds.fade_alpha = if ds.fade_type == 3u8 { 1.0f32 } else { 0.0f32 }
+
+    // Resolve speaker & listener objects
+    let spk_id = if speaker_tag != "" {
+        let by_tag = world.registry.find_by_tag(speaker_tag, 0u64)
+        if by_tag != OBJECT_INVALID { by_tag } else { ds.owner_id }
+    } else {
+        ds.owner_id
+    }
+    let lst_id = if listener_tag == "" || listener_tag == "player" {
+        ds.pc_id
+    } else if listener_tag == "owner" {
+        ds.owner_id
+    } else {
+        let by_tag = world.registry.find_by_tag(listener_tag, 0u64)
+        if by_tag != OBJECT_INVALID { by_tag } else { ds.pc_id }
+    }
+    ds.speaker_obj_id = spk_id
+    ds.listener_obj_id = lst_id
+    ds.speaker_name = if ds.dlg.conversation_type == DLG_TYPE_BARK && speaker_tag == "" {
+        ""
+    } else if spk_id == world.player_obj_id {
+        session.pc_sheet.name.clone()
+    } else if world.registry.slot_of(spk_id) is .Some(s) {
+        if world.registry.entries[s].name != "" {
+            world.registry.entries[s].name.clone()
+        } else {
+            world.registry.entries[s].tag.clone()
+        }
+    } else if speaker_tag != "" {
+        speaker_tag.clone()
+    } else {
+        ""
+    }
+
+    // Face speaker and listener toward each other
+    if ds.dlg.conversation_type == DLG_TYPE_HUMAN && spk_id != lst_id {
+        let sp = world.get_object_pos(spk_id)
+        let lp = world.get_object_pos(lst_id)
+        let dx = lp.0 - sp.0
+        let dy = lp.1 - sp.1
+        if dx * dx + dy * dy > 0.04f32 {
+            let syaw = (std.f64.atan2(dy.to_f64(), dx.to_f64()) - 1.57079632679).to_f32()
+            let lyaw = (std.f64.atan2((-dy).to_f64(), (-dx).to_f64()) - 1.57079632679).to_f32()
+            world.set_object_pos(spk_id, sp.0, sp.1, sp.2, syaw)
+            world.set_object_pos(lst_id, lp.0, lp.1, lp.2, lyaw)
+        }
+    }
+
+    // Resolve text & tokens
+    let text = resolve_node_text(ds.dlg.entries[eidx], rt.tlk, session)
+    ds.current_text = text.clone()
+    if text != "" {
+        let log_line = if ds.speaker_name != "" { "${ds.speaker_name}: ${text}" } else { text.clone() }
+        session.push_message("dialogue", log_line, ds.dlg.conversation_type == DLG_TYPE_BARK)
+        if ds.dlg.conversation_type == DLG_TYPE_COMPUTER {
+            ds.computer_log.push(text.clone())
+        }
+    }
+
+    // Run TSL dual action scripts & quest updates on entry
+    exec_dlg_node_actions(ds.dlg.entries[eidx], ds.owner_id, vfs, mut world, mut session, mut rt)
+
+    // Play VO audio & matching `.lip` facial sync on speaker
+    let text_dur = (std.bytes.of_str(text).len().to_f32() * 0.055f32)
+    let base_dur = if text_dur < 2.2f32 { 2.2f32 } else if text_dur > 10.0f32 { 10.0f32 } else { text_dur }
+    ds.line_duration = if delay_raw != 0xFFFF_FFFFu32 && delay_raw > 0u32 && delay_raw < 120u32 {
+        delay_raw.to_f32()
+    } else {
+        base_dur
+    }
+
+    if vo_stem != "" {
+        let abuf: u32 = try {
+            load_or_cache_audio(vfs, vo_stem, true, mut ds.audio_cache)?
+        } catch {
+            std.sys.IoError { .. } => 0u32
+        }
+        let lip_started = false
+        if find_actor_idx_by_id(world, spk_id) is .Some(aidx) {
+            let lip_bytes_opt: Option<Vec<u8>> = try {
+                vfs.read_resource("${vo_stem}.lip")?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            if lip_bytes_opt is .Some(lbytes) {
+                let lopt: Option<LipSync> = try {
+                    Option.Some(parse_lip(lbytes)?)
+                } catch {
+                    FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+                }
+                if lopt is .Some(lip) {
+                    if lip.duration > 0.2f32 {
+                        ds.line_duration = lip.duration + 0.25f32
+                    }
+                    let _ev = world.start_actor_lip(aidx, move lip, abuf, vo_stem)
+                    ds.voice_src = world.actors[aidx].lip_audio_src
+                    lip_started = true
+                }
+            }
+        }
+        if !lip_started && abuf != 0u32 {
+            ds.voice_src = AudioHostSys.play_2d(abuf, 0.95f32, 0u32)
+        }
+    }
+
+    // Play participant talk/gesture animations from `AnimList` via `dialoganimations.2da`
+    for an in ds.dlg.entries[eidx].anims {
+        let part_oid = if an.participant == "owner" || an.participant == "" {
+            ds.owner_id
+        } else if an.participant == "player" {
+            ds.pc_id
+        } else {
+            world.registry.find_by_tag(an.participant, 0u64)
+        }
+        if part_oid != OBJECT_INVALID {
+            let clip = resolve_dialog_anim_clip(an.animation, vfs, mut rt)
+            world.play_actor_anim_by_id(part_oid, clip, false)
+        }
+    }
+
+    // Evaluate all passing reply links in `RepliesList`
+    ds.replies.clear()
+    for link in ds.dlg.entries[eidx].links {
+        if link.index.to_u64() >= ds.dlg.replies.len() {
+            continue
+        }
+        if eval_dlg_link(link, ds.owner_id, vfs, mut world, mut session, mut rt) {
+            let rnode = ds.dlg.replies[link.index.to_u64()]
+            let rtxt = resolve_node_text(rnode, rt.tlk, session)
+            let is_cont = rtxt == ""
+            ds.replies.push(DialogueReplyOption {
+                reply_idx: link.index,
+                display_text: if is_cont { "[Continue]" } else { rtxt },
+                is_continue: is_cont,
+            })
+        }
+    }
+}
+
+/// Select a reply option `choice_idx` (`0..ds.replies.len()`), run its scripts, and advance to the next entry.
+pub fn DialogueSession.select_reply(
+    mut ds: DialogueSession,
+    choice_idx: u64,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if !ds.active {
+        return
+    }
+    if ds.replies.is_empty() {
+        ds.finish(false, vfs, mut world, mut session, mut rt)
+        return
+    }
+    if choice_idx >= ds.replies.len() {
+        return
+    }
+    let chosen = ds.replies[choice_idx]
+    let ridx = chosen.reply_idx.to_u64()
+    if !chosen.is_continue {
+        session.push_message("dialogue", "${session.pc_sheet.name}: ${chosen.display_text}", false)
+        if ds.dlg.conversation_type == DLG_TYPE_COMPUTER {
+            ds.computer_log.push("> ${chosen.display_text}")
+        }
+    }
+
+    exec_dlg_node_actions(ds.dlg.replies[ridx], ds.owner_id, vfs, mut world, mut session, mut rt)
+
+    let next_entry: i32 = -1i32
+    for link in ds.dlg.replies[ridx].links {
+        if eval_dlg_link(link, ds.owner_id, vfs, mut world, mut session, mut rt) {
+            next_entry = link.index.to_i32()
+            break
+        }
+    }
+    if next_entry >= 0i32 && next_entry.to_u64() < ds.dlg.entries.len() {
+        ds.enter_entry(next_entry, vfs, mut world, mut session, mut rt)
+    } else {
+        ds.finish(false, vfs, mut world, mut session, mut rt)
+    }
+}
+
+/// Skip the current spoken line (or auto-advance a `[Continue]` / terminal entry).
+pub fn DialogueSession.skip_or_continue(
+    mut ds: DialogueSession,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if !ds.active {
+        return
+    }
+    if ds.current_entry_idx >= 0i32 && ds.current_entry_idx.to_u64() < ds.dlg.entries.len() {
+        if ds.dlg.entries[ds.current_entry_idx.to_u64()].unskippable && ds.line_elapsed < ds.line_duration {
+            return
+        }
+    }
+    if ds.voice_src != 0u32 {
+        AudioHostSys.stop(ds.voice_src)
+        ds.voice_src = 0u32
+    }
+    if ds.replies.is_empty() {
+        ds.finish(false, vfs, mut world, mut session, mut rt)
+    } else if ds.replies.len() == 1u64 && ds.replies[0].is_continue {
+        ds.select_reply(0u64, vfs, mut world, mut session, mut rt)
+    }
+}
+
+/// Advance dialogue timers, fades, and auto-advance for `[Continue]` / Bark nodes.
+pub fn DialogueSession.step(
+    mut ds: DialogueSession,
+    dt: f32,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if !ds.active {
+        return
+    }
+    ds.line_elapsed = ds.line_elapsed + dt
+    ds.camera_anim_time = ds.camera_anim_time + dt
+
+    // Update fade overlay alpha (KotOR 2: `3` = Fade In `1->0`, `4` = Fade Out `0->1`)
+    if ds.fade_type == 3u8 {
+        if ds.line_elapsed <= ds.fade_delay {
+            ds.fade_alpha = 1.0f32
+        } else if ds.fade_length > 0.01f32 {
+            let t = (ds.line_elapsed - ds.fade_delay) / ds.fade_length
+            ds.fade_alpha = if t >= 1.0f32 { 0.0f32 } else { 1.0f32 - t }
+        } else {
+            ds.fade_alpha = 0.0f32
+        }
+    } else if ds.fade_type == 4u8 {
+        if ds.line_elapsed <= ds.fade_delay {
+            ds.fade_alpha = 0.0f32
+        } else if ds.fade_length > 0.01f32 {
+            let t = (ds.line_elapsed - ds.fade_delay) / ds.fade_length
+            ds.fade_alpha = if t >= 1.0f32 { 1.0f32 } else { t }
+        } else {
+            ds.fade_alpha = 1.0f32
+        }
+    } else {
+        ds.fade_alpha = 0.0f32
+    }
+
+    let voice_playing = ds.voice_src != 0u32 && AudioHostSys.is_playing(ds.voice_src) != 0u32
+    let auto_node = if ds.dlg.conversation_type == DLG_TYPE_COMPUTER {
+        false
+    } else {
+        ds.replies.is_empty() || (ds.replies.len() == 1u64 && ds.replies[0].is_continue) || ds.dlg.conversation_type == DLG_TYPE_BARK
+    }
+    if auto_node && !voice_playing && ds.line_elapsed >= ds.line_duration {
+        if ds.replies.len() == 1u64 && ds.replies[0].is_continue {
+            ds.select_reply(0u64, vfs, mut world, mut session, mut rt)
+        } else {
+            ds.finish(false, vfs, mut world, mut session, mut rt)
+        }
+    }
+}
+
+/// Terminate the conversation cleanly and run `EndConversation` or `EndConverAbort`.
+pub fn DialogueSession.finish(
+    mut ds: DialogueSession,
+    aborted: bool,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if !ds.active {
+        return
+    }
+    if ds.voice_src != 0u32 {
+        AudioHostSys.stop(ds.voice_src)
+        ds.voice_src = 0u32
+    }
+    ds.active = false
+    rt.in_conversation = false
+    let end_script = if aborted && ds.dlg.end_conver_abort != "" {
+        ds.dlg.end_conver_abort.clone()
+    } else {
+        ds.dlg.end_conversation.clone()
+    }
+    kl_log_info("dlg.end", "ended conversation", [.Str { key: "dlg", val: ds.dlg_resref.clone() }, .Bool { key: "aborted", val: aborted }, .Str { key: "script", val: end_script.clone() }])
+    if end_script != "" {
+        let ctx = ScriptContext.for_object(end_script, ds.owner_id)
+        let _o = rt.run_script(vfs, mut world, mut session, end_script, ctx)
+    }
+}
+
+/// Compute the active cinematic dialogue camera pose (`CameraModel` -> `.git` `CameraID` -> dynamic speaker framing).
+pub fn DialogueSession.compute_camera(ds: DialogueSession, world: WorldState) -> DialogueCameraPose {
+    let default_fov = 0.92f32 // ~53 deg cinematic FOV
+    let eidx_ok = ds.current_entry_idx >= 0i32 && ds.current_entry_idx.to_u64() < ds.dlg.entries.len()
+    let cam_id = if eidx_ok { ds.dlg.entries[ds.current_entry_idx.to_u64()].camera_id } else { -1i32 }
+    let cam_angle = if eidx_ok { ds.dlg.entries[ds.current_entry_idx.to_u64()].camera_angle } else { 0u32 }
+    let node_fov = if eidx_ok { ds.dlg.entries[ds.current_entry_idx.to_u64()].cam_fov } else { 0.0f32 }
+    let fov_rad = if node_fov > 10.0f32 && node_fov < 120.0f32 { node_fov * 0.017453292f32 } else { default_fov }
+
+    // 1. Animated `CameraModel` track (when `AnimatedCut` or `CameraAngle == 4` and `CameraModel` `.mdl` loaded)
+    if ds.dlg.animated_cut || cam_angle == 4u32 {
+        if ds.camera_model is .Some(cm) {
+            let cam_anim_id = if eidx_ok { ds.dlg.entries[ds.current_entry_idx.to_u64()].camera_animation } else { 0u32 }
+            let clip_name = if ds.current_cam_anim != "" {
+                ds.current_cam_anim.clone()
+            } else {
+                resolve_camera_anim_clip(cam_anim_id, cm)
+            }
+            let empty_lib = AnimLibrary.new()
+            let ap = AnimPlayer.new(clip_name, false)
+            ap.time = ds.camera_anim_time
+            let pose = evaluate_model_pose(cm, empty_lib, ap, .None, false)
+            if pose.find_node_mat(cm, "camerahook") is .Some(mat) {
+                let ex = mat[12]
+                let ey = mat[13]
+                let ez = mat[14]
+                // Camera looks along -Z in local camera hook frame
+                let fx = -mat[8]
+                let fy = -mat[9]
+                let fz = -mat[10]
+                let flen = std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+                if flen > 0.001f32 {
+                    return DialogueCameraPose { ex, ey, ez, fx: fx / flen, fy: fy / flen, fz: fz / flen, fov_rad }
+                }
+            }
+        }
+    }
+
+    // 2. Static area camera from `<module>.git` `CameraList` matching `CameraID`, using authored `Orientation` + `Pitch` + `FOV`
+    if cam_id >= 0i32 {
+        for cam in world.cameras {
+            if cam.camera_id == cam_id {
+                let ex = cam.x
+                let ey = cam.y
+                let ez = cam.z + cam.height
+                // Rotate Odyssey local forward `(0, 1, 0)` by camera quaternion, then tilt by zenith `Pitch` (`90 deg` = level).
+                let yaw = 2.0 * std.f64.atan2(cam.qz.to_f64(), cam.qw.to_f64())
+                let hx = -std.f64.sin(yaw)
+                let hy = std.f64.cos(yaw)
+                let elev = if cam.pitch > 1.0f32 {
+                    (cam.pitch.to_f64() - 90.0) * 0.017453292519943295
+                } else {
+                    0.0
+                }
+                let ce = std.f64.cos(elev)
+                let se = std.f64.sin(elev)
+                let fx = (hx * ce).to_f32()
+                let fy = (hy * ce).to_f32()
+                let fz = se.to_f32()
+                let cfov = if node_fov > 10.0f32 && node_fov < 120.0f32 {
+                    node_fov * 0.017453292f32
+                } else if cam.fov > 10.0f32 && cam.fov < 120.0f32 {
+                    cam.fov * 0.017453292f32
+                } else {
+                    fov_rad
+                }
+                return DialogueCameraPose { ex, ey, ez, fx, fy, fz, fov_rad: cfov }
+            }
+        }
+    }
+
+    // 3. Dynamic cinematic speaker / over-the-shoulder framing with wall-raycast safety
+    let sp = world.get_object_pos(ds.speaker_obj_id)
+    let pp = world.get_object_pos(ds.listener_obj_id)
+    let focus_x = sp.0
+    let focus_y = sp.1
+    let focus_z = sp.2 + 1.48f32
+
+    let dir_x = pp.0 - sp.0
+    let dir_y = pp.1 - sp.1
+    let d2d = std.f32.sqrt(dir_x * dir_x + dir_y * dir_y)
+    let (ux, uy) = if d2d > 0.1f32 {
+        (dir_x / d2d, dir_y / d2d)
+    } else {
+        (-std.f64.sin(sp.3.to_f64()).to_f32(), std.f64.cos(sp.3.to_f64()).to_f32())
+    }
+    let rx = uy
+    let ry = -ux
+
+    let (dist, side, z_off) = match cam_angle {
+        1u32 => (1.85f32, 0.35f32, 0.12f32) // Speaker close-up
+        2u32 => (2.85f32, -0.75f32, 0.28f32) // Over listener shoulder
+        3u32 => (3.6f32, 1.15f32, 0.45f32) // Wide establishing shot
+        _ => (2.25f32, 0.55f32, 0.18f32)
+    }
+
+    let des_x = focus_x + ux * dist + rx * side
+    let des_y = focus_y + uy * dist + ry * side
+    let des_z = focus_z + z_off
+
+    let hit_t = world.walkmesh.raycast_camera(focus_x, focus_y, focus_z, des_x, des_y, des_z)
+    let (ex, ey, ez) = if hit_t < 0.999f32 {
+        let safe = if hit_t > 0.25f32 { hit_t - 0.15f32 } else { 0.25f32 }
+        (
+            focus_x + (des_x - focus_x) * safe,
+            focus_y + (des_y - focus_y) * safe,
+            focus_z + (des_z - focus_z) * safe,
+        )
+    } else {
+        (des_x, des_y, des_z)
+    }
+
+    let fx = focus_x - ex
+    let fy = focus_y - ey
+    let fz = (focus_z - 0.05f32) - ez
+    let flen = std.f32.sqrt(fx * fx + fy * fy + fz * fz)
+    if flen > 0.001f32 {
+        DialogueCameraPose { ex, ey, ez, fx: fx / flen, fy: fy / flen, fz: fz / flen, fov_rad }
+    } else {
+        DialogueCameraPose { ex, ey, ez, fx: 0.0f32, fy: 1.0f32, fz: 0.0f32, fov_rad }
+    }
+}

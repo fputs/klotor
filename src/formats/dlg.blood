@@ -1,0 +1,235 @@
+namespace klotor
+
+/// Conversation presentation mode (`ConversationType` in `.dlg`).
+pub const DLG_TYPE_HUMAN: i32 = 0i32
+pub const DLG_TYPE_COMPUTER: i32 = 1i32
+pub const DLG_TYPE_BARK: i32 = 2i32
+
+/// Conditional link in `StartingList`, `EntryList[i].RepliesList`, or `ReplyList[i].EntriesList`.
+/// Captures full KotOR 2 / TSLRCM dual conditionals (`Active`/`Active2`, `Not`/`Not2`, `Logic`, `P1..P5`/`S1`).
+pub struct DlgLink {
+    pub index: u32
+    pub is_child: bool
+    pub active: str
+    pub active2: str
+    pub not_cond: bool
+    pub not_cond2: bool
+    /// `false` = AND (`Logic == 0`), `true` = OR (`Logic == 1`).
+    pub logic_or: bool
+    pub params_a: [i32; 5]
+    pub param_str_a: str
+    pub params_b: [i32; 5]
+    pub param_str_b: str
+}
+
+/// Participant animation cue inside a dialogue node's `AnimList`.
+pub struct DlgAnim {
+    pub participant: str
+    pub animation: u32
+}
+
+/// Dialogue entry (NPC line) or reply (PC option) node in a `.dlg` file.
+pub struct DlgNode {
+    pub speaker: str
+    pub listener: str
+    pub strref: u32
+    pub inline_text: str
+    pub vo_resref: str
+    pub sound: str
+    pub script: str
+    pub script2: str
+    pub action_params_a: [i32; 5]
+    pub action_str_a: str
+    pub action_params_b: [i32; 5]
+    pub action_str_b: str
+    pub anims: Vec<DlgAnim>
+    pub camera_id: i32
+    pub camera_angle: u32
+    pub camera_animation: u32
+    pub cam_fov: f32
+    pub cam_vid_effect: i32
+    pub delay: u32
+    pub fade_type: u8
+    pub fade_length: f32
+    pub fade_delay: f32
+    pub fade_color: [f32; 3]
+    pub wait_flags: u32
+    pub unskippable: bool
+    pub quest: str
+    pub quest_entry: u32
+    pub plot_index: i32
+    pub plot_xp_pct: f32
+    pub links: Vec<DlgLink>
+}
+
+/// Stunt actor binding inside a `.dlg` `StuntList`.
+pub struct DlgStunt {
+    pub participant: str
+    pub stunt_model: str
+}
+
+/// Parsed Odyssey `.dlg` (`DLG V3.2`) conversation tree.
+pub struct DlgFile {
+    pub conversation_type: i32
+    pub computer_type: i32
+    pub animated_cut: bool
+    pub camera_model: str
+    pub end_conversation: str
+    pub end_conver_abort: str
+    pub skippable: bool
+    pub delay_entry: u32
+    pub delay_reply: u32
+    pub vo_id: str
+    pub ambient_track: str
+    pub unequip_items: bool
+    pub unequip_hitem: bool
+    pub stunts: Vec<DlgStunt>
+    pub starting_list: Vec<DlgLink>
+    pub entries: Vec<DlgNode>
+    pub replies: Vec<DlgNode>
+}
+
+priv fn parse_dlg_link(doc: GffDoc, idx: u32) -> DlgLink {
+    let params_a: [i32; 5] = [
+        doc.get_i32(idx, "Param1") ?? 0i32,
+        doc.get_i32(idx, "Param2") ?? 0i32,
+        doc.get_i32(idx, "Param3") ?? 0i32,
+        doc.get_i32(idx, "Param4") ?? 0i32,
+        doc.get_i32(idx, "Param5") ?? 0i32,
+    ]
+    let params_b: [i32; 5] = [
+        doc.get_i32(idx, "Param1b") ?? 0i32,
+        doc.get_i32(idx, "Param2b") ?? 0i32,
+        doc.get_i32(idx, "Param3b") ?? 0i32,
+        doc.get_i32(idx, "Param4b") ?? 0i32,
+        doc.get_i32(idx, "Param5b") ?? 0i32,
+    ]
+    DlgLink {
+        index: doc.get_u32(idx, "Index") ?? 0u32,
+        is_child: (doc.get_i32(idx, "IsChild") ?? 0i32) != 0i32,
+        active: ascii_lower(doc.get_str(idx, "Active") ?? ""),
+        active2: ascii_lower(doc.get_str(idx, "Active2") ?? ""),
+        not_cond: (doc.get_i32(idx, "Not") ?? 0i32) != 0i32,
+        not_cond2: (doc.get_i32(idx, "Not2") ?? 0i32) != 0i32,
+        logic_or: (doc.get_i32(idx, "Logic") ?? 0i32) != 0i32,
+        params_a,
+        param_str_a: doc.get_str(idx, "ParamStrA") ?? "",
+        params_b,
+        param_str_b: doc.get_str(idx, "ParamStrB") ?? "",
+    }
+}
+
+priv fn parse_dlg_node(doc: GffDoc, idx: u32, child_list_label: str) -> DlgNode {
+    let (strref, inline_text) = doc.get_loc_string(idx, "Text") ?? (0xFFFF_FFFFu32, "")
+    let action_params_a: [i32; 5] = [
+        doc.get_i32(idx, "ActionParam1") ?? 0i32,
+        doc.get_i32(idx, "ActionParam2") ?? 0i32,
+        doc.get_i32(idx, "ActionParam3") ?? 0i32,
+        doc.get_i32(idx, "ActionParam4") ?? 0i32,
+        doc.get_i32(idx, "ActionParam5") ?? 0i32,
+    ]
+    let action_params_b: [i32; 5] = [
+        doc.get_i32(idx, "ActionParam1b") ?? 0i32,
+        doc.get_i32(idx, "ActionParam2b") ?? 0i32,
+        doc.get_i32(idx, "ActionParam3b") ?? 0i32,
+        doc.get_i32(idx, "ActionParam4b") ?? 0i32,
+        doc.get_i32(idx, "ActionParam5b") ?? 0i32,
+    ]
+
+    let anims = Vec.new<DlgAnim>()
+    for ai in doc.get_list(idx, "AnimList") {
+        let part = ascii_lower(doc.get_str(ai, "Participant") ?? "")
+        let anim_id = doc.get_u32(ai, "Animation") ?? 0u32
+        anims.push(DlgAnim { participant: part, animation: anim_id })
+    }
+
+    let links = Vec.new<DlgLink>()
+    for li in doc.get_list(idx, child_list_label) {
+        links.push(parse_dlg_link(doc, li))
+    }
+
+    let fc = doc.get_vec3(idx, "FadeColor") ?? (0.0f32, 0.0f32, 0.0f32)
+    DlgNode {
+        speaker: ascii_lower(doc.get_str(idx, "Speaker") ?? ""),
+        listener: ascii_lower(doc.get_str(idx, "Listener") ?? ""),
+        strref,
+        inline_text,
+        vo_resref: ascii_lower(doc.get_str(idx, "VO_ResRef") ?? ""),
+        sound: ascii_lower(doc.get_str(idx, "Sound") ?? ""),
+        script: ascii_lower(doc.get_str(idx, "Script") ?? ""),
+        script2: ascii_lower(doc.get_str(idx, "Script2") ?? ""),
+        action_params_a,
+        action_str_a: doc.get_str(idx, "ActionParamStrA") ?? "",
+        action_params_b,
+        action_str_b: doc.get_str(idx, "ActionParamStrB") ?? "",
+        anims,
+        camera_id: doc.get_i32(idx, "CameraID") ?? -1i32,
+        camera_angle: doc.get_u32(idx, "CameraAngle") ?? 0u32,
+        camera_animation: doc.get_u32(idx, "CameraAnimation") ?? 0u32,
+        cam_fov: doc.get_f32(idx, "CamFieldOfView") ?? 0.0f32,
+        cam_vid_effect: doc.get_i32(idx, "CamVidEffect") ?? -1i32,
+        delay: doc.get_u32(idx, "Delay") ?? 0xFFFF_FFFFu32,
+        fade_type: (doc.get_u32(idx, "FadeType") ?? 0u32).to_u8(),
+        fade_length: doc.get_f32(idx, "FadeLength") ?? 0.0f32,
+        fade_delay: doc.get_f32(idx, "FadeDelay") ?? 0.0f32,
+        fade_color: [fc.0, fc.1, fc.2],
+        wait_flags: doc.get_u32(idx, "WaitFlags") ?? 0u32,
+        unskippable: (doc.get_i32(idx, "NodeUnskippable") ?? 0i32) != 0i32,
+        quest: ascii_lower(doc.get_str(idx, "Quest") ?? ""),
+        quest_entry: doc.get_u32(idx, "QuestEntry") ?? 0u32,
+        plot_index: doc.get_i32(idx, "PlotIndex") ?? -1i32,
+        plot_xp_pct: doc.get_f32(idx, "PlotXPPercentage") ?? 0.0f32,
+        links,
+    }
+}
+
+/// Parse an Odyssey `.dlg` (`DLG V3.2`) GFF document into a `DlgFile`.
+pub fn parse_dlg(data: [u8]) -> DlgFile fails { FormatError } {
+    let doc = parse_gff(data)?
+    if doc.structs.is_empty() {
+        fail .Truncated
+    }
+
+    let stunts = Vec.new<DlgStunt>()
+    for si in doc.get_list(0u32, "StuntList") {
+        stunts.push(DlgStunt {
+            participant: ascii_lower(doc.get_str(si, "Participant") ?? ""),
+            stunt_model: ascii_lower(doc.get_str(si, "StuntModel") ?? ""),
+        })
+    }
+
+    let starting_list = Vec.new<DlgLink>()
+    for li in doc.get_list(0u32, "StartingList") {
+        starting_list.push(parse_dlg_link(doc, li))
+    }
+
+    let entries = Vec.new<DlgNode>()
+    for ei in doc.get_list(0u32, "EntryList") {
+        entries.push(parse_dlg_node(doc, ei, "RepliesList"))
+    }
+
+    let replies = Vec.new<DlgNode>()
+    for ri in doc.get_list(0u32, "ReplyList") {
+        replies.push(parse_dlg_node(doc, ri, "EntriesList"))
+    }
+
+    DlgFile {
+        conversation_type: doc.get_i32(0u32, "ConversationType") ?? DLG_TYPE_HUMAN,
+        computer_type: doc.get_i32(0u32, "ComputerType") ?? 0i32,
+        animated_cut: (doc.get_i32(0u32, "AnimatedCut") ?? 0i32) != 0i32,
+        camera_model: ascii_lower(doc.get_str(0u32, "CameraModel") ?? ""),
+        end_conversation: ascii_lower(doc.get_str(0u32, "EndConversation") ?? ""),
+        end_conver_abort: ascii_lower(doc.get_str(0u32, "EndConverAbort") ?? ""),
+        skippable: (doc.get_i32(0u32, "Skippable") ?? 1i32) != 0i32,
+        delay_entry: doc.get_u32(0u32, "DelayEntry") ?? 0u32,
+        delay_reply: doc.get_u32(0u32, "DelayReply") ?? 0u32,
+        vo_id: ascii_lower(doc.get_str(0u32, "VO_ID") ?? ""),
+        ambient_track: ascii_lower(doc.get_str(0u32, "AmbientTrack") ?? ""),
+        unequip_items: (doc.get_i32(0u32, "UnequipItems") ?? 0i32) != 0i32,
+        unequip_hitem: (doc.get_i32(0u32, "UnequipHItem") ?? 0i32) != 0i32,
+        stunts,
+        starting_list,
+        entries,
+        replies,
+    }
+}

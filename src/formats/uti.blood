@@ -1,0 +1,96 @@
+namespace klotor
+
+/// One item property entry inside a `.uti` `PropertiesList`.
+@derive(Copy, Eq, Show)
+pub struct ItemPropertyDef {
+    pub property_name: u16
+    pub subtype: u16
+    pub cost_table: u8
+    pub cost_value: u16
+    pub param1: u8
+    pub param1_value: u8
+}
+
+/// Parsed Odyssey `.uti` (`UTI V3.2`) item template.
+pub struct ItemTemplate {
+    pub resref: str
+    pub tag: str
+    pub name_strref: u32
+    pub inline_name: str
+    pub desc_strref: u32
+    pub desc_identified_strref: u32
+    pub inline_desc: str
+    pub identified: bool
+    pub base_item: u32
+    pub model_variation: u8
+    pub texture_variation: u8
+    pub body_variation: u8
+    pub stack_size: u16
+    pub cost: u32
+    pub add_cost: u32
+    pub plot: bool
+    pub charges: u8
+    pub upgrade_level: u8
+    pub properties: Vec<ItemPropertyDef>
+}
+
+/// Parse an Odyssey `.uti` (`UTI V3.2`) GFF item template.
+pub fn parse_uti(data: [u8]) -> ItemTemplate fails { FormatError } {
+    let doc = parse_gff(data)?
+    if doc.structs.is_empty() {
+        fail .Truncated
+    }
+
+    let resref = ascii_lower(doc.get_str(0u32, "TemplateResRef") ?? "")
+    let tag = doc.get_str(0u32, "Tag") ?? ""
+    let (name_strref, inline_name) = doc.get_loc_string(0u32, "LocalizedName") ?? (0xFFFF_FFFFu32, "")
+    let (desc_strref, desc_inline) = doc.get_loc_string(0u32, "Description") ?? (0xFFFF_FFFFu32, "")
+    let (desc_id_strref, desc_id_inline) = doc.get_loc_string(0u32, "DescIdentified") ?? (0xFFFF_FFFFu32, "")
+    let inline_desc = if desc_id_inline != "" { desc_id_inline } else { desc_inline }
+    let identified = (doc.get_i32(0u32, "Identified") ?? 1i32) != 0i32
+    let base_item = doc.get_u32(0u32, "BaseItem") ?? 0u32
+    let model_variation = (doc.get_u32(0u32, "ModelVariation") ?? 1u32).to_u8()
+    let texture_variation = (doc.get_u32(0u32, "TextureVar") ?? 1u32).to_u8()
+    let body_variation = (doc.get_u32(0u32, "BodyVariation") ?? 1u32).to_u8()
+    let raw_stack = doc.get_u32(0u32, "StackSize") ?? 1u32
+    let stack_size = if raw_stack == 0u32 { 1u16 } else { raw_stack.to_u16() }
+    let cost = doc.get_u32(0u32, "Cost") ?? 0u32
+    let add_cost = doc.get_u32(0u32, "AddCost") ?? 0u32
+    let plot = (doc.get_i32(0u32, "Plot") ?? 0i32) != 0i32
+    let charges = (doc.get_u32(0u32, "Charges") ?? 0u32).to_u8()
+    let upgrade_level = (doc.get_u32(0u32, "UpgradeLevel") ?? 0u32).to_u8()
+
+    let properties = Vec.new<ItemPropertyDef>()
+    for pi in doc.get_list(0u32, "PropertiesList") {
+        properties.push(ItemPropertyDef {
+            property_name: (doc.get_u32(pi, "PropertyName") ?? 0u32).to_u16(),
+            subtype: (doc.get_u32(pi, "Subtype") ?? 0u32).to_u16(),
+            cost_table: (doc.get_u32(pi, "CostTable") ?? 0u32).to_u8(),
+            cost_value: (doc.get_u32(pi, "CostValue") ?? 0u32).to_u16(),
+            param1: (doc.get_u32(pi, "Param1") ?? 255u32).to_u8(),
+            param1_value: (doc.get_u32(pi, "Param1Value") ?? 0u32).to_u8(),
+        })
+    }
+
+    ItemTemplate {
+        resref,
+        tag,
+        name_strref,
+        inline_name,
+        desc_strref,
+        desc_identified_strref: desc_id_strref,
+        inline_desc,
+        identified,
+        base_item,
+        model_variation,
+        texture_variation,
+        body_variation,
+        stack_size,
+        cost,
+        add_cost,
+        plot,
+        charges,
+        upgrade_level,
+        properties,
+    }
+}

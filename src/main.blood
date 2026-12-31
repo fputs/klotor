@@ -3,10 +3,49 @@ namespace klotor
 @derive(cli.Command)
 @cli.Command(
     name: "klotor",
-    version: "0.3.0",
+    version: "0.4.0",
     about: "KlotOR — clean-room Odyssey Engine reimplementation for KotOR 2 in Blood",
 )
 pub enum Cli {
+    /// Launch KotOR 2 Main Menu -> Character Creation -> New Game (also default when invoked with no subcommand)
+    Play {
+        /// Path to KotOR 2 root or steamassets directory
+        @cli.Command(short: "g", long: "game", default: "")
+        game: str
+
+        /// Optional mod directory (e.g. Steam Workshop 485537937 for TSLRCM)
+        @cli.Command(short: "m", long: "mod", default: "")
+        mod_dir: str
+
+        /// Initial frontend screen: "menu" (default) or "chargen"
+        @cli.Command(long: "screen", default: "menu")
+        screen: str
+
+        /// Render headlessly and write a deterministic RGB24 PPM screenshot
+        @cli.Command(long: "screenshot", default: "")
+        screenshot: str
+
+        /// Number of frames to render before taking screenshot
+        @cli.Command(long: "frames", default: "5")
+        frames: str
+
+        /// [Debug build only] Directory for QA snapshots (F10), live mirror (F9), and events.jsonl
+        @cli.Command(long: "debug-dir", default: "")
+        debug_dir: str
+
+        /// [Debug build only] Structured log verbosity: trace|debug|info|warn|error
+        @cli.Command(long: "log-level", default: "debug")
+        log_level: str
+
+        /// [Debug build only] Comma-separated subsystem filter
+        @cli.Command(long: "log-filter", default: "")
+        log_filter: str
+
+        /// [Debug build only] Enable live mirror every N ms (0 = F9 manual)
+        @cli.Command(long: "debug-mirror", default: "0")
+        debug_mirror: str
+    }
+
     /// Verify a KotOR 2 installation and report detected mods and VFS layers
     Verify {
         /// Path to KotOR 2 root or steamassets directory
@@ -82,6 +121,14 @@ pub enum Cli {
         /// Optional .lip resref to play immediately on the Player Character head
         @cli.Command(long: "lip", default: "")
         lip: str
+
+        /// Optional initial UI screen overlay: hud|inventory|equip|journal|messages|character|map|pause
+        @cli.Command(long: "screen", default: "")
+        screen: str
+
+        /// Optional .dlg resref to start immediately in the module viewer
+        @cli.Command(long: "dlg", default: "")
+        dlg: str
 
         /// [Debug build only] Directory for QA snapshots (F10), live mirror (F9), and events.jsonl
         @cli.Command(long: "debug-dir", default: "")
@@ -349,7 +396,34 @@ priv fn cmd_inspect(spec: InspectSpec) -> u8 needs {
             out.push_str(" $c")
         }
         out.push_str("\n")
-    } else if low.ends_with(".are") || low.ends_with(".git") || low.ends_with(".ifo") || low.ends_with(".utp") || low.ends_with(".utd") || low.ends_with(".utc") || low.ends_with(".utt") || low.ends_with(".uts") || low.ends_with(".dlg") || low.ends_with(".gui") {
+    } else if low.ends_with(".gui") {
+        let g = parse_gui(data)?
+        out.push_str("GUI V3.2: root=${g.root_tag} canvas=${g.extent.width}x${g.extent.height} controls=${g.controls.len()}\n")
+        let show_n = if g.controls.len() < 16u64 { g.controls.len() } else { 16u64 }
+        for i in 0u64..show_n {
+            let c = g.controls[i]
+            out.push_str("  ctrl[$i]: type=${c.control_type} tag=${c.tag} ext=(${c.extent.left},${c.extent.top},${c.extent.width}x${c.extent.height})\n")
+        }
+    } else if low.ends_with(".dlg") {
+        let d = parse_dlg(data)?
+        out.push_str("DLG V3.2: type=${d.conversation_type} starts=${d.starting_list.len()} entries=${d.entries.len()} replies=${d.replies.len()} animated_cut=${d.animated_cut} cam_mdl=${d.camera_model}\n")
+        out.push_str("  end=${d.end_conversation} abort=${d.end_conver_abort} skippable=${d.skippable}\n")
+    } else if low.ends_with(".jrl") {
+        let j = parse_jrl(data)?
+        out.push_str("JRL V3.2: ${j.categories.len()} quest categories\n")
+        let show_n = if j.categories.len() < 10u64 { j.categories.len() } else { 10u64 }
+        for i in 0u64..show_n {
+            let c = j.categories[i]
+            out.push_str("  cat[$i]: tag=${c.tag} entries=${c.entries.len()} priority=${c.priority}\n")
+        }
+    } else if low.ends_with(".uti") {
+        let u = parse_uti(data)?
+        out.push_str("UTI V3.2: resref=${u.resref} tag=${u.tag} base_item=${u.base_item} var=${u.model_variation} cost=${u.cost}+${u.add_cost} stack=${u.stack_size} props=${u.properties.len()}\n")
+    } else if low.ends_with(".ltr") {
+        let m = parse_ltr(data)?
+        let sample = m.generate_name(0x12345678u32)
+        out.push_str("LTR V1.0: letters=${m.letter_count} sample=\"${sample.0}\"\n")
+    } else if low.ends_with(".are") || low.ends_with(".git") || low.ends_with(".ifo") || low.ends_with(".utp") || low.ends_with(".utd") || low.ends_with(".utc") || low.ends_with(".utt") || low.ends_with(".uts") {
         let gff = parse_gff(data)?
         out.push_str("GFF (${gff.file_type}): ${gff.structs.len()} structs\n")
         if !gff.structs.is_empty() {
@@ -362,7 +436,16 @@ priv fn cmd_inspect(spec: InspectSpec) -> u8 needs {
         let tex = parse_tpc(data)?
         out.push_str("TPC: ${tex.width}x${tex.height} enc=${tex.encoding} alpha_test=${tex.alpha_test} rgba=${tex.rgba.len()}B additive=${tex.blending_additive} punch=${tex.blending_punchthrough}\n")
         if tex.txi_text != "" {
-            out.push_str("  TXI: ${tex.txi_text}\n")
+            let font_opt: Option<BitmapFontMetrics> = try {
+                Option.Some(parse_txi_font(tex.txi_text, tex.width, tex.height)?)
+            } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+            if font_opt is .Some(fm) {
+                out.push_str("  BitmapFont TXI: chars=${fm.num_chars} line_h=${fm.line_height}px baseline=${fm.baseline_height}px\n")
+            } else {
+                out.push_str("  TXI: ${tex.txi_text}\n")
+            }
         }
     } else if low.ends_with(".tga") {
         let tex = parse_tga(data)?
@@ -557,9 +640,43 @@ priv fn run_cli(move args: Cli, debug_build: bool) -> u8 needs {
     KlLog,
 } fails { std.sys.IoError, InstallError, FormatError } {
     match args {
+        .Play { game, mod_dir, screen, screenshot, frames, debug_dir, log_level, log_filter, debug_mirror } => {
+            let install = verify_kotor2_install(game, mod_dir)?
+            let vfs = mount_vfs(install, "")?
+            let mirror_ms: u64 = try {
+                std.num.parse_u64(debug_mirror)?
+            } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            let start_ns = GpuHostSys.now_ns()
+            let debug_opts = if debug_build {
+                let ddir = resolve_debug_dir(debug_dir)
+                let _mk = GpuHostSys.mkdir(std.bytes.of_str(ddir))
+                let log_path = std.path.join(ddir, "events.jsonl")
+                let hdr_line = "${format_jsonl_event(0u64, .Info, "session.start", "klotor-debug play started", [.Str { key: "screen", val: screen.clone() }, .Str { key: "debug_dir", val: ddir.clone() }])}\n"
+                let _w = GpuHostSys.write_file_atomic(std.bytes.of_str(log_path), std.bytes.of_str(hdr_line))
+                DebugOptions { enabled: true, debug_dir: ddir, log_level, log_filter, mirror_ms }
+            } else {
+                DebugOptions.disabled()
+            }
+            if debug_opts.enabled {
+                let log_cfg = KlLogConfig {
+                    log_path: std.path.join(debug_opts.debug_dir, "events.jsonl"),
+                    min_level: parse_log_level(debug_opts.log_level),
+                    filter_csv: debug_opts.log_filter.clone(),
+                    start_ns,
+                }
+                provide { KlLog.Jsonl(log_cfg) } {
+                    run_play_app(install, move vfs, PlayOptions { screen, screenshot_path: screenshot, frames_str: frames, debug_opts })?
+                }
+            } else {
+                run_play_app(install, move vfs, PlayOptions { screen, screenshot_path: screenshot, frames_str: frames, debug_opts })?
+            }
+        }
         .Verify { game, mod_dir, module_name } => cmd_verify(game, mod_dir, module_name)?
         .Inspect { resource, module_name, game, mod_dir } => cmd_inspect(InspectSpec { resource, module_name, game, mod_dir })?
-        .View { module_name, game, mod_dir, screenshot, frames, camera, no_party, no_scripts, pc, lip, debug_dir, log_level, log_filter, debug_mirror } => {
+        .View { module_name, game, mod_dir, screenshot, frames, camera, no_party, no_scripts, pc, lip, screen, dlg, debug_dir, log_level, log_filter, debug_mirror } => {
             let install = verify_kotor2_install(game, mod_dir)?
             let vfs = mount_vfs(install, module_name)?
             let mirror_ms: u64 = try {
@@ -606,6 +723,8 @@ priv fn run_cli(move args: Cli, debug_build: bool) -> u8 needs {
                             enable_scripts: !no_scripts,
                             pc_appearance: pc,
                             lip_resref: lip,
+                            initial_screen: screen,
+                            initial_dlg: dlg,
                             debug_opts,
                         },
                     )?
@@ -623,6 +742,8 @@ priv fn run_cli(move args: Cli, debug_build: bool) -> u8 needs {
                         enable_scripts: !no_scripts,
                         pc_appearance: pc,
                         lip_resref: lip,
+                        initial_screen: screen,
+                        initial_dlg: dlg,
                         debug_opts,
                     },
                 )?
@@ -650,7 +771,21 @@ pub fn run_entry(debug_build: bool) -> u8 needs {
     KlLog,
 } {
     try {
-        cli.run_as<Cli>("klotor", "0.3.0") { args =>
+        if std.sys.Env.arg(0u64).is_none() {
+            let default_play = Cli.Play {
+                game: "",
+                mod_dir: "",
+                screen: "menu",
+                screenshot: "",
+                frames: "5",
+                debug_dir: "",
+                log_level: "debug",
+                log_filter: "",
+                debug_mirror: "0",
+            }
+            return run_cli(move default_play, debug_build)?
+        }
+        cli.run_as<Cli>("klotor", "0.4.0") { args =>
             run_cli(move args, debug_build)?
         }
     } catch {

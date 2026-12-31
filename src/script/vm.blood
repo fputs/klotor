@@ -208,6 +208,13 @@ pub struct PendingTransition {
     pub movie2: str
 }
 
+/// Queued `ActionStartConversation` / `BeginConversation` request picked up by the viewer's `.dlg` engine.
+pub struct PendingConversation {
+    pub owner_id: u32
+    pub target_id: u32
+    pub dlg_resref: str
+}
+
 /// Aggregate execution telemetry exposed to `klotor-debug` (`latest_state.json`) and `klotor run-script`.
 @derive(Copy, Show)
 pub struct ScriptStats {
@@ -229,6 +236,10 @@ pub struct ScriptRuntime {
     pub pending_destroys: Vec<PendingDestroy>
     pub pending_movies: Vec<str>
     pub pending_transition: Option<PendingTransition>
+    pub pending_conversation: Option<PendingConversation>
+    pub pending_bark: Option<(u32, str)>
+    pub in_conversation: bool
+    pub pc_speaker_id: u32
     pub event_pool: Vec<i32>
     pub unimpl_logged: Map<str, bool>
     pub printed_lines: Vec<str>
@@ -254,6 +265,10 @@ pub fn ScriptRuntime.new(enabled: bool, move tlk: Option<TlkTable>) -> ScriptRun
         pending_destroys: Vec.new<PendingDestroy>(),
         pending_movies: Vec.new<str>(),
         pending_transition: .None,
+        pending_conversation: .None,
+        pending_bark: .None,
+        in_conversation: false,
+        pc_speaker_id: OBJECT_INVALID,
         event_pool: Vec.new<i32>(),
         unimpl_logged: Map.new<str, bool>(),
         printed_lines: Vec.new<str>(),
@@ -282,6 +297,10 @@ pub fn ScriptRuntime.reset_for_module(mut rt: ScriptRuntime) {
     rt.pending_events.clear()
     rt.pending_destroys.clear()
     rt.pending_transition = .None
+    rt.pending_conversation = .None
+    rt.pending_bark = .None
+    rt.in_conversation = false
+    rt.pc_speaker_id = OBJECT_INVALID
     rt.event_pool.clear()
     rt.iter_area_ids.clear()
     rt.iter_area_pos = 0u64

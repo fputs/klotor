@@ -1,0 +1,1727 @@
+namespace klotor
+
+/// KotOR 2 ability score indices (`ABILITY_*`).
+pub const ABILITY_STR: u64 = 0u64
+pub const ABILITY_DEX: u64 = 1u64
+pub const ABILITY_CON: u64 = 2u64
+pub const ABILITY_INT: u64 = 3u64
+pub const ABILITY_WIS: u64 = 4u64
+pub const ABILITY_CHA: u64 = 5u64
+
+/// KotOR 2 skill indices (`SKILL_*` in `skills.2da`).
+pub const SKILL_COMPUTER_USE: u64 = 0u64
+pub const SKILL_DEMOLITIONS: u64 = 1u64
+pub const SKILL_STEALTH: u64 = 2u64
+pub const SKILL_AWARENESS: u64 = 3u64
+pub const SKILL_PERSUADE: u64 = 4u64
+pub const SKILL_REPAIR: u64 = 5u64
+pub const SKILL_SECURITY: u64 = 6u64
+pub const SKILL_TREAT_INJURY: u64 = 7u64
+
+/// KotOR 2 starting Jedi class IDs in `classes.2da`.
+pub const CLASS_JEDI_GUARDIAN: i32 = 3i32
+pub const CLASS_JEDI_CONSULAR: i32 = 4i32
+pub const CLASS_JEDI_SENTINEL: i32 = 5i32
+
+/// KotOR 2 inventory equipment slot IDs (`INVENTORY_SLOT_*`).
+pub const EQUIP_SLOT_HEAD: i32 = 0i32
+pub const EQUIP_SLOT_BODY: i32 = 1i32
+pub const EQUIP_SLOT_HANDS: i32 = 3i32
+pub const EQUIP_SLOT_RWEAPON: i32 = 4i32
+pub const EQUIP_SLOT_LWEAPON: i32 = 5i32
+pub const EQUIP_SLOT_LARM: i32 = 7i32
+pub const EQUIP_SLOT_RARM: i32 = 8i32
+pub const EQUIP_SLOT_IMPLANT: i32 = 9i32
+pub const EQUIP_SLOT_BELT: i32 = 10i32
+/// KotOR 2 secondary weapon configuration slots (`BTN_INV_WEAP_R2`, `BTN_INV_WEAP_L2`).
+pub const EQUIP_SLOT_RWEAPON2: i32 = 14i32
+pub const EQUIP_SLOT_LWEAPON2: i32 = 15i32
+
+/// Inventory filter categories matching KotOR 2's 7 `inventory_p.gui` tabs 1-to-1.
+@derive(Copy, Eq, Show)
+pub enum ItemCategory {
+    All
+    Datapads
+    Weapons
+    Armor
+    Usable
+    Quest
+    Misc
+}
+
+/// Resolved runtime item instance (`.uti` + `baseitems.2da` + `dialog.tlk`).
+pub struct ItemInstance {
+    pub object_id: u32
+    pub resref: str
+    pub tag: str
+    pub name: str
+    pub description: str
+    pub icon_resref: str
+    pub base_item: u32
+    pub equipable_slots: u32
+    pub model_variation: u8
+    pub body_variation: u8
+    pub texture_variation: u8
+    pub weapon_model: str
+    pub category: ItemCategory
+    pub stack_size: i32
+    pub cost: u32
+    pub plot: bool
+    pub properties: Vec<ItemPropertyDef>
+}
+
+pub fn clone_item_instance(it: ItemInstance) -> ItemInstance {
+    ItemInstance {
+        object_id: it.object_id,
+        resref: it.resref.clone(),
+        tag: it.tag.clone(),
+        name: it.name.clone(),
+        description: it.description.clone(),
+        icon_resref: it.icon_resref.clone(),
+        base_item: it.base_item,
+        equipable_slots: it.equipable_slots,
+        model_variation: it.model_variation,
+        body_variation: it.body_variation,
+        texture_variation: it.texture_variation,
+        weapon_model: it.weapon_model.clone(),
+        category: it.category,
+        stack_size: it.stack_size,
+        cost: it.cost,
+        plot: it.plot,
+        properties: it.properties.clone(),
+    }
+}
+
+/// Check if an item can be equipped into `slot_id` (`EQUIP_SLOT_*`, including Config 2 weapon slots).
+pub fn ItemInstance.can_equip_slot(it: ItemInstance, slot_id: i32) -> bool {
+    let eff_slot = if slot_id == EQUIP_SLOT_RWEAPON2 {
+        EQUIP_SLOT_RWEAPON
+    } else if slot_id == EQUIP_SLOT_LWEAPON2 {
+        EQUIP_SLOT_LWEAPON
+    } else {
+        slot_id
+    }
+    if eff_slot < 0i32 || eff_slot > 15i32 {
+        return false
+    }
+    let bit = 1u32 << eff_slot.to_u32()
+    (it.equipable_slots & bit) != 0u32
+}
+
+/// Equipment loadout for a PC or companion, supporting KotOR 2's 9 slots + 2 swappable weapon sets.
+pub struct EquipmentLoadout {
+    pub head: Option<ItemInstance>
+    pub body: Option<ItemInstance>
+    pub hands: Option<ItemInstance>
+    pub left_arm: Option<ItemInstance>
+    pub right_arm: Option<ItemInstance>
+    pub implant: Option<ItemInstance>
+    pub belt: Option<ItemInstance>
+    pub rweapon0: Option<ItemInstance>
+    pub lweapon0: Option<ItemInstance>
+    pub rweapon1: Option<ItemInstance>
+    pub lweapon1: Option<ItemInstance>
+    /// Active KotOR 2 weapon set (`0` = Set I, `1` = Set II).
+    pub active_weapon_set: u8
+}
+
+pub fn EquipmentLoadout.empty() -> EquipmentLoadout {
+    EquipmentLoadout {
+        head: .None,
+        body: .None,
+        hands: .None,
+        left_arm: .None,
+        right_arm: .None,
+        implant: .None,
+        belt: .None,
+        rweapon0: .None,
+        lweapon0: .None,
+        rweapon1: .None,
+        lweapon1: .None,
+        active_weapon_set: 0u8,
+    }
+}
+
+pub fn EquipmentLoadout.clone_loadout(eq: EquipmentLoadout) -> EquipmentLoadout {
+    EquipmentLoadout {
+        head: if eq.head is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        body: if eq.body is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        hands: if eq.hands is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        left_arm: if eq.left_arm is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        right_arm: if eq.right_arm is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        implant: if eq.implant is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        belt: if eq.belt is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        rweapon0: if eq.rweapon0 is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        lweapon0: if eq.lweapon0 is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        rweapon1: if eq.rweapon1 is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        lweapon1: if eq.lweapon1 is .Some(it) { .Some(clone_item_instance(it)) } else { .None },
+        active_weapon_set: eq.active_weapon_set,
+    }
+}
+
+/// Read an equipped item in `slot_id` (resolving active weapon set for `EQUIP_SLOT_RWEAPON` / `LWEAPON`).
+pub fn EquipmentLoadout.get_slot(eq: EquipmentLoadout, slot_id: i32) -> Option<ItemInstance> {
+    let pick: Option<ItemInstance> = match slot_id {
+        0i32 => if eq.head is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+        1i32 => if eq.body is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+        3i32 => if eq.hands is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+        4i32 => {
+            if eq.active_weapon_set == 0u8 {
+                if eq.rweapon0 is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+            } else {
+                if eq.rweapon1 is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+            }
+        }
+        5i32 => {
+            if eq.active_weapon_set == 0u8 {
+                if eq.lweapon0 is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+            } else {
+                if eq.lweapon1 is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+            }
+        }
+        7i32 => if eq.left_arm is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+        8i32 => if eq.right_arm is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+        9i32 => if eq.implant is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+        10i32 => if eq.belt is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+        14i32 => {
+            if eq.active_weapon_set == 0u8 {
+                if eq.rweapon1 is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+            } else {
+                if eq.rweapon0 is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+            }
+        }
+        15i32 => {
+            if eq.active_weapon_set == 0u8 {
+                if eq.lweapon1 is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+            } else {
+                if eq.lweapon0 is .Some(x) { .Some(clone_item_instance(x)) } else { .None }
+            }
+        }
+        _ => .None
+    }
+    pick
+}
+
+/// Equip or unequip an item in `slot_id`, returning any previously equipped item.
+pub fn EquipmentLoadout.replace_slot(
+    mut eq: EquipmentLoadout,
+    slot_id: i32,
+    move new_item: Option<ItemInstance>,
+) -> Option<ItemInstance> {
+    let prev = eq.get_slot(slot_id)
+    match slot_id {
+        0i32 => { eq.head = new_item }
+        1i32 => { eq.body = new_item }
+        3i32 => { eq.hands = new_item }
+        4i32 => {
+            if eq.active_weapon_set == 0u8 {
+                eq.rweapon0 = new_item
+            } else {
+                eq.rweapon1 = new_item
+            }
+        }
+        5i32 => {
+            if eq.active_weapon_set == 0u8 {
+                eq.lweapon0 = new_item
+            } else {
+                eq.lweapon1 = new_item
+            }
+        }
+        7i32 => { eq.left_arm = new_item }
+        8i32 => { eq.right_arm = new_item }
+        9i32 => { eq.implant = new_item }
+        10i32 => { eq.belt = new_item }
+        14i32 => {
+            if eq.active_weapon_set == 0u8 {
+                eq.rweapon1 = new_item
+            } else {
+                eq.rweapon0 = new_item
+            }
+        }
+        15i32 => {
+            if eq.active_weapon_set == 0u8 {
+                eq.lweapon1 = new_item
+            } else {
+                eq.lweapon0 = new_item
+            }
+        }
+        _ => {}
+    }
+    prev
+}
+
+/// Toggle KotOR 2 active weapon set (`0 <-> 1`).
+pub fn EquipmentLoadout.swap_weapon_set(mut eq: EquipmentLoadout) {
+    eq.active_weapon_set = if eq.active_weapon_set == 0u8 { 1u8 } else { 0u8 }
+}
+
+/// Human-readable label for a KotOR 2 equipment slot.
+pub fn equip_slot_label(slot_id: i32) -> str {
+    match slot_id {
+        0i32 => "Head"
+        1i32 => "Body Armor"
+        3i32 => "Hands"
+        4i32 => "Right Hand"
+        5i32 => "Left Hand"
+        7i32 => "Left Arm"
+        8i32 => "Right Arm"
+        9i32 => "Implant"
+        10i32 => "Belt"
+        14i32 => "Right Hand (Config 2)"
+        15i32 => "Left Hand (Config 2)"
+        _ => "Slot"
+    }
+}
+
+/// Core RPG character sheet shared by Character Creation, HUD, Equipment, and NWScript stat checks.
+pub struct CharacterSheet {
+    pub name: str
+    /// `0` = Male, `1` = Female (matches KotOR `GENDER_MALE` / `GENDER_FEMALE`).
+    pub gender: i32
+    /// Primary class ID (`CLASS_JEDI_GUARDIAN = 3`, `CONSULAR = 4`, `SENTINEL = 5`).
+    pub class_id: i32
+    pub level: i32
+    pub portrait: str
+    pub appearance_row: u64
+    /// `0` = full Dark Side, `50` = Neutral, `100` = full Light Side.
+    pub alignment: i32
+    pub xp: i32
+    pub hp: i32
+    pub max_hp: i32
+    pub fp: i32
+    pub max_fp: i32
+    /// `[STR, DEX, CON, INT, WIS, CHA]`
+    pub abilities: [i32; 6]
+    /// `[Computer Use, Demolitions, Stealth, Awareness, Persuade, Repair, Security, Treat Injury]`
+    pub skills: [i32; 8]
+    pub feats: Vec<u32>
+    pub powers: Vec<u32>
+    pub equipment: EquipmentLoadout
+}
+
+pub fn CharacterSheet.clone_sheet(s: CharacterSheet) -> CharacterSheet {
+    CharacterSheet {
+        name: s.name.clone(),
+        gender: s.gender,
+        class_id: s.class_id,
+        level: s.level,
+        portrait: s.portrait.clone(),
+        appearance_row: s.appearance_row,
+        alignment: s.alignment,
+        xp: s.xp,
+        hp: s.hp,
+        max_hp: s.max_hp,
+        fp: s.fp,
+        max_fp: s.max_fp,
+        abilities: s.abilities,
+        skills: s.skills,
+        feats: s.feats.clone(),
+        powers: s.powers.clone(),
+        equipment: s.equipment.clone_loadout(),
+    }
+}
+
+/// Standard d20 ability modifier (`floor((score - 10) / 2)`).
+pub fn ability_modifier(score: i32) -> i32 {
+    if score >= 10i32 {
+        (score - 10i32) / 2i32
+    } else {
+        (score - 11i32) / 2i32
+    }
+}
+
+/// KotOR 2 30-point-buy cost to raise an attribute from `8` up to `score` (`8..18`).
+pub fn attribute_buy_cost(score: i32) -> i32 {
+    if score <= 8i32 {
+        return 0i32
+    }
+    let cost: i32 = 0i32
+    let cur = 8i32
+    while cur < score {
+        let next = cur + 1i32
+        if next <= 14i32 {
+            cost = cost + 1i32
+        } else if next <= 16i32 {
+            cost = cost + 2i32
+        } else {
+            cost = cost + 3i32
+        }
+        cur = next
+    }
+    cost
+}
+
+/// Cost to increment a single attribute from `cur` to `cur + 1` in KotOR 2 point-buy.
+pub fn attribute_step_cost(cur: i32) -> i32 {
+    let next = cur + 1i32
+    if next <= 14i32 {
+        1i32
+    } else if next <= 16i32 {
+        2i32
+    } else {
+        3i32
+    }
+}
+
+/// Total attribute points spent across all 6 abilities relative to base `8`.
+pub fn CharacterSheet.attribute_points_spent(s: CharacterSheet) -> i32 {
+    let total: i32 = 0i32
+    for i in 0u64..6u64 {
+        total = total + attribute_buy_cost(s.abilities[i])
+    }
+    total
+}
+
+/// Whether `skill_idx` (`0..7`) is a class skill for KotOR 2 Jedi `class_id` (matching `skills.2da`).
+pub fn is_k2_class_skill(class_id: i32, skill_idx: u64) -> bool {
+    if class_id == CLASS_JEDI_GUARDIAN {
+        skill_idx == SKILL_DEMOLITIONS || skill_idx == SKILL_AWARENESS || skill_idx == SKILL_PERSUADE || skill_idx == SKILL_TREAT_INJURY
+    } else if class_id == CLASS_JEDI_CONSULAR {
+        // `jcn_class`: Awareness, Persuade, Repair, Treat Injury (Computer Use is cross-class)
+        skill_idx == SKILL_AWARENESS || skill_idx == SKILL_PERSUADE || skill_idx == SKILL_REPAIR || skill_idx == SKILL_TREAT_INJURY
+    } else {
+        // `jsn_class`: Computer Use, Stealth, Awareness, Persuade, Security, Treat Injury (Demolitions & Repair are cross-class)
+        skill_idx != SKILL_DEMOLITIONS && skill_idx != SKILL_REPAIR
+    }
+}
+
+/// Query `skills.2da` `{jgd,jcn,jsn}_class` directly for `class_id`, falling back to `is_k2_class_skill`.
+pub fn is_class_skill_2da(tables: RpgTables, class_id: i32, skill_idx: u64) -> bool {
+    if tables.skills is .Some(st) {
+        let col = if class_id == CLASS_JEDI_GUARDIAN {
+            "jgd_class"
+        } else if class_id == CLASS_JEDI_CONSULAR {
+            "jcn_class"
+        } else {
+            "jsn_class"
+        }
+        if st.cell(skill_idx, col) is .Some(v) {
+            return v == "1"
+        }
+    }
+    is_k2_class_skill(class_id, skill_idx)
+}
+
+/// Query `cls_st_jedi_{g,c,s}.2da` for base `(Fortitude, Reflex, Will)` saving throws at `level`.
+pub fn class_base_saves(tables: RpgTables, class_id: i32, level: i32) -> (i32, i32, i32) {
+    let row = if level > 1i32 { (level - 1i32).to_u64() } else { 0u64 }
+    let tbl_opt = if class_id == CLASS_JEDI_GUARDIAN {
+        tables.cls_st_g
+    } else if class_id == CLASS_JEDI_CONSULAR {
+        tables.cls_st_c
+    } else {
+        tables.cls_st_s
+    }
+    if tbl_opt is .Some(t) {
+        let fort = if t.cell(row, "fortsave") is .Some(s) { rpg_parse_u32_hex_or_dec(s).to_i32() } else { 2i32 }
+        let refl = if t.cell(row, "refsave") is .Some(s) { rpg_parse_u32_hex_or_dec(s).to_i32() } else { 2i32 }
+        let will = if t.cell(row, "willsave") is .Some(s) { rpg_parse_u32_hex_or_dec(s).to_i32() } else { 1i32 }
+        return (fort, refl, will)
+    }
+    if class_id == CLASS_JEDI_CONSULAR {
+        (2i32, 1i32, 2i32)
+    } else {
+        (2i32, 2i32, 1i32)
+    }
+}
+
+/// Level-1 KotOR 2 starting skill points (`(base + int_mod).max(1) * 4`, with Sentinel=3, Consular=2, Guardian=1).
+pub fn starting_skill_points(class_id: i32, int_score: i32) -> i32 {
+    let base = if class_id == CLASS_JEDI_SENTINEL {
+        3i32
+    } else if class_id == CLASS_JEDI_CONSULAR {
+        2i32
+    } else {
+        1i32
+    }
+    let per_lvl = base + ability_modifier(int_score)
+    let clamped = if per_lvl < 1i32 { 1i32 } else { per_lvl }
+    clamped * 4i32
+}
+
+/// Key ability index (`0..5`) governing each KotOR 2 skill (`0..7`).
+pub fn skill_key_ability(skill_idx: u64) -> u64 {
+    match skill_idx {
+        0u64 => ABILITY_INT // Computer Use
+        1u64 => ABILITY_INT // Demolitions
+        2u64 => ABILITY_DEX // Stealth
+        3u64 => ABILITY_WIS // Awareness
+        4u64 => ABILITY_CHA // Persuade
+        5u64 => ABILITY_INT // Repair
+        6u64 => ABILITY_INT // Security
+        _ => ABILITY_WIS    // Treat Injury
+    }
+}
+
+/// Human-readable display name for each KotOR 2 ability (`0..5`).
+pub fn ability_name(idx: u64) -> str {
+    match idx {
+        0u64 => "Strength"
+        1u64 => "Dexterity"
+        2u64 => "Constitution"
+        3u64 => "Intelligence"
+        4u64 => "Wisdom"
+        _ => "Charisma"
+    }
+}
+
+/// Human-readable display name for each KotOR 2 skill (`0..7`).
+pub fn skill_name(idx: u64) -> str {
+    match idx {
+        0u64 => "Computer Use"
+        1u64 => "Demolitions"
+        2u64 => "Stealth"
+        3u64 => "Awareness"
+        4u64 => "Persuade"
+        5u64 => "Repair"
+        6u64 => "Security"
+        _ => "Treat Injury"
+    }
+}
+
+/// Human-readable class name for KotOR 2 classes.
+pub fn class_display_name(class_id: i32) -> str {
+    match class_id {
+        3i32 => "Jedi Guardian"
+        4i32 => "Jedi Consular"
+        5i32 => "Jedi Sentinel"
+        0i32 => "Soldier"
+        1i32 => "Scout"
+        2i32 => "Scoundrel"
+        _ => "Jedi Exile"
+    }
+}
+
+/// Recompute max HP and max FP from class, level, CON, WIS, and CHA modifiers.
+pub fn CharacterSheet.recompute_vitals(mut s: CharacterSheet) {
+    let hit_die = if s.class_id == CLASS_JEDI_GUARDIAN {
+        10i32
+    } else if s.class_id == CLASS_JEDI_SENTINEL {
+        8i32
+    } else {
+        6i32
+    }
+    let fp_die = if s.class_id == CLASS_JEDI_CONSULAR {
+        8i32
+    } else if s.class_id == CLASS_JEDI_SENTINEL {
+        6i32
+    } else {
+        4i32
+    }
+    let lvl = if s.level < 1i32 { 1i32 } else { s.level }
+    let con_m = ability_modifier(s.abilities[ABILITY_CON])
+    let wis_m = ability_modifier(s.abilities[ABILITY_WIS])
+    let cha_m = ability_modifier(s.abilities[ABILITY_CHA])
+    let hp_per = if hit_die + con_m < 1i32 { 1i32 } else { hit_die + con_m }
+    let fp_per = if fp_die + wis_m + cha_m < 1i32 { 1i32 } else { fp_die + wis_m + cha_m }
+    s.max_hp = hp_per * lvl
+    s.max_fp = fp_per * lvl + 20i32
+    if s.hp <= 0i32 || s.hp > s.max_hp {
+        s.hp = s.max_hp
+    }
+    if s.fp <= 0i32 || s.fp > s.max_fp {
+        s.fp = s.max_fp
+    }
+}
+
+/// Level-1 auto-granted feats for KotOR 2 Jedi classes (`feat.2da` `{jgd,jcn,jsn}_granted == 1`
+/// OR `{jgd,jcn,jsn}_pc_granted == 1`).
+pub fn class_l1_auto_feats(tables: RpgTables, class_id: i32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if tables.feats is .Some(ft) {
+        let (gcol, pgcol) = if class_id == CLASS_JEDI_GUARDIAN {
+            ("jgd_granted", "jgd_pc_granted")
+        } else if class_id == CLASS_JEDI_CONSULAR {
+            ("jcn_granted", "jcn_pc_granted")
+        } else {
+            ("jsn_granted", "jsn_pc_granted")
+        }
+        for r in 0u64..ft.row_labels.len() {
+            let is_g = ft.cell(r, gcol) is .Some(v) && v == "1"
+            let is_pg = ft.cell(r, pgcol) is .Some(v) && v == "1"
+            if is_g || is_pg {
+                out.push(r.to_u32())
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(5u32)
+        if class_id == CLASS_JEDI_GUARDIAN { out.push(6u32) }
+        out.push(8u32); out.push(11u32); out.push(28u32); out.push(29u32); out.push(30u32); out.push(31u32)
+        out.push(39u32); out.push(40u32); out.push(43u32); out.push(44u32); out.push(55u32); out.push(107u32); out.push(207u32)
+        if class_id == CLASS_JEDI_GUARDIAN { out.push(101u32) }
+        else if class_id == CLASS_JEDI_CONSULAR { out.push(88u32) }
+        else { out.push(98u32) }
+    }
+    out
+}
+
+/// Reset ONLY attributes to `classes.2da`'s 30-point recommended distribution for `s.class_id`.
+pub fn CharacterSheet.apply_recommended_abilities(mut s: CharacterSheet, tables: RpgTables) {
+    if tables.classes is .Some(ct) {
+        let row = s.class_id.to_u64()
+        let cols: [str; 6] = ["str", "dex", "con", "int", "wis", "cha"]
+        let ok = true
+        let vals: [i32; 6] = [12i32, 14i32, 14i32, 14i32, 12i32, 12i32]
+        for i in 0u64..6u64 {
+            if ct.cell(row, cols[i]) is .Some(cs) {
+                let v = rpg_parse_u32_hex_or_dec(cs).to_i32()
+                if v >= 8i32 && v <= 18i32 { vals[i] = v } else { ok = false }
+            } else {
+                ok = false
+            }
+        }
+        if ok {
+            s.abilities = vals
+            s.recompute_vitals()
+            return
+        }
+    }
+    if s.class_id == CLASS_JEDI_GUARDIAN {
+        s.abilities = [14i32, 14i32, 14i32, 14i32, 12i32, 10i32]
+    } else if s.class_id == CLASS_JEDI_CONSULAR {
+        s.abilities = [10i32, 14i32, 14i32, 12i32, 14i32, 14i32]
+    } else {
+        s.abilities = [12i32, 14i32, 14i32, 14i32, 12i32, 12i32]
+    }
+    s.recompute_vitals()
+}
+
+/// Allocate ONLY skills within the Level-1 budget using `skills.2da` `{jgd,jcn,jsn}_reco` order.
+pub fn CharacterSheet.apply_recommended_skills(mut s: CharacterSheet, tables: RpgTables) {
+    s.skills = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+    let rem = starting_skill_points(s.class_id, s.abilities[ABILITY_INT])
+    let rcol = if s.class_id == CLASS_JEDI_GUARDIAN {
+        "jgd_reco"
+    } else if s.class_id == CLASS_JEDI_CONSULAR {
+        "jcn_reco"
+    } else {
+        "jsn_reco"
+    }
+    // Order skill indices `0..7` by ascending `*_reco` priority (`1..8`)
+    let order: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+    let prios: [u32; 8] = [99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32]
+    if tables.skills is .Some(st) {
+        for si in 0u64..8u64 {
+            if st.cell(si, rcol) is .Some(ps) {
+                let p = rpg_parse_u32_hex_or_dec(ps)
+                if p > 0u32 { prios[si] = p }
+            }
+        }
+    }
+    for i in 1u64..8u64 {
+        let j = i
+        while j > 0u64 && prios[order[j]] < prios[order[j - 1u64]] {
+            let tmp = order[j - 1u64]
+            order[j - 1u64] = order[j]
+            order[j] = tmp
+            j = j - 1u64
+        }
+    }
+    // Round-robin allocate class skills up to rank 4, then cross-class up to rank 2 while points remain
+    for _pass in 0u64..4u64 {
+        for oi in 0u64..8u64 {
+            let si = order[oi]
+            let is_cls = is_class_skill_2da(tables, s.class_id, si)
+            let cost = if is_cls { 1i32 } else { 2i32 }
+            let max_rk = if is_cls { 4i32 } else { 2i32 }
+            if s.skills[si] < max_rk && rem >= cost {
+                s.skills[si] = s.skills[si] + 1i32
+                rem = rem - cost
+            }
+        }
+    }
+}
+
+/// Apply KotOR 2 Quick Character preset for `class_id` (preserving name, gender, portrait, appearance).
+pub fn CharacterSheet.apply_quick_preset(mut s: CharacterSheet) {
+    if s.class_id == CLASS_JEDI_GUARDIAN {
+        s.abilities = [14i32, 14i32, 14i32, 14i32, 12i32, 10i32]
+        s.skills = [0i32, 0i32, 0i32, 4i32, 4i32, 0i32, 0i32, 4i32] // 12 pts
+        s.feats = [39u32, 43u32, 44u32, 55u32, 101u32, 107u32, 207u32, 28u32]
+    } else if s.class_id == CLASS_JEDI_CONSULAR {
+        s.abilities = [10i32, 14i32, 14i32, 12i32, 14i32, 14i32]
+        s.skills = [0i32, 0i32, 0i32, 3i32, 3i32, 3i32, 0i32, 3i32] // 12 pts
+        s.feats = [39u32, 43u32, 44u32, 55u32, 88u32, 107u32, 207u32, 13u32]
+    } else {
+        s.abilities = [12i32, 14i32, 14i32, 14i32, 12i32, 12i32]
+        s.skills = [4i32, 0i32, 2i32, 4i32, 4i32, 0i32, 3i32, 3i32] // 20 pts
+        s.feats = [39u32, 43u32, 44u32, 55u32, 98u32, 107u32, 207u32, 11u32]
+    }
+    s.powers = Vec.new<u32>()
+    s.recompute_vitals()
+}
+
+/// Build a sensible default KotOR 2 Jedi Exile `CharacterSheet`.
+pub fn CharacterSheet.default_exile(gender: i32, class_id: i32) -> CharacterSheet {
+    let app_row = if gender == 1i32 { 122u64 } else { 167u64 }
+    let portrait = if gender == 1i32 { "po_pfhc01" } else { "po_pmhc01" }
+    let sheet = CharacterSheet {
+        name: "Meetra Surik",
+        gender,
+        class_id,
+        level: 1i32,
+        portrait,
+        appearance_row: app_row,
+        alignment: 50i32,
+        xp: 0i32,
+        hp: 10i32,
+        max_hp: 10i32,
+        fp: 28i32,
+        max_fp: 28i32,
+        abilities: [12i32, 14i32, 14i32, 14i32, 12i32, 12i32],
+        skills: [4i32, 0i32, 2i32, 4i32, 4i32, 0i32, 3i32, 3i32],
+        feats: Vec.new<u32>(),
+        powers: Vec.new<u32>(),
+        equipment: EquipmentLoadout.empty(),
+    }
+    sheet.apply_quick_preset()
+    sheet
+}
+
+/// Return effective skill rank (base ranks + governing ability modifier).
+pub fn CharacterSheet.effective_skill(s: CharacterSheet, skill_idx: u64) -> i32 {
+    if skill_idx >= 8u64 {
+        return 0i32
+    }
+    let ranks = s.skills[skill_idx]
+    let mod_v = ability_modifier(s.abilities[skill_key_ability(skill_idx)])
+    let tot = ranks + mod_v
+    if tot < 0i32 { 0i32 } else { tot }
+}
+
+pub fn CharacterSheet.has_feat(s: CharacterSheet, feat_id: u32) -> bool {
+    for f in s.feats {
+        if f == feat_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CharacterSheet.has_power(s: CharacterSheet, spell_id: u32) -> bool {
+    for p in s.powers {
+        if p == spell_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Selectable entry for Chargen Feats / Force Powers / Portraits.
+pub struct ChargenOption {
+    pub id: u32
+    pub name: str
+    pub description: str
+    pub icon: str
+    pub extra_row: u64
+}
+
+/// Cached KotOR 2 RPG reference tables (`2DA`, `global.jrl`, `.ltr`) loaded once from `Vfs`.
+pub struct RpgTables {
+    pub classes: Option<TwoDaTable>
+    pub portraits: Option<TwoDaTable>
+    pub skills: Option<TwoDaTable>
+    pub feats: Option<TwoDaTable>
+    pub spells: Option<TwoDaTable>
+    pub baseitems: Option<TwoDaTable>
+    pub iprp_damagecost: Option<TwoDaTable>
+    pub iprp_damagetype: Option<TwoDaTable>
+    pub dialog_anims: Option<TwoDaTable>
+    pub exptable: Option<TwoDaTable>
+    pub cls_st_g: Option<TwoDaTable>
+    pub cls_st_c: Option<TwoDaTable>
+    pub cls_st_s: Option<TwoDaTable>
+    pub journal: Option<JournalData>
+    pub ltr_male: Option<LtrModel>
+    pub ltr_female: Option<LtrModel>
+    pub ltr_last: Option<LtrModel>
+}
+
+priv fn load_opt_2da(vfs: Vfs, name: str) -> Option<TwoDaTable> needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try {
+        vfs.read_resource(name)?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    try {
+        Option.Some(parse_2da(bytes)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+}
+
+priv fn load_opt_ltr(vfs: Vfs, name: str) -> Option<LtrModel> needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try {
+        vfs.read_resource(name)?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(bytes) = bytes_opt else { return .None }
+    try {
+        Option.Some(parse_ltr(bytes)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+}
+
+/// Load all KotOR 2 RPG 2DAs, `global.jrl`, and `.ltr` name tables from the mounted VFS.
+pub fn load_rpg_tables(vfs: Vfs) -> RpgTables needs { std.sys.Fs } {
+    let jrl_opt: Option<JournalData> = {
+        let b_opt: Option<Vec<u8>> = try {
+            vfs.read_resource("global.jrl")?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if b_opt is .Some(bytes) {
+            try {
+                Option.Some(parse_jrl(bytes)?)
+            } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+        } else {
+            Option.None
+        }
+    }
+    RpgTables {
+        classes: load_opt_2da(vfs, "classes.2da"),
+        portraits: load_opt_2da(vfs, "portraits.2da"),
+        skills: load_opt_2da(vfs, "skills.2da"),
+        feats: load_opt_2da(vfs, "feat.2da"),
+        spells: load_opt_2da(vfs, "spells.2da"),
+        baseitems: load_opt_2da(vfs, "baseitems.2da"),
+        iprp_damagecost: load_opt_2da(vfs, "iprp_damagecost.2da"),
+        iprp_damagetype: load_opt_2da(vfs, "iprp_damagetype.2da"),
+        dialog_anims: load_opt_2da(vfs, "dialoganimations.2da"),
+        exptable: load_opt_2da(vfs, "exptable.2da"),
+        cls_st_g: load_opt_2da(vfs, "cls_st_jedi_g.2da"),
+        cls_st_c: load_opt_2da(vfs, "cls_st_jedi_c.2da"),
+        cls_st_s: load_opt_2da(vfs, "cls_st_jedi_s.2da"),
+        journal: jrl_opt,
+        ltr_male: load_opt_ltr(vfs, "humanm.ltr"),
+        ltr_female: load_opt_ltr(vfs, "humanf.ltr"),
+        ltr_last: load_opt_ltr(vfs, "humanl.ltr"),
+    }
+}
+
+priv fn rpg_parse_u32_hex_or_dec(s: str) -> u32 {
+    let low = ascii_lower(s)
+    if low.starts_with("0x") {
+        let raw = std.bytes.of_str(low)
+        let acc: u32 = 0u32
+        for i in 2u64..raw.len() {
+            let b = raw[i]
+            let d: u32 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u32()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u32()
+            } else {
+                break
+            }
+            acc = (acc << 4u32) | d
+        }
+        return acc
+    }
+    let v: u64 = try {
+        std.num.parse_u64(low)?
+    } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    v.to_u32()
+}
+
+priv fn pad3_u8(v: u8) -> str {
+    let n = v.to_u32()
+    if n < 10u32 {
+        "00$n"
+    } else if n < 100u32 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+/// Resolve a `.uti` resref into a rich `ItemInstance` using `baseitems.2da` and `dialog.tlk`.
+pub fn resolve_item_from_uti(
+    vfs: Vfs,
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    resref: str,
+    obj_id: u32,
+    stack_override: i32,
+) -> ItemInstance needs { std.sys.Fs } {
+    let stem = file_stem_lower(resref)
+    let raw_opt: Option<Vec<u8>> = try {
+        vfs.read_resource("${stem}.uti")?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let tpl_opt: Option<ItemTemplate> = if raw_opt is .Some(bytes) {
+        try {
+            Option.Some(parse_uti(bytes)?)
+        } catch {
+            FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+        }
+    } else {
+        Option.None
+    }
+
+    let .Some(tpl) = tpl_opt else {
+        return ItemInstance {
+            object_id: obj_id,
+            resref: stem.clone(),
+            tag: stem.clone(),
+            name: stem,
+            description: "",
+            icon_resref: "",
+            base_item: 0u32,
+            equipable_slots: 0u32,
+            model_variation: 1u8,
+            body_variation: 1u8,
+            texture_variation: 1u8,
+            weapon_model: "",
+            category: .Usable,
+            stack_size: if stack_override > 0i32 { stack_override } else { 1i32 },
+            cost: 0u32,
+            plot: false,
+            properties: Vec.new<ItemPropertyDef>(),
+        }
+    }
+
+    let raw_name = if tpl.inline_name != "" {
+        tpl.inline_name.clone()
+    } else if tlk is .Some(t) {
+        t.get_text(tpl.name_strref) ?? (if tpl.tag != "" { tpl.tag.clone() } else { stem.clone() })
+    } else if tpl.tag != "" {
+        tpl.tag.clone()
+    } else {
+        stem.clone()
+    }
+    let name = strip_odyssey_brace_tags(raw_name)
+
+    let desc_sr = if tpl.identified && tpl.desc_identified_strref != 0xFFFF_FFFFu32 {
+        tpl.desc_identified_strref
+    } else {
+        tpl.desc_strref
+    }
+    let raw_desc = if tpl.inline_desc != "" {
+        tpl.inline_desc.clone()
+    } else if tlk is .Some(t) {
+        t.get_text(desc_sr) ?? ""
+    } else {
+        ""
+    }
+    let description = strip_odyssey_brace_tags(raw_desc)
+
+    let equip_slots: u32 = 0u32
+    let item_class = ""
+    let default_icon = ""
+    let default_model = ""
+    let body_var = ""
+    if tables.baseitems is .Some(bi) {
+        let row = tpl.base_item.to_u64()
+        if bi.cell(row, "equipableslots") is .Some(es) {
+            equip_slots = rpg_parse_u32_hex_or_dec(es)
+        }
+        item_class = ascii_lower(bi.cell(row, "itemclass") ?? "")
+        default_icon = ascii_lower(bi.cell(row, "defaulticon") ?? "")
+        default_model = ascii_lower(bi.cell(row, "defaultmodel") ?? "")
+        body_var = ascii_lower(bi.cell(row, "bodyvar") ?? "")
+    }
+
+    let mv_str = pad3_u8(if tpl.model_variation == 0u8 { 1u8 } else { tpl.model_variation })
+    let tv_str = pad3_u8(if tpl.texture_variation == 0u8 { 1u8 } else { tpl.texture_variation })
+    let prefer_tv = (body_var != "" && body_var != "****") || (tpl.model_variation == 0u8 && tpl.texture_variation > 0u8)
+    let tv_cand = if item_class != "" { "i${item_class}_${tv_str}" } else { "" }
+    let mv_cand = if item_class != "" { "i${item_class}_${mv_str}" } else { "" }
+    let icon_resref = if prefer_tv && tv_cand != "" && (vfs.provenance("${tv_cand}.tpc").is_some() || vfs.provenance("${tv_cand}.tga").is_some()) {
+        tv_cand
+    } else if mv_cand != "" && (vfs.provenance("${mv_cand}.tpc").is_some() || vfs.provenance("${mv_cand}.tga").is_some()) {
+        mv_cand
+    } else if tv_cand != "" && (vfs.provenance("${tv_cand}.tpc").is_some() || vfs.provenance("${tv_cand}.tga").is_some()) {
+        tv_cand
+    } else if default_icon != "" {
+        default_icon
+    } else {
+        mv_cand
+    }
+
+    let w_cand = if item_class != "" { "${item_class}_${mv_str}" } else { "" }
+    let weapon_model = if w_cand != "" && vfs.provenance("${w_cand}.mdl").is_some() {
+        w_cand
+    } else if default_model != "" && vfs.provenance("${default_model}.mdl").is_some() {
+        default_model
+    } else {
+        ""
+    }
+
+    let bi_id = tpl.base_item
+    let is_usable_bi = bi_id == 53u32 || bi_id == 54u32 || bi_id == 55u32 || bi_id == 56u32
+        || (bi_id >= 58u32 && bi_id <= 63u32) || bi_id == 94u32
+        || (bi_id >= 25u32 && bi_id <= 30u32)
+    let category = if tpl.plot {
+        ItemCategory.Quest
+    } else if bi_id == 52u32 {
+        ItemCategory.Datapads
+    } else if (equip_slots & 48u32) != 0u32 {
+        // Right/Left weapon slots (bits 4, 5)
+        ItemCategory.Weapons
+    } else if (equip_slots & 1923u32) != 0u32 {
+        // Head, Body, Hands, Arms, Implant, Belt
+        ItemCategory.Armor
+    } else if is_usable_bi {
+        ItemCategory.Usable
+    } else {
+        ItemCategory.Misc
+    }
+
+    ItemInstance {
+        object_id: obj_id,
+        resref: if tpl.resref != "" { tpl.resref } else { stem },
+        tag: tpl.tag,
+        name,
+        description,
+        icon_resref,
+        base_item: tpl.base_item,
+        equipable_slots: equip_slots,
+        model_variation: tpl.model_variation,
+        body_variation: tpl.body_variation,
+        texture_variation: tpl.texture_variation,
+        weapon_model,
+        category,
+        stack_size: if stack_override > 0i32 { stack_override } else { tpl.stack_size.to_i32() },
+        cost: tpl.cost + tpl.add_cost,
+        plot: tpl.plot,
+        properties: tpl.properties,
+    }
+}
+
+priv fn damage_flags_label(flags: u32) -> str {
+    if (flags & 4096u32) != 0u32 { return "Energy" }
+    if (flags & 4u32) != 0u32 { return "Slashing" }
+    if (flags & 2u32) != 0u32 { return "Piercing" }
+    if (flags & 1u32) != 0u32 { return "Bludgeoning" }
+    if (flags & 256u32) != 0u32 { return "Ion" }
+    if (flags & 64u32) != 0u32 { return "Electrical" }
+    if (flags & 128u32) != 0u32 { return "Fire" }
+    if (flags & 16u32) != 0u32 { return "Cold" }
+    if (flags & 1024u32) != 0u32 { return "Sonic" }
+    if (flags & 8u32) != 0u32 { return "Universal" }
+    "Physical"
+}
+
+priv fn iprp_damage_type_name(tables: RpgTables, sub: u16) -> str {
+    if tables.iprp_damagetype is .Some(dt) {
+        if dt.cell(sub.to_u64(), "label") is .Some(lbl) {
+            if lbl != "" {
+                return lbl.replace("_", " ")
+            }
+        }
+    }
+    match sub {
+        0u16 => "Bludgeoning"
+        1u16 => "Piercing"
+        2u16 => "Slashing"
+        3u16 => "Universal"
+        4u16 => "Unstoppable"
+        5u16 => "Cold"
+        6u16 => "Light Side"
+        7u16 => "Electrical"
+        8u16 => "Fire"
+        9u16 => "Dark Side"
+        10u16 => "Sonic"
+        11u16 => "Ion"
+        _ => "Energy"
+    }
+}
+
+priv fn iprp_damage_cost_dice(tables: RpgTables, cost_val: u16) -> str {
+    if tables.iprp_damagecost is .Some(dc) {
+        let r = cost_val.to_u64()
+        let nd = dc.cell(r, "numdice") ?? ""
+        let ds = dc.cell(r, "die") ?? ""
+        if nd != "" && ds != "" {
+            return "${nd}d${ds}"
+        }
+        if dc.cell(r, "label") is .Some(lbl) {
+            if lbl != "" && lbl != "Random" {
+                return lbl.clone()
+            }
+        }
+    }
+    match cost_val {
+        1u16 => "1"
+        2u16 => "2"
+        3u16 => "3"
+        4u16 => "4"
+        5u16 => "5"
+        6u16 => "1d4"
+        7u16 => "1d6"
+        8u16 => "1d8"
+        9u16 => "1d10"
+        10u16 => "2d6"
+        11u16 => "1d12"
+        12u16 => "2d8"
+        13u16 => "2d10"
+        14u16 => "1d3"
+        _ => "$cost_val"
+    }
+}
+
+priv fn spell_resolve_name(tables: RpgTables, tlk: Option<TlkTable>, spell_id: u64) -> str {
+    if tables.spells is .Some(sp) && spell_id < sp.row_labels.len() {
+        if sp.cell(spell_id, "name") is .Some(ns) {
+            let sr = rpg_parse_u32_hex_or_dec(ns)
+            if tlk is .Some(t) {
+                if t.get_text(sr) is .Some(s) {
+                    let clean = strip_odyssey_brace_tags(s)
+                    if clean != "" { return clean }
+                }
+            }
+        }
+        if sp.cell(spell_id, "label") is .Some(lbl) {
+            if lbl != "" { return lbl.replace("_", " ") }
+        }
+    }
+    "Effect #$spell_id"
+}
+
+/// Build structured, data-driven item stats (base dice rolls, critical threat/multiplier, range,
+/// armor defense/max Dex, and `.uti` `PropertiesList` bonuses) from `baseitems.2da` + `iprp_*.2da`.
+pub fn summarize_item_stats(
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    it: ItemInstance,
+) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+
+    let is_keen = for p in it.properties {
+        if p.property_name == 28u16 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if tables.baseitems is .Some(bi) {
+        let row = it.base_item.to_u64()
+        if row < bi.row_labels.len() {
+            let type_name = ""
+            if bi.cell(row, "name") is .Some(ns) {
+                let sr = rpg_parse_u32_hex_or_dec(ns)
+                if tlk is .Some(t) {
+                    if t.get_text(sr) is .Some(s) { type_name = strip_odyssey_brace_tags(s) }
+                }
+            }
+            if type_name == "" {
+                if bi.cell(row, "label") is .Some(lbl) {
+                    type_name = lbl.replace("_", " ")
+                }
+            }
+            if type_name != "" {
+                out.push(("Item Type", type_name))
+            }
+
+            let num_dice = if bi.cell(row, "numdice") is .Some(s) { rpg_parse_u32_hex_or_dec(s).to_i32() } else { 0i32 }
+            let die_sides = if bi.cell(row, "dietoroll") is .Some(s) { rpg_parse_u32_hex_or_dec(s).to_i32() } else { 0i32 }
+            if num_dice > 0i32 && die_sides > 0i32 {
+                let dmg_flags = if bi.cell(row, "damageflags") is .Some(s) { rpg_parse_u32_hex_or_dec(s) } else { 0u32 }
+                let dtype = damage_flags_label(dmg_flags)
+                let lo = num_dice
+                let hi = num_dice * die_sides
+                out.push(("Damage", "${num_dice}d${die_sides}  ($lo-$hi)  $dtype"))
+
+                let ct_raw = if bi.cell(row, "critthreat") is .Some(s) { rpg_parse_u32_hex_or_dec(s).to_i32() } else { 1i32 }
+                let ct = if ct_raw < 1i32 { 1i32 } else { ct_raw }
+                let eff_ct = if is_keen { ct * 2i32 } else { ct }
+                let crit_lo = if 21i32 - eff_ct < 2i32 { 2i32 } else { 21i32 - eff_ct }
+                let cm_raw = if bi.cell(row, "crithitmult") is .Some(s) { rpg_parse_u32_hex_or_dec(s).to_i32() } else { 2i32 }
+                let cm = if cm_raw < 2i32 { 2i32 } else { cm_raw }
+                let keen_tag = if is_keen { " (Keen)" } else { "" }
+                out.push(("Critical Threat", "${crit_lo}-20, x${cm}$keen_tag"))
+
+                let ranged = if bi.cell(row, "rangedweapon") is .Some(s) { rpg_parse_u32_hex_or_dec(s) != 0u32 } else { false }
+                let max_rng = if bi.cell(row, "maxattackrange") is .Some(s) { rpg_parse_u32_hex_or_dec(s) } else { 0u32 }
+                let wield = if bi.cell(row, "weaponwield") is .Some(s) { rpg_parse_u32_hex_or_dec(s) } else { 0u32 }
+                let rng_val = if ranged {
+                    if max_rng > 0u32 { "Ranged (${max_rng}m)" } else { "Ranged" }
+                } else if wield == 4u32 {
+                    "Melee (Two-Handed)"
+                } else if wield == 5u32 {
+                    "Melee (Double-Bladed)"
+                } else {
+                    "Melee (One-Handed)"
+                }
+                out.push(("Attack Range", rng_val))
+            }
+
+            let base_ac = if bi.cell(row, "baseac") is .Some(s) { rpg_parse_u32_hex_or_dec(s).to_i32() } else { 0i32 }
+            if base_ac > 0i32 {
+                out.push(("Defense Bonus", "+$base_ac"))
+                if bi.cell(row, "dexbonus") is .Some(ds) {
+                    let dv: i64 = try { std.num.parse_i64(ds)? } catch {
+                        std.Malformed { .. } => -1i64
+                        std.Overflow { .. } => -1i64
+                    }
+                    let dex_lbl = if dv < 0i64 { "Unlimited" } else { "+$dv" }
+                    out.push(("Max Dex Bonus", dex_lbl))
+                }
+            }
+        }
+    }
+
+    // Decode `.uti` `PropertiesList` entries dynamically
+    for p in it.properties {
+        let pn = p.property_name
+        if pn == 0u16 {
+            out.push(("Ability Bonus", "${ability_name(p.subtype.to_u64())} +${p.cost_value}"))
+        } else if pn == 1u16 {
+            out.push(("Defense Bonus", "+${p.cost_value}"))
+        } else if pn == 5u16 {
+            out.push(("Enhancement", "+${p.cost_value}"))
+        } else if pn == 38u16 {
+            out.push(("Attack Modifier", "+${p.cost_value}"))
+        } else if pn == 11u16 {
+            let dice = iprp_damage_cost_dice(tables, p.cost_value)
+            let dt = iprp_damage_type_name(tables, p.subtype)
+            out.push(("Damage Bonus", "+$dice $dt"))
+        } else if pn == 49u16 {
+            let dice = iprp_damage_cost_dice(tables, p.cost_value)
+            out.push(("Massive Criticals", "+$dice"))
+        } else if pn == 28u16 {
+            out.push(("Property", "Keen (2x Crit Range)"))
+        } else if pn == 36u16 {
+            out.push(("Skill Bonus", "${skill_name(p.subtype.to_u64())} +${p.cost_value}"))
+        } else if pn == 26u16 || pn == 27u16 {
+            out.push(("Saving Throws", "+${p.cost_value}"))
+        } else if pn == 35u16 {
+            out.push(("Regeneration", "+${p.cost_value}"))
+        } else if pn == 54u16 {
+            out.push(("Force Regen", "+${p.cost_value}"))
+        } else if pn == 55u16 {
+            out.push(("Blaster Deflect", "+${p.cost_value}"))
+        } else if pn == 14u16 {
+            out.push(("Damage Immunity", iprp_damage_type_name(tables, p.subtype)))
+        } else if pn == 17u16 {
+            out.push(("Damage Resist", iprp_damage_type_name(tables, p.subtype)))
+        } else if pn == 9u16 {
+            let fname = if tables.feats is .Some(ft) { feat_resolve_name(ft, tlk, p.subtype.to_u64()) } else { "" }
+            out.push(("Bonus Feat", if fname != "" { fname } else { "Feat #${p.subtype}" }))
+        } else if pn == 10u16 {
+            out.push(("Activation", spell_resolve_name(tables, tlk, p.subtype.to_u64())))
+        } else if pn == 30u16 {
+            out.push(("Mighty", "+${p.cost_value}"))
+        } else if pn == 68u16 {
+            out.push(("Max Dex Bonus", "+${p.cost_value}"))
+        } else if pn == 32u16 {
+            out.push(("On Hit", "Special Effect"))
+        }
+    }
+
+    if it.cost > 0u32 {
+        out.push(("Value", "${it.cost} credits"))
+    }
+    if it.stack_size > 1i32 {
+        out.push(("Quantity", "x${it.stack_size}"))
+    }
+    out
+}
+
+/// List selectable PC portraits & class-matched appearance rows from `portraits.2da` (`gender`: `0=Male, 1=Female`).
+pub fn list_pc_portraits(tables: RpgTables, gender: i32, class_id: i32) -> Vec<ChargenOption> {
+    let out = Vec.new<ChargenOption>()
+    let app_col = if class_id == CLASS_JEDI_GUARDIAN {
+        "appearance_l"
+    } else if class_id == CLASS_JEDI_CONSULAR {
+        "appearance_s"
+    } else {
+        "appearancenumber"
+    }
+    let fb_app = if gender == 1i32 { 122u64 } else { 167u64 }
+    if tables.portraits is .Some(pt) {
+        let want_sex = if gender == 1i32 { "1" } else { "0" }
+        for r in 0u64..pt.row_labels.len() {
+            let forpc = pt.cell(r, "forpc") ?? "0"
+            if forpc != "1" {
+                continue
+            }
+            let sex = pt.cell(r, "sex") ?? ""
+            if sex != want_sex {
+                continue
+            }
+            let base = ascii_lower(pt.cell(r, "baseresref") ?? "")
+            if base == "" {
+                continue
+            }
+            let app_str = pt.cell(r, app_col) ?? (pt.cell(r, "appearancenumber") ?? (pt.cell(r, "appearance_s") ?? "$fb_app"))
+            let app_row = rpg_parse_u32_hex_or_dec(app_str).to_u64()
+            out.push(ChargenOption {
+                id: r.to_u32(),
+                name: base.clone(),
+                description: "",
+                icon: base,
+                extra_row: if app_row > 0u64 { app_row } else { fb_app },
+            })
+        }
+    }
+    if out.is_empty() {
+        let fb_icon = if gender == 1i32 { "po_pfhc01" } else { "po_pmhc01" }
+        out.push(ChargenOption { id: 0u32, name: fb_icon.clone(), description: "", icon: fb_icon, extra_row: fb_app })
+    }
+    out
+}
+
+/// One structured prerequisite requirement evaluated dynamically from `feat.2da` against a live `CharacterSheet`.
+pub struct FeatPrereqItem {
+    pub label: str
+    pub met: bool
+}
+
+/// One tier node inside a dynamic `feat.2da` progression chain (`1..N` tiers, vanilla or modded).
+pub struct FeatTreeNode {
+    pub id: u32
+    pub name: str
+    pub description: str
+    pub icon: str
+    pub recom: u64
+    pub tier_num: u32
+    pub owned: bool
+    pub available: bool
+    pub prereqs: Vec<FeatPrereqItem>
+}
+
+/// One feat progression chain row (`1..N` tiers linked via `feat.2da` `successor`).
+pub struct FeatTreeRow {
+    pub chain_name: str
+    pub tiers: Vec<FeatTreeNode>
+}
+
+priv fn feat_class_cols(class_id: i32) -> (str, str) {
+    match class_id {
+        3i32 => ("jgd_list", "jgd_recom")
+        4i32 => ("jcn_list", "jcn_recom")
+        5i32 => ("jsn_list", "jsn_recom")
+        0i32 => ("sol_list", "sol_recom")
+        1i32 => ("sct_list", "sct_recom")
+        2i32 => ("scd_list", "scd_recom")
+        _ => ("jsn_list", "jsn_recom")
+    }
+}
+
+priv fn feat_resolve_name(ft: TwoDaTable, tlk: Option<TlkTable>, row: u64) -> str {
+    if row < ft.row_labels.len() {
+        if ft.cell(row, "name") is .Some(ns) {
+            let sr = rpg_parse_u32_hex_or_dec(ns)
+            if tlk is .Some(t) {
+                if t.get_text(sr) is .Some(s) {
+                    let clean = strip_odyssey_brace_tags(s)
+                    if clean != "" {
+                        return clean
+                    }
+                }
+            }
+        }
+        if ft.cell(row, "label") is .Some(lbl) {
+            if lbl != "" {
+                return lbl.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn feat_resolve_desc(ft: TwoDaTable, tlk: Option<TlkTable>, row: u64) -> str {
+    if row < ft.row_labels.len() {
+        if ft.cell(row, "description") is .Some(ds) {
+            let sr = rpg_parse_u32_hex_or_dec(ds)
+            if tlk is .Some(t) {
+                if t.get_text(sr) is .Some(s) {
+                    return strip_odyssey_brace_tags(s)
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn sheet_base_attack_bonus(sheet: CharacterSheet) -> i32 {
+    let lvl = if sheet.level < 1i32 { 1i32 } else { sheet.level }
+    if sheet.class_id == CLASS_JEDI_GUARDIAN || sheet.class_id == 0i32 {
+        lvl
+    } else {
+        let bab = (lvl * 3i32) / 4i32
+        if bab < 1i32 { 1i32 } else { bab }
+    }
+}
+
+priv fn evaluate_feat_prereqs(
+    ft: TwoDaTable,
+    tlk: Option<TlkTable>,
+    row: u64,
+    sheet: CharacterSheet,
+    lcol: str,
+    owned_map: Map<u32, bool>,
+) -> (bool, Vec<FeatPrereqItem>) {
+    let items = Vec.new<FeatPrereqItem>()
+    let all_met = true
+
+    let lv = ft.cell(row, lcol) ?? "4"
+    let all_cls = (ft.cell(row, "allclassescanuse") ?? "0") == "1"
+    let class_ok = lv == "0" || lv == "1" || all_cls
+    if !class_ok {
+        all_met = false
+        items.push(FeatPrereqItem { label: "Class Restricted", met: false })
+    }
+
+    if ft.cell(row, "mincharlevel") is .Some(ml_s) {
+        let ml = rpg_parse_u32_hex_or_dec(ml_s).to_i32()
+        if ml > 1i32 {
+            let ok = sheet.level >= ml
+            if !ok { all_met = false }
+            items.push(FeatPrereqItem { label: "Character Level $ml+", met: ok })
+        }
+    }
+    if ft.cell(row, "minattackbonus") is .Some(ab_s) {
+        let ab = rpg_parse_u32_hex_or_dec(ab_s).to_i32()
+        if ab > 0i32 {
+            let ok = sheet_base_attack_bonus(sheet) >= ab
+            if !ok { all_met = false }
+            items.push(FeatPrereqItem { label: "Base Attack Bonus +$ab", met: ok })
+        }
+    }
+
+    let stat_checks: [(str, u64, str); 4] = [
+        ("minstr", ABILITY_STR, "Strength"),
+        ("mindex", ABILITY_DEX, "Dexterity"),
+        ("minint", ABILITY_INT, "Intelligence"),
+        ("minwis", ABILITY_WIS, "Wisdom"),
+    ]
+    for sc in stat_checks {
+        if ft.cell(row, sc.0) is .Some(vs) {
+            let req_v = rpg_parse_u32_hex_or_dec(vs).to_i32()
+            if req_v > 0i32 {
+                let ok = sheet.abilities[sc.1] >= req_v
+                if !ok { all_met = false }
+                items.push(FeatPrereqItem { label: "${sc.2} $req_v+", met: ok })
+            }
+        }
+    }
+
+    if ft.cell(row, "reqskill") is .Some(sk_s) {
+        let sk = rpg_parse_u32_hex_or_dec(sk_s).to_u64()
+        if sk < 8u64 {
+            let ok = sheet.skills[sk] > 0i32
+            if !ok { all_met = false }
+            items.push(FeatPrereqItem { label: "${skill_name(sk)} (Rank 1+)", met: ok })
+        }
+    }
+
+    let req_cols: [str; 2] = ["prereqfeat1", "prereqfeat2"]
+    for rc in req_cols {
+        if ft.cell(row, rc) is .Some(ps) {
+            let pid = rpg_parse_u32_hex_or_dec(ps)
+            let ok = owned_map.get_view(pid).is_some()
+            if !ok { all_met = false }
+            let pname = feat_resolve_name(ft, tlk, pid.to_u64())
+            let plbl = if pname != "" { pname } else { "Feat #$pid" }
+            items.push(FeatPrereqItem { label: plbl, met: ok })
+        }
+    }
+
+    let or_cols: [str; 5] = ["orreqfeat0", "orreqfeat1", "orreqfeat2", "orreqfeat3", "orreqfeat4"]
+    let or_names = Vec.new<str>()
+    let any_or_met = false
+    for oc in or_cols {
+        if ft.cell(row, oc) is .Some(ps) {
+            let pid = rpg_parse_u32_hex_or_dec(ps)
+            if owned_map.get_view(pid).is_some() {
+                any_or_met = true
+            }
+            let pname = feat_resolve_name(ft, tlk, pid.to_u64())
+            or_names.push(if pname != "" { pname } else { "Feat #$pid" })
+        }
+    }
+    if !or_names.is_empty() {
+        if !any_or_met { all_met = false }
+        let joined = ""
+        for oi in 0u64..or_names.len() {
+            if oi > 0u64 { joined = "$joined / ${or_names[oi]}" }
+            else { joined = or_names[oi].clone() }
+        }
+        items.push(FeatPrereqItem { label: "Any of: $joined", met: any_or_met })
+    }
+
+    (all_met, items)
+}
+
+/// Build dynamic `1..N`-tier feat progression chains from `feat.2da` + `dialog.tlk` evaluated live
+/// against `sheet` (works identically for Character Creation, Character Record, Level-Up, and modded `feat.2da`).
+/// When `owned_only` is `true`, only feats owned by `sheet` are included (no unowned/missing tiers).
+pub fn build_feat_tree_for_sheet(
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    sheet: CharacterSheet,
+    owned_only: bool,
+) -> Vec<FeatTreeRow> {
+    let out = Vec.new<FeatTreeRow>()
+    let .Some(ft) = tables.feats else { return out }
+    let (lcol, rcol) = feat_class_cols(sheet.class_id)
+
+    let owned_map = Map.new<u32, bool>()
+    for fid in sheet.feats {
+        owned_map.insert(fid, true)
+    }
+
+    let is_succ = Map.new<u32, bool>()
+    let n_rows = ft.row_labels.len()
+    for r in 0u64..n_rows {
+        if ft.cell(r, "successor") is .Some(ss) {
+            let sid = rpg_parse_u32_hex_or_dec(ss)
+            if sid.to_u64() < n_rows {
+                is_succ.insert(sid, true)
+            }
+        }
+    }
+
+    for r in 0u64..n_rows {
+        if is_succ.get_view(r.to_u32()).is_some() { continue }
+
+        // Cycle-safe unbounded successor walk (`1..N` tiers, supporting 5-tier vanilla chains and arbitrary mods).
+        let chain_ids = Vec.new<u64>()
+        let seen = Map.new<u64, bool>()
+        let cur = r
+        let has_selectable = false
+        let has_owned = false
+        for _step in 0u64..16u64 {
+            if cur >= n_rows || seen.get_view(cur).is_some() { break }
+            seen.insert(cur, true)
+            let lv = ft.cell(cur, lcol) ?? "4"
+            let all_cls = (ft.cell(cur, "allclassescanuse") ?? "0") == "1"
+            if lv == "0" || lv == "1" || all_cls {
+                has_selectable = true
+            }
+            if owned_map.get_view(cur.to_u32()).is_some() {
+                has_owned = true
+            }
+            chain_ids.push(cur)
+            if ft.cell(cur, "successor") is .Some(ss) {
+                let next_id = rpg_parse_u32_hex_or_dec(ss).to_u64()
+                if next_id >= n_rows || next_id == cur { break }
+                cur = next_id
+            } else {
+                break
+            }
+        }
+        if owned_only {
+            if !has_owned { continue }
+        } else {
+            let root_icon = ascii_lower(ft.cell(r, "icon") ?? "")
+            if root_icon == "" && !has_owned { continue }
+            if !has_selectable && !has_owned { continue }
+        }
+
+        let root_name = feat_resolve_name(ft, tlk, r)
+        let tiers = Vec.with_capacity<FeatTreeNode>(chain_ids.len())
+        for ti in 0u64..chain_ids.len() {
+            let cid = chain_ids[ti]
+            let owned = owned_map.get_view(cid.to_u32()).is_some()
+            if owned_only && !owned {
+                continue
+            }
+            let (prereqs_ok, prereqs) = evaluate_feat_prereqs(ft, tlk, cid, sheet, lcol, owned_map)
+            let available = !owned && prereqs_ok
+            let name = feat_resolve_name(ft, tlk, cid)
+            if name == "" { continue }
+            let desc = feat_resolve_desc(ft, tlk, cid)
+            let icon = ascii_lower(ft.cell(cid, "icon") ?? "")
+            // Skip hidden internal engine flag feats (e.g. `Complex Unarmed Animations`) that have neither icon nor description.
+            if icon == "" && desc == "" { continue }
+            let recom = if ft.cell(cid, rcol) is .Some(rs) {
+                let rv = rpg_parse_u32_hex_or_dec(rs).to_u64()
+                if rv > 0u64 { rv } else { 999u64 }
+            } else {
+                999u64
+            }
+            tiers.push(FeatTreeNode {
+                id: cid.to_u32(),
+                name,
+                description: desc,
+                icon,
+                recom,
+                tier_num: (ti + 1u64).to_u32(),
+                owned,
+                available,
+                prereqs,
+            })
+        }
+        if !tiers.is_empty() {
+            let cname = if root_name != "" { root_name } else { tiers[0].name.clone() }
+            out.push(FeatTreeRow { chain_name: cname, tiers })
+        }
+    }
+    out
+}
+
+/// Resolve a character's known Force Powers from `spells.2da` + `dialog.tlk` for Character Record inspection.
+pub fn list_known_powers(
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    sheet: CharacterSheet,
+) -> Vec<ChargenOption> {
+    let out = Vec.new<ChargenOption>()
+    let .Some(sp) = tables.spells else { return out }
+    for pid in sheet.powers {
+        let r = pid.to_u64()
+        if r >= sp.row_labels.len() { continue }
+        let name = ""
+        if sp.cell(r, "name") is .Some(ns) {
+            let sr = rpg_parse_u32_hex_or_dec(ns)
+            if tlk is .Some(t) {
+                if t.get_text(sr) is .Some(s) { name = strip_odyssey_brace_tags(s) }
+            }
+        }
+        if name == "" {
+            name = sp.cell(r, "label") ?? "Power #$pid"
+        }
+        let desc = ""
+        if sp.cell(r, "spelldesc") is .Some(ds) {
+            let sr = rpg_parse_u32_hex_or_dec(ds)
+            if tlk is .Some(t) {
+                if t.get_text(sr) is .Some(s) { desc = strip_odyssey_brace_tags(s) }
+            }
+        }
+        let icon = ascii_lower(sp.cell(r, "iconresref") ?? "")
+        out.push(ChargenOption { id: pid, name, description: desc, icon, extra_row: 0u64 })
+    }
+    out
+}
+
+/// Generate a random KotOR 2 character name ("First Last") from `humanm.ltr` / `humanf.ltr` + `humanl.ltr`.
+pub fn generate_k2_random_name(tables: RpgTables, gender: i32, seed: u32) -> (str, u32) {
+    let rng = seed
+    let first = if gender == 1i32 {
+        if tables.ltr_female is .Some(m) {
+            let r = m.generate_name(rng)
+            rng = r.1
+            r.0
+        } else {
+            "Meetra"
+        }
+    } else {
+        if tables.ltr_male is .Some(m) {
+            let r = m.generate_name(rng)
+            rng = r.1
+            r.0
+        } else {
+            "Revan"
+        }
+    }
+    let last = if tables.ltr_last is .Some(m) {
+        let r = m.generate_name(rng)
+        rng = r.1
+        r.0
+    } else {
+        "Surik"
+    }
+    ("${first} ${last}", rng)
+}
+
+/// Compute total XP required to reach `level + 1` from `exptable.2da` (with exact KotOR quadratic fallback).
+pub fn xp_needed_for_level(tables: RpgTables, level: i32) -> i32 {
+    let row = if level < 1i32 { 1u64 } else { level.to_u64() }
+    if tables.exptable is .Some(et) {
+        if et.cell(row, "xp") is .Some(xs) {
+            let v = rpg_parse_u32_hex_or_dec(xs).to_i32()
+            if v > 0i32 { return v }
+        }
+    }
+    let lvl = if level < 1i32 { 1i32 } else { level }
+    (lvl * (lvl + 1i32) / 2i32) * 1000i32
+}
+
+/// Compute character Defense (`10 + min(DEX, armor_max_dex) + armor_base_ac + Jedi Sense +2`).
+pub fn compute_defense(tables: RpgTables, sh: CharacterSheet) -> i32 {
+    let dex_m = ability_modifier(sh.abilities[ABILITY_DEX])
+    let armor_ac: i32 = 0i32
+    let eff_dex = dex_m
+    if sh.equipment.body is .Some(arm) {
+        if tables.baseitems is .Some(bi) {
+            let row = arm.base_item.to_u64()
+            if bi.cell(row, "baseac") is .Some(ac_s) {
+                armor_ac = rpg_parse_u32_hex_or_dec(ac_s).to_i32()
+            }
+            if bi.cell(row, "dexbonus") is .Some(db_s) {
+                let cap = rpg_parse_u32_hex_or_dec(db_s).to_i32()
+                if cap > 0i32 && eff_dex > cap {
+                    eff_dex = cap
+                }
+            }
+        }
+    }
+    let jedi_sense = if sh.class_id == CLASS_JEDI_GUARDIAN || sh.class_id == CLASS_JEDI_CONSULAR || sh.class_id == CLASS_JEDI_SENTINEL {
+        2i32
+    } else {
+        0i32
+    }
+    10i32 + eff_dex + armor_ac + jedi_sense
+}
+
+/// Compute `(attack_mod_text, damage_text)` for active main-hand (`is_offhand = false`) or off-hand (`true`) weapon
+/// from class BAB, STR/DEX modifier, and `baseitems.2da` (`numdice`, `dietoroll`, `rangedweapon`).
+pub fn compute_weapon_stats(tables: RpgTables, sh: CharacterSheet, is_offhand: bool) -> (str, str) {
+    let lvl = if sh.level < 1i32 { 1i32 } else { sh.level }
+    let bab = if sh.class_id == CLASS_JEDI_GUARDIAN {
+        lvl
+    } else {
+        (lvl * 3i32) / 4i32
+    }
+    let str_m = ability_modifier(sh.abilities[ABILITY_STR])
+    let dex_m = ability_modifier(sh.abilities[ABILITY_DEX])
+    let rw_opt = sh.equipment.get_slot(EQUIP_SLOT_RWEAPON)
+    let lw_opt = sh.equipment.get_slot(EQUIP_SLOT_LWEAPON)
+    let dual = rw_opt.is_some() && lw_opt.is_some()
+    let weap_opt = if is_offhand { lw_opt } else { rw_opt }
+    let .Some(weap) = weap_opt else {
+        if is_offhand {
+            return ("-", "-")
+        }
+        // Unarmed main-hand strike (`1d4 + STR`)
+        let atk = bab + str_m
+        let atk_s = if atk >= 0i32 { "+$atk" } else { "$atk" }
+        let lo = if 1i32 + str_m < 1i32 { 1i32 } else { 1i32 + str_m }
+        let hi = if 4i32 + str_m < lo { lo } else { 4i32 + str_m }
+        return (atk_s, "${lo}-${hi}")
+    }
+    let num_dice: i32 = 1i32
+    let die_sides: i32 = 6i32
+    let ranged = false
+    if tables.baseitems is .Some(bi) {
+        let row = weap.base_item.to_u64()
+        if bi.cell(row, "numdice") is .Some(nd) {
+            let v = rpg_parse_u32_hex_or_dec(nd).to_i32()
+            if v > 0i32 { num_dice = v }
+        }
+        if bi.cell(row, "dietoroll") is .Some(dr) {
+            let v = rpg_parse_u32_hex_or_dec(dr).to_i32()
+            if v > 0i32 { die_sides = v }
+        }
+        if bi.cell(row, "rangedweapon") is .Some(rw) {
+            ranged = rpg_parse_u32_hex_or_dec(rw) != 0u32
+        }
+    }
+    let pen = if dual {
+        if is_offhand { 10i32 } else { 6i32 }
+    } else {
+        0i32
+    }
+    let atk = bab + (if ranged { dex_m } else { str_m }) - pen
+    let atk_s = if atk >= 0i32 { "+$atk" } else { "$atk" }
+    let dmg_bonus = if ranged { 0i32 } else { str_m }
+    let lo_raw = num_dice + dmg_bonus
+    let lo = if lo_raw < 1i32 { 1i32 } else { lo_raw }
+    let hi_raw = num_dice * die_sides + dmg_bonus
+    let hi = if hi_raw < lo { lo } else { hi_raw }
+    (atk_s, "${lo}-${hi}")
+}

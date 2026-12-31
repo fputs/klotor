@@ -1,0 +1,342 @@
+namespace klotor
+
+/// Build a minimal valid synthetic `GFF V3.2` binary with one root struct containing scalar/string/list fields.
+priv fn push_u32_le_test(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_f32_le_test(mut out: std.bytes.Bytes, v: f32) {
+    push_u32_le_test(mut out, std.f32.to_bits(v))
+}
+
+priv fn push_label16_test(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    for i in 0u64..16u64 {
+        if i < raw.len() { out.push_byte(raw[i]) } else { out.push_byte(0u8) }
+    }
+}
+
+/// Build a synthetic `GUI V3.2` binary with root `EXTENT` + 1 `BTN_NEWGAME` button control.
+priv fn make_synthetic_gui_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // Header (56 bytes): 4 structs (0=root, 1=root.EXTENT, 2=ctrl[0], 3=ctrl[0].EXTENT)
+    // Fields:
+    //   0: root.TAG (ExoString = "MAINMENU")
+    //   1: root.EXTENT (StructRef = 1)
+    //   2: root.CONTROLS (List = [2])
+    //   3..6: root.EXTENT LEFT=0 TOP=0 WIDTH=800 HEIGHT=600
+    //   7: ctrl.CONTROLTYPE (Int = 6)
+    //   8: ctrl.TAG (ExoString = "BTN_NEWGAME")
+    //   9: ctrl.EXTENT (StructRef = 3)
+    //   10..13: ctrl.EXTENT LEFT=500 TOP=200 WIDTH=220 HEIGHT=36
+    let struct_off: u32 = 56u32
+    let struct_cnt: u32 = 4u32
+    let field_off: u32 = struct_off + struct_cnt * 12u32 // 104
+    let field_cnt: u32 = 14u32
+    let label_off: u32 = field_off + field_cnt * 12u32 // 272
+    let label_cnt: u32 = 8u32 // TAG, EXTENT, CONTROLS, LEFT, TOP, WIDTH, HEIGHT, CONTROLTYPE
+    let fdata_off: u32 = label_off + label_cnt * 16u32 // 400
+    // fdata: "MAINMENU" (4+8=12), "BTN_NEWGAME" (4+11=15) -> 27 bytes
+    let fdata_cnt: u32 = 27u32
+    let find_off: u32 = fdata_off + fdata_cnt // 427
+    // findices: root(0,1,2)=12B, ext0(3,4,5,6)=16B, ctrl(7,8,9)=12B, ext1(10,11,12,13)=16B -> 56 bytes
+    let find_cnt: u32 = 56u32
+    let lind_off: u32 = find_off + find_cnt // 483
+    let lind_cnt: u32 = 8u32 // [count=1, idx=2]
+
+    out.push_bytes(b"GUI V3.2")
+    push_u32_le_test(mut out, struct_off); push_u32_le_test(mut out, struct_cnt)
+    push_u32_le_test(mut out, field_off); push_u32_le_test(mut out, field_cnt)
+    push_u32_le_test(mut out, label_off); push_u32_le_test(mut out, label_cnt)
+    push_u32_le_test(mut out, fdata_off); push_u32_le_test(mut out, fdata_cnt)
+    push_u32_le_test(mut out, find_off); push_u32_le_test(mut out, find_cnt)
+    push_u32_le_test(mut out, lind_off); push_u32_le_test(mut out, lind_cnt)
+
+    // Structs (4 * 12B)
+    push_u32_le_test(mut out, 0xFFFF_FFFFu32); push_u32_le_test(mut out, 0u32); push_u32_le_test(mut out, 3u32)
+    push_u32_le_test(mut out, 0u32); push_u32_le_test(mut out, 12u32); push_u32_le_test(mut out, 4u32)
+    push_u32_le_test(mut out, 0u32); push_u32_le_test(mut out, 28u32); push_u32_le_test(mut out, 3u32)
+    push_u32_le_test(mut out, 0u32); push_u32_le_test(mut out, 40u32); push_u32_le_test(mut out, 4u32)
+
+    // Fields (14 * 12B)
+    // 0: TAG -> fdata 0 ("MAINMENU")
+    push_u32_le_test(mut out, 10u32); push_u32_le_test(mut out, 0u32); push_u32_le_test(mut out, 0u32)
+    // 1: EXTENT -> StructRef 1
+    push_u32_le_test(mut out, 14u32); push_u32_le_test(mut out, 1u32); push_u32_le_test(mut out, 1u32)
+    // 2: CONTROLS -> List at lind 0
+    push_u32_le_test(mut out, 15u32); push_u32_le_test(mut out, 2u32); push_u32_le_test(mut out, 0u32)
+    // 3..6: LEFT=0, TOP=0, WIDTH=800, HEIGHT=600
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 3u32); push_u32_le_test(mut out, 0u32)
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 4u32); push_u32_le_test(mut out, 0u32)
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 800u32)
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 6u32); push_u32_le_test(mut out, 600u32)
+    // 7: CONTROLTYPE=6
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 7u32); push_u32_le_test(mut out, 6u32)
+    // 8: TAG -> fdata 12 ("BTN_NEWGAME")
+    push_u32_le_test(mut out, 10u32); push_u32_le_test(mut out, 0u32); push_u32_le_test(mut out, 12u32)
+    // 9: EXTENT -> StructRef 3
+    push_u32_le_test(mut out, 14u32); push_u32_le_test(mut out, 1u32); push_u32_le_test(mut out, 3u32)
+    // 10..13: LEFT=500, TOP=200, WIDTH=220, HEIGHT=36
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 3u32); push_u32_le_test(mut out, 500u32)
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 4u32); push_u32_le_test(mut out, 200u32)
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 220u32)
+    push_u32_le_test(mut out, 5u32); push_u32_le_test(mut out, 6u32); push_u32_le_test(mut out, 36u32)
+
+    // Labels (8 * 16B)
+    push_label16_test(mut out, "TAG")
+    push_label16_test(mut out, "EXTENT")
+    push_label16_test(mut out, "CONTROLS")
+    push_label16_test(mut out, "LEFT")
+    push_label16_test(mut out, "TOP")
+    push_label16_test(mut out, "WIDTH")
+    push_label16_test(mut out, "HEIGHT")
+    push_label16_test(mut out, "CONTROLTYPE")
+
+    // Field data (27B)
+    push_u32_le_test(mut out, 8u32); out.push_bytes(b"MAINMENU")
+    push_u32_le_test(mut out, 11u32); out.push_bytes(b"BTN_NEWGAME")
+
+    // Field indices (14 * 4B)
+    for fi in 0u32..14u32 { push_u32_le_test(mut out, fi) }
+
+    // List indices (8B)
+    push_u32_le_test(mut out, 1u32); push_u32_le_test(mut out, 2u32)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "profile: RES_GUI maps KotOR 2 ResType 2047 to gui" {
+    assert(RES_GUI == 2047u16)
+    assert(res_type_ext(2047u16) == "gui")
+    assert(res_type_ext(2048u16) == "gui")
+    assert(ext_to_res_type("gui") == .Some(2047u16))
+}
+
+test "font: parse TXI bitmap font atlas and wrap text" {
+    let txi = std.bytes.Bytes.new()
+    txi.push_str("numchars 128\nfontheight 0.160000\nbaselineheight 0.150000\ntexturewidth 2.560000\n")
+    txi.push_str("upperleftcoords 128\n")
+    for i in 0u32..128u32 {
+        let u = (i % 16u32).to_f32() * 0.0625f32
+        let v = 1.0f32 - (i / 16u32).to_f32() * 0.0625f32
+        txi.push_str("$u $v 0\n")
+    }
+    txi.push_str("lowerrightcoords 128\n")
+    for i in 0u32..128u32 {
+        let u = ((i % 16u32) + 1u32).to_f32() * 0.0625f32
+        let v = 1.0f32 - ((i / 16u32) + 1u32).to_f32() * 0.0625f32
+        txi.push_str("$u $v 0\n")
+    }
+    let fm = parse_txi_font(txi.to_str() ?? "", 256u32, 256u32)?
+    assert(fm.num_chars == 128u32)
+    assert(fm.line_height > 15.9f32 && fm.line_height < 16.1f32)
+    // Glyph 65 ('A') top-down GPU UV flip: v0 < v1
+    assert(fm.glyphs[65].v0 < fm.glyphs[65].v1)
+    assert(fm.glyphs[65].width > 15.5f32 && fm.glyphs[65].width < 16.5f32)
+    let wrapped = wrap_font_text(fm, "hello world from klotor engine", 160.0f32, 1.0f32)
+    assert(wrapped.len() >= 2u64)
+}
+
+test "gui: parse synthetic GUI V3.2, UiTheme extraction, and responsive layout math" {
+    let raw = make_synthetic_gui_bytes()
+    let g = parse_gui(raw)?
+    assert(g.root_tag == "MAINMENU")
+    assert(g.extent.width == 800i32 && g.extent.height == 600i32)
+    assert(g.controls.len() == 1u64)
+    assert(g.find_control("btn_newgame") == .Some(0u64))
+    assert(g.controls[0].control_type == GUI_CTRL_BUTTON)
+
+    // Verify GameProfile default themes (K2 teal/gold vs K1 blue/gold) + synthetic `.gui` theme harvesting
+    let k2 = UiTheme.default_for_profile(.Kotor2)
+    let k1 = UiTheme.default_for_profile(.Kotor1)
+    assert(k2.palette.primary.g > k2.palette.primary.b)
+    assert(k1.palette.primary.b > k1.palette.primary.g)
+    apply_gui_layout_to_theme(mut k2, g, "button_source")
+    assert(k2.sfx_hover == "gui_scroll" && k2.sfx_click == "gui_actuse")
+
+    // Verify responsive UiMetrics scaling & safe ultrawide modal capping
+    let m1080 = compute_ui_metrics(1920.0f32, 1080.0f32)
+    assert(m1080.scale > 1.19f32 && m1080.scale < 1.21f32)
+    let modal = UiRect.safe_modal_frame(2560.0f32, 1080.0f32, 1340.0f32, 24.0f32)
+    assert(modal.w > 1339.5f32 && modal.w < 1340.5f32)
+    assert(modal.x > 609.0f32 && modal.x < 611.0f32)
+
+    // Verify zero-allocation rect splits, columns3, center_box, and grid_cell
+    let (top_r, bot_r) = modal.split_top(44.0f32, 12.0f32)
+    assert(top_r.h == 44.0f32 && bot_r.y == top_r.y + 56.0f32)
+    let (c0, c1, c2) = bot_r.columns3(0.25f32, 0.45f32, 10.0f32)
+    assert(c0.w > 0.0f32 && c1.w > c0.w && c2.x > c1.x + c1.w)
+    let cell = c1.grid_cell(3u64, 2u64, 2u64, 1u64, 8.0f32)
+    assert(cell.w > 0.0f32 && cell.h > 0.0f32 && c1.contains(cell.x + 1.0f32, cell.y + 1.0f32))
+    let ctr = modal.center_box(400.0f32, 200.0f32)
+    assert(ctr.w == 400.0f32 && ctr.h == 200.0f32)
+}
+
+test "dialogue: token expansion for FullName, FirstName, CUSTOMn, and Male/Female gender" {
+    let sess = SessionState.new(GlobalVarStore.new())
+    sess.pc_sheet.name = "Meetra Surik"
+    sess.pc_sheet.gender = 1i32
+    sess.set_custom_token(42i32, "Ebon Hawk")
+    let fem = expand_dlg_tokens("Welcome, <FullName>. <He/She> boarded the <CUSTOM42>, <Master/Mistress> <LastName>.", sess)
+    assert(fem == "Welcome, Meetra Surik. She boarded the Ebon Hawk, Mistress Surik.")
+
+    sess.pc_sheet.gender = 0i32
+    let male = expand_dlg_tokens("{VO note}<FirstName> is a <Man/Woman> of <His/Her> word.", sess)
+    assert(male == "Meetra is a Man of His word.")
+    assert(strip_odyssey_brace_tags("{01}Short Sword") == "Short Sword")
+}
+
+test "rpg: KotOR 2 30-point buy, skill budgets, equipment dual weapon sets, and LTR Markov names" {
+    let sh = CharacterSheet.default_exile(1i32, CLASS_JEDI_SENTINEL)
+    assert(attribute_buy_cost(8i32) == 0i32)
+    assert(attribute_buy_cost(14i32) == 6i32)
+    assert(attribute_buy_cost(16i32) == 10i32)
+    assert(attribute_buy_cost(18i32) == 16i32)
+    assert(ability_modifier(8i32) == -1i32)
+    assert(ability_modifier(14i32) == 2i32)
+    assert(starting_skill_points(CLASS_JEDI_SENTINEL, 14i32) == 20i32) // (3 + 2) * 4
+    assert(starting_skill_points(CLASS_JEDI_GUARDIAN, 10i32) == 4i32) // (1 + 0) * 4
+    assert(sh.attribute_points_spent() > 0i32)
+
+    // Test dual weapon set swap
+    let w1 = ItemInstance {
+        object_id: 10u32, resref: "w_melee_01", tag: "vibroblade", name: "Vibroblade",
+        description: "", icon_resref: "", base_item: 0u32, equipable_slots: 16u32,
+        model_variation: 1u8, body_variation: 1u8, texture_variation: 1u8, weapon_model: "",
+        category: .Weapons, stack_size: 1i32, cost: 100u32, plot: false,
+        properties: Vec.new<ItemPropertyDef>(),
+    }
+    let w2 = ItemInstance {
+        object_id: 11u32, resref: "w_blaste_01", tag: "blaster", name: "Blaster Pistol",
+        description: "", icon_resref: "", base_item: 1u32, equipable_slots: 16u32,
+        model_variation: 1u8, body_variation: 1u8, texture_variation: 1u8, weapon_model: "",
+        category: .Weapons, stack_size: 1i32, cost: 150u32, plot: false,
+        properties: Vec.new<ItemPropertyDef>(),
+    }
+    assert(w1.can_equip_slot(EQUIP_SLOT_RWEAPON))
+    let _p1 = sh.equipment.replace_slot(EQUIP_SLOT_RWEAPON, .Some(move w1))
+    assert(sh.equipment.get_slot(EQUIP_SLOT_RWEAPON) is .Some(a) && a.tag == "vibroblade")
+    sh.equipment.swap_weapon_set()
+    assert(sh.equipment.get_slot(EQUIP_SLOT_RWEAPON).is_none())
+    let _p2 = sh.equipment.replace_slot(EQUIP_SLOT_RWEAPON, .Some(move w2))
+    assert(sh.equipment.get_slot(EQUIP_SLOT_RWEAPON) is .Some(b) && b.tag == "blaster")
+    sh.equipment.swap_weapon_set()
+    assert(sh.equipment.get_slot(EQUIP_SLOT_RWEAPON) is .Some(c) && c.tag == "vibroblade")
+
+    // Synthetic LTR V1.0 binary (26 letters, deterministic 'a' -> 'r' -> 'e' -> 'n')
+    let n: u64 = 26u64
+    let ltr_buf = std.bytes.Bytes.new()
+    ltr_buf.push_bytes(b"LTR V1.0")
+    ltr_buf.push_byte(26u8)
+    let total_floats = 3u64 * n + n * 3u64 * n + n * n * 3u64 * n
+    for idx in 0u64..total_floats {
+        let ch = idx % n
+        // Set CDF = 1.0 starting at letter 'a' (0) for start/mid/end so every roll resolves cleanly
+        push_f32_le_test(mut ltr_buf, if ch == 0u64 { 1.0f32 } else { 0.0f32 })
+    }
+    let model = parse_ltr(std.bytes.Bytes.into_vec(move ltr_buf))?
+    let gen = model.generate_name(0x12345u32)
+    assert(gen.0.starts_with("A"))
+}
+
+test "rpg: unbounded feat.2da chains, live prereq evaluation, and owned_only filtering" {
+    // Build a synthetic 5-row feat.2da in memory: 4-tier modded chain (0->1->2->3) + 1 standalone STR-gated feat (4)
+    let cols = Vec.new<str>()
+    cols.push("label"); cols.push("icon"); cols.push("successor")
+    cols.push("prereqfeat1"); cols.push("minstr"); cols.push("jsn_list"); cols.push("jsn_recom")
+
+    let rlabels = Vec.new<str>()
+    for i in 0u64..5u64 { rlabels.push("$i") }
+    let cells = Vec.new<str>()
+    let raw_specs: [[str; 7]; 5] = [
+        ["Blade_I", "ifeat_01", "1", "", "", "1", "1"],
+        ["Blade_II", "ifeat_02", "2", "0", "", "1", "2"],
+        ["Blade_III", "ifeat_03", "3", "1", "", "1", "3"],
+        ["Blade_IV", "ifeat_04", "", "2", "", "1", "4"],
+        ["Titan_Grip", "ifeat_05", "", "", "16", "1", "5"],
+    ]
+    for sp in raw_specs {
+        for c in sp { cells.push(c.clone()) }
+    }
+
+    let ft = TwoDaTable { columns: cols, row_labels: rlabels, cells }
+    let tables = RpgTables {
+        classes: .None, portraits: .None, skills: .None, feats: .Some(ft),
+        spells: .None, baseitems: .None, iprp_damagecost: .None, iprp_damagetype: .None,
+        dialog_anims: .None, exptable: .None,
+        cls_st_g: .None, cls_st_c: .None, cls_st_s: .None, journal: .None,
+        ltr_male: .None, ltr_female: .None, ltr_last: .None,
+    }
+
+    let sh = CharacterSheet.default_exile(1i32, CLASS_JEDI_SENTINEL)
+    sh.abilities[ABILITY_STR] = 14i32
+    sh.feats = Vec.new<u32>()
+    sh.feats.push(0u32) // Owns Blade_I only
+
+    // Pick mode: full 4-tier chain intact; Blade_I owned, Blade_II available, Blade_III/IV locked, Titan_Grip locked (STR 14 < 16)
+    let full_tree = build_feat_tree_for_sheet(tables, .None, sh, false)
+    assert(full_tree.len() == 2u64)
+    assert(full_tree[0].chain_name == "Blade_I")
+    assert(full_tree[0].tiers.len() == 4u64)
+    assert(full_tree[0].tiers[0].owned && !full_tree[0].tiers[0].available)
+    assert(!full_tree[0].tiers[1].owned && full_tree[0].tiers[1].available)
+    assert(!full_tree[0].tiers[2].available && !full_tree[0].tiers[3].available)
+    assert(full_tree[1].chain_name == "Titan_Grip")
+    assert(!full_tree[1].tiers[0].available && full_tree[1].tiers[0].prereqs.len() == 1u64 && !full_tree[1].tiers[0].prereqs[0].met)
+
+    // Raising STR to 16 immediately satisfies Titan_Grip's live prerequisite
+    sh.abilities[ABILITY_STR] = 16i32
+    let str_tree = build_feat_tree_for_sheet(tables, .None, sh, false)
+    assert(str_tree[1].tiers[0].available && str_tree[1].tiers[0].prereqs[0].met)
+
+    // Character Record (owned_only = true): strictly shows only owned Blade_I (no missing tiers, no unowned Titan_Grip)
+    let owned_tree = build_feat_tree_for_sheet(tables, .None, sh, true)
+    assert(owned_tree.len() == 1u64)
+    assert(owned_tree[0].tiers.len() == 1u64)
+    assert(owned_tree[0].tiers[0].id == 0u32)
+}
+
+test "rpg: summarize_item_stats resolves weapon dice rolls, Keen crit threat, and UTI bonus dice" {
+    let bi_cols = Vec.new<str>()
+    bi_cols.push("label"); bi_cols.push("numdice"); bi_cols.push("dietoroll")
+    bi_cols.push("damageflags"); bi_cols.push("critthreat"); bi_cols.push("crithitmult")
+    bi_cols.push("rangedweapon"); bi_cols.push("maxattackrange"); bi_cols.push("weaponwield")
+    let bi_labels = Vec.new<str>(); bi_labels.push("0")
+    let bi_cells = Vec.new<str>()
+    bi_cells.push("Vibro_Sword"); bi_cells.push("2"); bi_cells.push("6")
+    bi_cells.push("4"); bi_cells.push("2"); bi_cells.push("2")
+    bi_cells.push("0"); bi_cells.push("0"); bi_cells.push("1")
+    let bi_tbl = TwoDaTable { columns: bi_cols, row_labels: bi_labels, cells: bi_cells }
+
+    let tables = RpgTables {
+        classes: .None, portraits: .None, skills: .None, feats: .None,
+        spells: .None, baseitems: .Some(bi_tbl), iprp_damagecost: .None, iprp_damagetype: .None,
+        dialog_anims: .None, exptable: .None,
+        cls_st_g: .None, cls_st_c: .None, cls_st_s: .None, journal: .None,
+        ltr_male: .None, ltr_female: .None, ltr_last: .None,
+    }
+
+    let props = Vec.new<ItemPropertyDef>()
+    props.push(ItemPropertyDef { property_name: 28u16, subtype: 0u16, cost_table: 0u8, cost_value: 0u16, param1: 255u8, param1_value: 0u8 })
+    props.push(ItemPropertyDef { property_name: 11u16, subtype: 11u16, cost_table: 4u8, cost_value: 6u16, param1: 255u8, param1_value: 0u8 })
+    let sword = ItemInstance {
+        object_id: 1u32, resref: "g_w_vbrswrd01", tag: "vswd", name: "Vibrosword",
+        description: "", icon_resref: "", base_item: 0u32, equipable_slots: 48u32,
+        model_variation: 1u8, body_variation: 1u8, texture_variation: 1u8, weapon_model: "",
+        category: .Weapons, stack_size: 1i32, cost: 250u32, plot: false,
+        properties: props,
+    }
+    let stats = summarize_item_stats(tables, .None, sword)
+    let saw_dmg = false
+    let saw_crit = false
+    let saw_ion = false
+    for pair in stats {
+        if pair.0 == "Damage" && pair.1.contains("2d6") && pair.1.contains("Slashing") { saw_dmg = true }
+        if pair.0 == "Critical Threat" && pair.1.contains("17-20, x2") { saw_crit = true }
+        if pair.0 == "Damage Bonus" && pair.1.contains("+1d4 Ion") { saw_ion = true }
+    }
+    assert(saw_dmg && saw_crit && saw_ion)
+}

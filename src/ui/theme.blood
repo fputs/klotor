@@ -1,0 +1,383 @@
+namespace klotor
+
+/// Semantic color palette for KlotOR's Native-Styled Modern UI, harvested from the mounted
+/// KotOR 1/2 VFS (`.gui` borders & text colors) with clean `GameProfile` defaults.
+@derive(Show)
+pub struct UiPalette {
+    pub primary: UiRgba
+    pub primary_bright: UiRgba
+    pub highlight: UiRgba
+    pub text_primary: UiRgba
+    pub text_body: UiRgba
+    pub text_muted: UiRgba
+    pub surface_bg: UiRgba
+    pub surface_card: UiRgba
+    pub surface_hover: UiRgba
+    pub scrim: UiRgba
+    pub divider: UiRgba
+    pub hp_red: UiRgba
+    pub fp_blue: UiRgba
+    pub delta_pos: UiRgba
+    pub delta_neg: UiRgba
+    pub light_side: UiRgba
+    pub dark_side: UiRgba
+}
+
+/// Complete asset-extracted UI theme (9-slice frames, palette, icons, reticles, SFX).
+/// Automatically adapts to KotOR 2 (teal/gold) vs KotOR 1 (blue/gold) and `override/` texture packs.
+pub struct UiTheme {
+    pub profile: GameProfile
+    pub palette: UiPalette
+    pub panel_frame: GuiBorder
+    pub card_frame: GuiBorder
+    pub button_frame: GuiBorder
+    pub button_hover: GuiBorder
+    pub button_active: GuiBorder
+    pub modal_frame: GuiBorder
+    pub tooltip_frame: GuiBorder
+    pub slot_owned: GuiBorder
+    pub slot_avail: GuiBorder
+    pub slot_focus: GuiBorder
+    pub slot_locked: GuiBorder
+    pub bevel_left: Option<GuiBorder>
+    pub bevel_right: Option<GuiBorder>
+    pub scrollbar_color: UiRgba
+    pub icon_arrow_feat: str
+    pub icon_arrow_map: str
+    pub icon_arrow_align: str
+    pub reticle_friendly: str
+    pub reticle_friendly_sel: str
+    pub reticle_hostile: str
+    pub reticle_hostile_sel: str
+    pub sfx_hover: str
+    pub sfx_click: str
+    pub sfx_denied: str
+    pub logo_tex: str
+    pub strrefs: Map<str, u32>
+}
+
+priv fn make_theme_border(
+    corner: str,
+    edge: str,
+    fill: str,
+    dim: i32,
+    r: f32,
+    g: f32,
+    b: f32,
+    pulsing: bool,
+) -> GuiBorder {
+    GuiBorder {
+        color: GuiColor { r, g, b },
+        corner: corner.clone(),
+        edge: edge.clone(),
+        fill: fill.clone(),
+        fill_style: 0i32,
+        dimension: dim,
+        inner_offset: 0i32,
+        inner_offset_y: 0i32,
+        pulsing,
+    }
+}
+
+/// Build default semantic palette for `GameProfile.Kotor2` (teal/gold) or `GameProfile.Kotor1` (blue/gold).
+pub fn default_palette_for_profile(profile: GameProfile) -> UiPalette {
+    match profile {
+        .Kotor1 => UiPalette {
+            primary: ui_rgba(0.18f32, 0.56f32, 0.96f32, 1.0f32),
+            primary_bright: ui_rgba(0.45f32, 0.78f32, 1.0f32, 1.0f32),
+            highlight: ui_rgba(0.98f32, 0.88f32, 0.36f32, 1.0f32),
+            text_primary: ui_rgba(0.86f32, 0.94f32, 1.0f32, 1.0f32),
+            text_body: ui_rgba(0.76f32, 0.88f32, 0.98f32, 1.0f32),
+            text_muted: ui_rgba(0.45f32, 0.60f32, 0.76f32, 1.0f32),
+            surface_bg: ui_rgba(0.02f32, 0.045f32, 0.095f32, 0.88f32),
+            surface_card: ui_rgba(0.03f32, 0.065f32, 0.135f32, 0.82f32),
+            surface_hover: ui_rgba(0.10f32, 0.24f32, 0.42f32, 0.55f32),
+            scrim: ui_rgba(0.01f32, 0.02f32, 0.04f32, 0.72f32),
+            divider: ui_rgba(0.22f32, 0.52f32, 0.88f32, 0.40f32),
+            hp_red: ui_rgba(0.92f32, 0.22f32, 0.22f32, 1.0f32),
+            fp_blue: ui_rgba(0.28f32, 0.68f32, 1.0f32, 1.0f32),
+            delta_pos: ui_rgba(0.98f32, 0.88f32, 0.36f32, 1.0f32),
+            delta_neg: ui_rgba(0.95f32, 0.38f32, 0.32f32, 1.0f32),
+            light_side: ui_rgba(0.45f32, 0.82f32, 1.0f32, 1.0f32),
+            dark_side: ui_rgba(0.92f32, 0.22f32, 0.20f32, 1.0f32),
+        }
+        .Kotor2 => UiPalette {
+            primary: ui_rgba(0.102f32, 0.698f32, 0.549f32, 1.0f32),
+            primary_bright: ui_rgba(0.32f32, 0.92f32, 0.76f32, 1.0f32),
+            highlight: ui_rgba(0.95f32, 0.89f32, 0.56f32, 1.0f32),
+            text_primary: ui_rgba(0.84f32, 0.96f32, 0.92f32, 1.0f32),
+            text_body: ui_rgba(0.74f32, 0.90f32, 0.85f32, 1.0f32),
+            text_muted: ui_rgba(0.40f32, 0.62f32, 0.56f32, 1.0f32),
+            surface_bg: ui_rgba(0.018f32, 0.052f32, 0.054f32, 0.88f32),
+            surface_card: ui_rgba(0.025f32, 0.075f32, 0.078f32, 0.80f32),
+            surface_hover: ui_rgba(0.08f32, 0.26f32, 0.22f32, 0.55f32),
+            scrim: ui_rgba(0.008f32, 0.020f32, 0.022f32, 0.74f32),
+            divider: ui_rgba(0.14f32, 0.62f32, 0.50f32, 0.38f32),
+            hp_red: ui_rgba(0.92f32, 0.22f32, 0.20f32, 1.0f32),
+            fp_blue: ui_rgba(0.24f32, 0.68f32, 0.92f32, 1.0f32),
+            delta_pos: ui_rgba(0.95f32, 0.89f32, 0.56f32, 1.0f32),
+            delta_neg: ui_rgba(0.95f32, 0.38f32, 0.28f32, 1.0f32),
+            light_side: ui_rgba(0.42f32, 0.86f32, 0.96f32, 1.0f32),
+            dark_side: ui_rgba(0.92f32, 0.22f32, 0.20f32, 1.0f32),
+        }
+    }
+}
+
+/// Construct a default `UiTheme` for `profile` using canonical Odyssey UI resrefs (works hermetically without VFS).
+pub fn UiTheme.default_for_profile(profile: GameProfile) -> UiTheme {
+    let pal = default_palette_for_profile(profile)
+    let p = pal.primary
+    let h = pal.highlight
+    UiTheme {
+        profile,
+        palette: pal,
+        panel_frame: make_theme_border("uibit_brdr_16wct", "uibit_brdr_16wet", "", 16i32, p.r, p.g, p.b, false),
+        card_frame: make_theme_border("uibit_brdr_16wc", "uibit_brdr_16we", "", 12i32, p.r * 0.85f32, p.g * 0.85f32, p.b * 0.85f32, false),
+        button_frame: make_theme_border("uibit_brdr_16wc", "uibit_brdr_16we", "", 12i32, p.r, p.g, p.b, false),
+        button_hover: make_theme_border("uibit_brdr_16wc", "uibit_brdr_16we", "", 12i32, h.r, h.g, h.b, true),
+        button_active: make_theme_border("uibit_brdr_16wc", "uibit_brdr_16we", "", 12i32, h.r, h.g, h.b, false),
+        modal_frame: make_theme_border("uibit_brdr_16wct", "uibit_brdr_16wet", "", 16i32, p.r, p.g, p.b, false),
+        tooltip_frame: make_theme_border("uibit_brdr_16wc", "uibit_brdr_16we", "", 12i32, h.r, h.g, h.b, false),
+        slot_owned: make_theme_border("uibit_brdr_16gc", "uibit_brdr_16ge", "", 4i32, 1.0f32, 1.0f32, 1.0f32, false),
+        slot_avail: make_theme_border("uibit_brdr_16gc", "uibit_brdr_16ge", "", 4i32, 0.58f32, 0.78f32, 0.72f32, false),
+        slot_focus: make_theme_border("uibit_brdr_16wc", "uibit_brdr_16we", "", 4i32, 1.0f32, 0.98f32, 0.86f32, true),
+        slot_locked: make_theme_border("uibit_brdr_16oc", "uibit_brdr_16oe", "", 4i32, 0.92f32, 0.42f32, 0.22f32, false),
+        bevel_left: .None,
+        bevel_right: .None,
+        scrollbar_color: p,
+        icon_arrow_feat: "uibit_abi_arrow",
+        icon_arrow_map: "mm_barrow_p",
+        icon_arrow_align: "uibit_fb_arrow",
+        reticle_friendly: "friendlyreticle",
+        reticle_friendly_sel: "friendlyreticle2",
+        reticle_hostile: "hostilereticle",
+        reticle_hostile_sel: "hostilereticle2",
+        sfx_hover: "gui_scroll",
+        sfx_click: "gui_actuse",
+        sfx_denied: "gui_denied",
+        logo_tex: match profile { .Kotor1 => "kotorlogo", .Kotor2 => "kotor2logo" },
+        strrefs: Map.new<str, u32>(),
+    }
+}
+
+/// Resolve a harvested `gui_stem.ctrl_tag` localized label from `dialog.tlk`, or return `fallback`.
+pub fn UiTheme.tlk_label(theme: UiTheme, tlk: Option<TlkTable>, key: str, fallback: str) -> str {
+    if theme.strrefs.get_view(ascii_lower(key)) is .Some(sr_ref) {
+        let sr = sr_ref.to_owned()
+        if sr != 0xFFFF_FFFFu32 {
+            if tlk is .Some(table) {
+                if table.get_text(sr) is .Some(s) {
+                    let cleaned = strip_odyssey_brace_tags(s)
+                    if cleaned != "" {
+                        return cleaned
+                    }
+                }
+            }
+        }
+    }
+    fallback.clone()
+}
+
+/// Harvest control `STRREF` IDs from a parsed `GuiLayout` under `"<prefix>.<tag>"` keys.
+priv fn harvest_gui_strrefs(mut theme: UiTheme, layout: GuiLayout, prefix: str) {
+    let p = ascii_lower(prefix)
+    for ctrl in layout.controls {
+        if ctrl.text is .Some(gt) {
+            if gt.strref != 0xFFFF_FFFFu32 {
+                let k = "${p}.${ascii_lower(ctrl.tag)}"
+                theme.strrefs.insert(move k, gt.strref)
+            }
+        }
+    }
+}
+
+priv fn read_gui_for_theme(vfs: Vfs, stem: str) -> Option<GuiLayout> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try {
+        vfs.read_resource("${stem}.gui")?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(bytes) = raw_opt else { return .None }
+    try {
+        Option.Some(parse_gui(bytes)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+}
+
+priv fn has_frame_tex(b: GuiBorder) -> bool {
+    b.corner != "" || b.edge != ""
+}
+
+/// Apply theme border & palette tokens harvested from a parsed `GuiLayout` onto `theme`.
+/// Exposed cleanly for both live VFS extraction and hermetic synthetic `.gui` unit tests.
+pub fn apply_gui_layout_to_theme(mut theme: UiTheme, layout: GuiLayout, role: str) {
+    if role == "button_source" {
+        for ctrl in layout.controls {
+            if ctrl.control_type == GUI_CTRL_BUTTON {
+                if ctrl.border is .Some(b) && has_frame_tex(b) {
+                    theme.button_frame = GuiBorder {
+                        color: b.color,
+                        corner: b.corner.clone(),
+                        edge: b.edge.clone(),
+                        fill: "",
+                        fill_style: 0i32,
+                        dimension: if b.dimension >= 12i32 && b.dimension <= 16i32 { b.dimension } else { 12i32 },
+                        inner_offset: 0i32,
+                        inner_offset_y: 0i32,
+                        pulsing: false,
+                    }
+                    if b.color.r + b.color.g + b.color.b > 0.25f32 {
+                        theme.palette.primary = ui_rgba(b.color.r, b.color.g, b.color.b, 1.0f32)
+                        theme.scrollbar_color = theme.palette.primary
+                    }
+                }
+                if ctrl.hilight is .Some(hb) && has_frame_tex(hb) {
+                    theme.button_hover = GuiBorder {
+                        color: hb.color,
+                        corner: hb.corner.clone(),
+                        edge: hb.edge.clone(),
+                        fill: "",
+                        fill_style: 0i32,
+                        dimension: if hb.dimension >= 12i32 && hb.dimension <= 16i32 { hb.dimension } else { 12i32 },
+                        inner_offset: 0i32,
+                        inner_offset_y: 0i32,
+                        pulsing: true,
+                    }
+                    theme.button_active = GuiBorder {
+                        color: hb.color,
+                        corner: hb.corner.clone(),
+                        edge: hb.edge.clone(),
+                        fill: "",
+                        fill_style: 0i32,
+                        dimension: if hb.dimension >= 12i32 && hb.dimension <= 16i32 { hb.dimension } else { 12i32 },
+                        inner_offset: 0i32,
+                        inner_offset_y: 0i32,
+                        pulsing: false,
+                    }
+                    if hb.color.r + hb.color.g + hb.color.b > 0.4f32 {
+                        theme.palette.highlight = ui_rgba(hb.color.r, hb.color.g, hb.color.b, 1.0f32)
+                        theme.palette.delta_pos = theme.palette.highlight
+                    }
+                    break
+                }
+            }
+        }
+    } else if role == "panel_source" {
+        if layout.border is .Some(rb) && has_frame_tex(rb) {
+            theme.panel_frame = GuiBorder {
+                color: rb.color,
+                corner: rb.corner.clone(),
+                edge: rb.edge.clone(),
+                fill: "",
+                fill_style: 0i32,
+                dimension: if rb.dimension > 0i32 && rb.dimension <= 18i32 { rb.dimension } else { 12i32 },
+                inner_offset: 0i32,
+                inner_offset_y: 0i32,
+                pulsing: false,
+            }
+        }
+        if layout.find_control("LB_DESC") is .Some(di) {
+            if layout.controls[di].border is .Some(db) && has_frame_tex(db) {
+                theme.card_frame = GuiBorder {
+                    color: db.color,
+                    corner: db.corner.clone(),
+                    edge: db.edge.clone(),
+                    fill: "",
+                    fill_style: 0i32,
+                    dimension: if db.dimension >= 12i32 && db.dimension <= 16i32 { db.dimension } else { 12i32 },
+                    inner_offset: 0i32,
+                    inner_offset_y: 0i32,
+                    pulsing: false,
+                }
+            }
+        }
+    } else if role == "modal_source" {
+        if layout.border is .Some(mb) && has_frame_tex(mb) {
+            theme.modal_frame = GuiBorder {
+                color: mb.color,
+                corner: mb.corner.clone(),
+                edge: mb.edge.clone(),
+                fill: "",
+                fill_style: 0i32,
+                dimension: if mb.dimension > 0i32 && mb.dimension <= 18i32 { mb.dimension } else { 12i32 },
+                inner_offset: 0i32,
+                inner_offset_y: 0i32,
+                pulsing: false,
+            }
+        }
+    } else if role == "bevel_source" {
+        if layout.find_control("LBL_BEVEL_L") is .Some(li) {
+            if layout.controls[li].border is .Some(bl) {
+                theme.bevel_left = .Some(GuiBorder {
+                    color: bl.color,
+                    corner: bl.corner.clone(),
+                    edge: bl.edge.clone(),
+                    fill: bl.fill.clone(),
+                    fill_style: bl.fill_style,
+                    dimension: bl.dimension,
+                    inner_offset: bl.inner_offset,
+                    inner_offset_y: bl.inner_offset_y,
+                    pulsing: bl.pulsing,
+                })
+            }
+        }
+        if layout.find_control("LBL_BEVEL_R") is .Some(ri) {
+            if layout.controls[ri].border is .Some(br) {
+                theme.bevel_right = .Some(GuiBorder {
+                    color: br.color,
+                    corner: br.corner.clone(),
+                    edge: br.edge.clone(),
+                    fill: br.fill.clone(),
+                    fill_style: br.fill_style,
+                    dimension: br.dimension,
+                    inner_offset: br.inner_offset,
+                    inner_offset_y: br.inner_offset_y,
+                    pulsing: br.pulsing,
+                })
+            }
+        }
+    }
+}
+
+/// Extract a live `UiTheme` from the mounted VFS (`gui.bif` + `override/`), falling back cleanly
+/// to canonical `GameProfile` defaults when any optional `.gui` file is absent.
+pub fn UiTheme.extract(vfs: Vfs) -> UiTheme needs { std.sys.Fs } {
+    let theme = UiTheme.default_for_profile(vfs.profile)
+    if read_gui_for_theme(vfs, "mainmenu8x6_p") is .Some(mm) {
+        apply_gui_layout_to_theme(mut theme, mm, "button_source")
+        harvest_gui_strrefs(mut theme, mm, "menu")
+        if mm.find_control("LBL_GAMELOGO") is .Some(li) {
+            if mm.controls[li].border is .Some(lb) && lb.fill != "" {
+                theme.logo_tex = lb.fill.clone()
+            }
+        }
+    }
+    if read_gui_for_theme(vfs, "abchrgen_p") is .Some(ab) {
+        apply_gui_layout_to_theme(mut theme, ab, "panel_source")
+        harvest_gui_strrefs(mut theme, ab, "ab")
+    }
+    if read_gui_for_theme(vfs, "confirm_p") is .Some(cf) {
+        apply_gui_layout_to_theme(mut theme, cf, "modal_source")
+        harvest_gui_strrefs(mut theme, cf, "confirm")
+    }
+    if read_gui_for_theme(vfs, "maincg_p") is .Some(mc) {
+        apply_gui_layout_to_theme(mut theme, mc, "bevel_source")
+    }
+    let label_sources: [(str, str); 8] = [
+        ("optionsingame_p", "opt"),
+        ("equip_p", "equ"),
+        ("inventory_p", "inv"),
+        ("character_p", "char"),
+        ("journal_p", "jrl"),
+        ("messages_p", "msg"),
+        ("map_p", "map"),
+        ("container_p", "cnt"),
+    ]
+    for src in label_sources {
+        if read_gui_for_theme(vfs, src.0) is .Some(gl) {
+            harvest_gui_strrefs(mut theme, gl, src.1)
+        }
+    }
+    theme
+}

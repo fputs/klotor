@@ -1,0 +1,609 @@
+namespace klotor
+
+/// Single live particle simulated by an Odyssey `MdlEmitter`.
+@derive(Copy)
+priv struct LiveParticle {
+    x: f32
+    y: f32
+    z: f32
+    vx: f32
+    vy: f32
+    vz: f32
+    age: f32
+    max_age: f32
+    rot: f32
+    rot_vel: f32
+    frame: u32
+}
+
+/// Runtime state for one `MdlEmitter` inside a `ParticleSystem`.
+priv struct EmitterRuntime {
+    emitter_idx: u64
+    tex_id: u32
+    is_additive: bool
+    spawn_accum: f32
+    particles: Vec<LiveParticle>
+}
+
+/// Clean-room Odyssey MDL particle emitter simulator & 3D billboard renderer.
+pub struct ParticleSystem {
+    priv runtimes: Vec<EmitterRuntime>
+    priv rng_state: u32
+}
+
+pub fn ParticleSystem.empty() -> ParticleSystem {
+    ParticleSystem {
+        runtimes: Vec.new<EmitterRuntime>(),
+        rng_state: 0x6D2B79F5u32,
+    }
+}
+
+priv fn ps_next_u32(mut state: u32) -> u32 {
+    let x = state ^ (state << 13u32)
+    let x2 = x ^ (x >> 17u32)
+    let x3 = x2 ^ (x2 << 5u32)
+    state = if x3 == 0u32 { 0xA341316Cu32 } else { x3 }
+    state
+}
+
+priv fn ps_rand_01(mut state: u32) -> f32 {
+    let r = ps_next_u32(mut state) & 0x00FF_FFFFu32
+    r.to_f32() / 16777216.0f32
+}
+
+priv fn ps_rand_signed(mut state: u32) -> f32 {
+    ps_rand_01(mut state) * 2.0f32 - 1.0f32
+}
+
+priv fn ps_load_emitter_tex(vfs: Vfs, name: str) -> u32 needs { std.sys.Fs, GpuHostSys } {
+    let key = file_stem_lower(name)
+    if key == "" || key == "null" {
+        return 0u32
+    }
+    let tga_opt: Option<Vec<u8>> = try {
+        vfs.read_resource("${key}.tga")?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let dec: Option<DecodedTexture> = if tga_opt is .Some(b) {
+        try { Option.Some(parse_tga(b)?) } catch {
+            FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+        }
+    } else {
+        let tpc_opt: Option<Vec<u8>> = try {
+            vfs.read_resource("${key}.tpc")?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if tpc_opt is .Some(b) {
+            try { Option.Some(parse_tpc(b)?) } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+        } else {
+            Option.None
+        }
+    }
+    if dec is .Some(tex) {
+        // Detect premultiplied-alpha particle textures (such as `fx_smoke.tpc`, where mean RGB ~= mean A)
+        // and un-premultiply RGB so `SRC_ALPHA, ONE_MINUS_SRC_ALPHA` does not square alpha falloff.
+        let px_count = tex.rgba.len() / 4u64
+        let mid_cnt: u64 = 0u64
+        let sum_rgb: u64 = 0u64
+        let sum_a: u64 = 0u64
+        for pi in 0u64..px_count {
+            let off = pi * 4u64
+            let a = tex.rgba[off + 3u64].to_u64()
+            if a > 8u64 && a < 248u64 {
+                mid_cnt = mid_cnt + 1u64
+                sum_rgb = sum_rgb + tex.rgba[off].to_u64() + tex.rgba[off + 1u64].to_u64() + tex.rgba[off + 2u64].to_u64()
+                sum_a = sum_a + a
+            }
+        }
+        let is_premul = mid_cnt > 16u64 && sum_a > 0u64 && (sum_rgb / 3u64) <= sum_a + mid_cnt * 16u64
+        if is_premul {
+            let unpre = Vec.with_capacity<u8>(tex.rgba.len())
+            for pi in 0u64..px_count {
+                let off = pi * 4u64
+                let a = tex.rgba[off + 3u64].to_u32()
+                if a > 0u32 {
+                    let nr = (tex.rgba[off].to_u32() * 255u32) / a
+                    let ng = (tex.rgba[off + 1u64].to_u32() * 255u32) / a
+                    let nb = (tex.rgba[off + 2u64].to_u32() * 255u32) / a
+                    unpre.push((if nr > 255u32 { 255u32 } else { nr }).to_u8())
+                    unpre.push((if ng > 255u32 { 255u32 } else { ng }).to_u8())
+                    unpre.push((if nb > 255u32 { 255u32 } else { nb }).to_u8())
+                    unpre.push(a.to_u8())
+                } else {
+                    unpre.push(0u8); unpre.push(0u8); unpre.push(0u8); unpre.push(0u8)
+                }
+            }
+            GpuHostSys.upload_texture_rgba8(tex.width, tex.height, unpre.view_of())
+        } else {
+            GpuHostSys.upload_texture_rgba8(tex.width, tex.height, tex.rgba.view_of())
+        }
+    } else {
+        0u32
+    }
+}
+
+/// Initialize a `ParticleSystem` from an `MdlModel`'s parsed `MdlEmitter` nodes and load their textures.
+pub fn ParticleSystem.from_model(vfs: Vfs, model: MdlModel) -> ParticleSystem needs { std.sys.Fs, GpuHostSys } {
+    let runtimes = Vec.new<EmitterRuntime>()
+    let tex_cache = Map.new<str, u32>()
+    for ei in 0u64..model.emitters.len() {
+        let em = model.emitters[ei]
+        let tkey = file_stem_lower(em.texture)
+        let tid = if tex_cache.get_view(tkey) is .Some(id) {
+            id.to_owned()
+        } else {
+            let loaded = ps_load_emitter_tex(vfs, tkey)
+            tex_cache.insert(tkey.clone(), loaded)
+            loaded
+        }
+        if tid == 0u32 {
+            continue
+        }
+        let blend_low = ascii_lower(em.blend_style)
+        let is_add = blend_low == "lighten" || blend_low == "additive"
+        runtimes.push(EmitterRuntime {
+            emitter_idx: ei,
+            tex_id: tid,
+            is_additive: is_add,
+            spawn_accum: 0.0f32,
+            particles: Vec.with_capacity<LiveParticle>(128u64),
+        })
+    }
+    ParticleSystem {
+        runtimes,
+        rng_state: 0x6D2B79F5u32,
+    }
+}
+
+priv fn eval_3pt_curve(t: f32, p0: f32, p1: f32, p2: f32, v0: f32, v1: f32, v2: f32) -> f32 {
+    if t <= p0 { return v0 }
+    if t >= p2 { return v2 }
+    if t <= p1 {
+        let span = p1 - p0
+        let f = if span > 0.0001f32 { (t - p0) / span } else { 1.0f32 }
+        v0 + (v1 - v0) * f
+    } else {
+        let span = p2 - p1
+        let f = if span > 0.0001f32 { (t - p1) / span } else { 1.0f32 }
+        v1 + (v2 - v1) * f
+    }
+}
+
+priv fn step_emitter_runtime(
+    mut rt: EmitterRuntime,
+    em: MdlEmitter,
+    nmat: [f32; 16],
+    dt: f32,
+    mut rng: u32,
+) {
+    // Advance & retire existing particles
+    let kept = Vec.with_capacity<LiveParticle>(rt.particles.len())
+    for p in rt.particles {
+        let na = p.age + dt
+        if na >= p.max_age {
+            continue
+        }
+        let drag_fac = if em.drag > 0.0f32 {
+            let f = 1.0f32 - em.drag * dt
+            if f < 0.0f32 { 0.0f32 } else { f }
+        } else {
+            1.0f32
+        }
+        let nvx = p.vx * drag_fac
+        let nvy = p.vy * drag_fac
+        let nvz = (p.vz - em.grav * dt) * drag_fac
+        kept.push(LiveParticle {
+            x: p.x + nvx * dt,
+            y: p.y + nvy * dt,
+            z: p.z + nvz * dt,
+            vx: nvx,
+            vy: nvy,
+            vz: nvz,
+            age: na,
+            max_age: p.max_age,
+            rot: p.rot + p.rot_vel * dt,
+            rot_vel: p.rot_vel,
+            frame: p.frame,
+        })
+    }
+    rt.particles = kept
+
+    // Spawn new particles according to birthrate (+ optional random birthrate) & emitter footprint (cm -> m).
+    let base_rate = if em.birthrate > 0.0f32 { em.birthrate } else { 0.0f32 }
+    let rate = if em.rand_birthrate > 0.0f32 {
+        base_rate + ps_rand_01(mut rng) * em.rand_birthrate
+    } else {
+        base_rate
+    }
+    let life = if em.life_exp > 0.05f32 { em.life_exp } else { 2.0f32 }
+    rt.spawn_accum = rt.spawn_accum + rate * dt
+    let max_particles: u64 = 256u64
+
+    let hx = (em.xsize * 0.01f32) * 0.5f32
+    let hy = (em.ysize * 0.01f32) * 0.5f32
+    let total_cells = em.xgrid * em.ygrid
+    let f_start = em.frame_start.to_u32()
+    let f_end = em.frame_end.to_u32()
+    let f_span = if f_end >= f_start { f_end - f_start + 1u32 } else { 1u32 }
+
+    while rt.spawn_accum >= 1.0f32 {
+        rt.spawn_accum = rt.spawn_accum - 1.0f32
+        if rt.particles.len() >= max_particles {
+            continue
+        }
+        let lx = ps_rand_signed(mut rng) * hx
+        let ly = ps_rand_signed(mut rng) * hy
+        let wx = nmat[0] * lx + nmat[4] * ly + nmat[12]
+        let wy = nmat[1] * lx + nmat[5] * ly + nmat[13]
+        let wz = nmat[2] * lx + nmat[6] * ly + nmat[14]
+
+        // Emitter local +Z emission axis + spread/randvel
+        let spd = em.velocity + ps_rand_01(mut rng) * em.randvel
+        let ang = ps_rand_01(mut rng) * 6.2831853f32
+        let s_rad = ps_rand_01(mut rng) * em.spread * 0.5f32
+        let sin_s = std.f64.sin(s_rad.to_f64()).to_f32()
+        let cos_s = std.f64.cos(s_rad.to_f64()).to_f32()
+        let dx = std.f64.cos(ang.to_f64()).to_f32() * sin_s
+        let dy = std.f64.sin(ang.to_f64()).to_f32() * sin_s
+        let dz = cos_s
+        let wvx = (nmat[0] * dx + nmat[4] * dy + nmat[8] * dz) * spd
+        let wvy = (nmat[1] * dx + nmat[5] * dy + nmat[9] * dz) * spd
+        let wvz = (nmat[2] * dx + nmat[6] * dy + nmat[10] * dz) * spd
+
+        let cell = if em.fps <= 0.01f32 && f_span > 1u32 {
+            let pick = ps_next_u32(mut rng) % f_span
+            (f_start + pick) % (if total_cells > 0u32 { total_cells } else { 1u32 })
+        } else {
+            f_start % (if total_cells > 0u32 { total_cells } else { 1u32 })
+        }
+
+        rt.particles.push(LiveParticle {
+            x: wx,
+            y: wy,
+            z: wz,
+            vx: wvx,
+            vy: wvy,
+            vz: wvz,
+            age: 0.0f32,
+            max_age: life,
+            rot: ps_rand_01(mut rng) * 6.2831853f32,
+            rot_vel: em.particle_rot,
+            frame: cell,
+        })
+    }
+}
+
+/// Pre-warm all emitters by `seconds` so ambient smoke/mist is already full on frame 1.
+pub fn ParticleSystem.prewarm(mut ps: ParticleSystem, model: MdlModel, pose: EvaluatedPose, seconds: f32) {
+    let step_dt = 0.1f32
+    let steps = (seconds / step_dt).to_u64()
+    let rng = ps.rng_state
+    for _s in 0u64..steps {
+        for rt in mut ps.runtimes {
+            if rt.emitter_idx >= model.emitters.len() { continue }
+            let em = model.emitters[rt.emitter_idx]
+            let nidx = em.owner_node_idx.to_u64()
+            let nmat = if nidx < pose.node_world.len() { pose.node_world[nidx] } else { mat4_identity() }
+            step_emitter_runtime(mut rt, em, nmat, step_dt, mut rng)
+        }
+    }
+    ps.rng_state = rng
+}
+
+priv fn push_particle_vert(
+    mut buf: Vec<f32>,
+    x: f32, y: f32, z: f32,
+    u: f32, v: f32,
+    r: f32, g: f32, b: f32, a: f32,
+) {
+    buf.push(x); buf.push(y); buf.push(z)
+    buf.push(u); buf.push(v)
+    buf.push(r); buf.push(g); buf.push(b); buf.push(a)
+}
+
+/// Evaluate Odyssey `MdlLight` point and ambient-only lights at world position `(wx, wy, wz)`
+/// with surface normal `(nx, ny, nz)`.
+priv fn eval_mdl_lights(
+    model: MdlModel,
+    pose: EvaluatedPose,
+    wx: f32, wy: f32, wz: f32,
+    nx: f32, ny: f32, nz: f32,
+) -> (f32, f32, f32) {
+    if model.lights.is_empty() {
+        return (1.0f32, 1.0f32, 1.0f32)
+    }
+    let lr = 0.0f32
+    let lg = 0.0f32
+    let lb = 0.0f32
+    for lt in model.lights {
+        let lidx = lt.owner_node_idx.to_u64()
+        if lidx >= pose.node_world.len() { continue }
+        let lm = pose.node_world[lidx]
+        let dx = lm[12] - wx
+        let dy = lm[13] - wy
+        let dz = lm[14] - wz
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let rad = if lt.radius > 0.1f32 { lt.radius } else { 5.0f32 }
+        if lt.ambient_only {
+            // Odyssey `ambientonly = 1` lights supply gentle scene ambient fill weighted by radius.
+            let falloff = 1.0f32 / (1.0f32 + (dist / (rad * 2.0f32)))
+            let w = (0.45f32 + 0.55f32 * falloff) * lt.multiplier
+            lr = lr + lt.color[0] * w
+            lg = lg + lt.color[1] * w
+            lb = lb + lt.color[2] * w
+            continue
+        }
+        if dist >= rad { continue }
+        let atten = 1.0f32 - (dist / rad)
+        let ndl = if dist > 0.001f32 {
+            let d = (dx * nx + dy * ny + dz * nz) / dist
+            if d > 0.0f32 { d } else { 0.0f32 }
+        } else {
+            1.0f32
+        }
+        let w = atten * atten * lt.multiplier * ndl
+        lr = lr + lt.color[0] * w
+        lg = lg + lt.color[1] * w
+        lb = lb + lt.color[2] * w
+    }
+    (lr, lg, lb)
+}
+
+/// Draw a subdivided translucent/additive MDL mesh (such as `mainmenu01`'s `floor_01` with `InnerMenu`)
+/// illuminated per-vertex by the model's `MdlLight` nodes.
+pub fn draw_lit_additive_submesh(
+    model: MdlModel,
+    pose: EvaluatedPose,
+    sub_idx: u64,
+    tex_id: u32,
+    vp: [f32; 16],
+    node_mat: [f32; 16],
+    is_additive: bool,
+) needs { GpuHostSys } {
+    if sub_idx >= model.meshes.len() || tex_id == 0u32 {
+        return
+    }
+    let sm = model.meshes[sub_idx]
+    let tri_count = sm.indices.len() / 3u64
+    if tri_count == 0u64 {
+        return
+    }
+    // `push_particles` expects quads (6 verts = 2 tris); pack pairs of triangles cleanly.
+    let vbuf = Vec.with_capacity<f32>(tri_count * 27u64 + 27u64)
+    let lv = sm.local_vertices
+    let vcount = lv.len() / 10u64
+    for ti in 0u64..tri_count {
+        for k in 0u64..3u64 {
+            let vi = sm.indices[ti * 3u64 + k].to_u64()
+            if vi >= vcount {
+                push_particle_vert(mut vbuf, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                continue
+            }
+            let base = vi * 10u64
+            let lx = lv[base]
+            let ly = lv[base + 1u64]
+            let lz = lv[base + 2u64]
+            let lnx = lv[base + 3u64]
+            let lny = lv[base + 4u64]
+            let lnz = lv[base + 5u64]
+            let u = lv[base + 6u64]
+            let v = lv[base + 7u64]
+            let wx = node_mat[0] * lx + node_mat[4] * ly + node_mat[8] * lz + node_mat[12]
+            let wy = node_mat[1] * lx + node_mat[5] * ly + node_mat[9] * lz + node_mat[13]
+            let wz = node_mat[2] * lx + node_mat[6] * ly + node_mat[10] * lz + node_mat[14]
+            let lit = eval_mdl_lights(model, pose, wx, wy, wz, lnx, lny, lnz)
+            push_particle_vert(mut vbuf, wx, wy, wz, u, v, lit.0, lit.1, lit.2, 1.0f32)
+        }
+    }
+    if (tri_count % 2u64) != 0u64 {
+        for _pad in 0u64..3u64 {
+            push_particle_vert(mut vbuf, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        }
+    }
+    let qcnt = (vbuf.len() / 54u64).to_u32()
+    if qcnt > 0u32 {
+        GpuHostSys.push_particles(vp, vbuf.view_of(), qcnt, tex_id, if is_additive { 1u32 } else { 0u32 })
+    }
+}
+
+/// Sortable particle draw item for global render-order & back-to-front alpha compositing.
+@derive(Copy)
+priv struct DrawParticleItem {
+    rt_idx: u64
+    p_idx: u64
+    render_order: u16
+    depth: f32
+}
+
+/// Returns true if `a` should be drawn AFTER `b` (min-heap puts "drawn last" at root so pop produces draw order).
+priv fn draw_item_comes_after(a: DrawParticleItem, b: DrawParticleItem) -> bool {
+    if a.render_order != b.render_order {
+        return a.render_order > b.render_order
+    }
+    a.depth < b.depth
+}
+
+/// Sort `items` in-place by `render_order` ascending, then descending `depth` (farthest from camera first).
+priv fn sort_particles_back_to_front(mut items: Vec<DrawParticleItem>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    let start = n / 2u64
+    let i = start
+    while i > 0u64 {
+        i = i - 1u64
+        let root = i
+        loop {
+            let left = root * 2u64 + 1u64
+            if left >= n { break }
+            let best = root
+            if draw_item_comes_after(items[left], items[best]) { best = left }
+            let right = left + 1u64
+            if right < n && draw_item_comes_after(items[right], items[best]) { best = right }
+            if best == root { break }
+            let tmp = items[root]
+            items[root] = items[best]
+            items[best] = tmp
+            root = best
+        }
+    }
+    let end = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp = items[0u64]
+        items[0u64] = items[end]
+        items[end] = tmp
+        let root = 0u64
+        loop {
+            let left = root * 2u64 + 1u64
+            if left >= end { break }
+            let best = root
+            if draw_item_comes_after(items[left], items[best]) { best = left }
+            let right = left + 1u64
+            if right < end && draw_item_comes_after(items[right], items[best]) { best = right }
+            if best == root { break }
+            let sw = items[root]
+            items[root] = items[best]
+            items[best] = sw
+            root = best
+        }
+    }
+}
+
+/// Advance all emitters by `dt` and submit depth-tested, back-to-front sorted 3D billboard particle quads to `GpuHostSys`.
+pub fn ParticleSystem.step_and_draw(
+    mut ps: ParticleSystem,
+    dt: f32,
+    model: MdlModel,
+    pose: EvaluatedPose,
+    vp: [f32; 16],
+    cam_right: [f32; 3],
+    cam_up: [f32; 3],
+) needs { GpuHostSys } {
+    let rng = ps.rng_state
+    if dt > 0.0f32 {
+        for rt in mut ps.runtimes {
+            if rt.emitter_idx >= model.emitters.len() { continue }
+            let em = model.emitters[rt.emitter_idx]
+            let nidx = em.owner_node_idx.to_u64()
+            let nmat = if nidx < pose.node_world.len() { pose.node_world[nidx] } else { mat4_identity() }
+            step_emitter_runtime(mut rt, em, nmat, dt, mut rng)
+        }
+    }
+    ps.rng_state = rng
+
+    // Gather all live particles across all emitters and sort globally back-to-front by view depth (`clip_w`).
+    let order = Vec.with_capacity<DrawParticleItem>(512u64)
+    for rti in 0u64..ps.runtimes.len() {
+        let rt = ps.runtimes[rti]
+        if rt.emitter_idx >= model.emitters.len() || rt.particles.is_empty() { continue }
+        let em = model.emitters[rt.emitter_idx]
+        for pi in 0u64..rt.particles.len() {
+            let p = rt.particles[pi]
+            let clip_w = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15]
+            if clip_w <= 0.05f32 { continue }
+            order.push(DrawParticleItem { rt_idx: rti, p_idx: pi, render_order: em.render_order, depth: clip_w })
+        }
+    }
+    if order.is_empty() { return }
+    sort_particles_back_to_front(mut order)
+
+    let quad_buf = Vec.with_capacity<f32>(4096u64)
+    let cur_tex: u32 = 0u32
+    let cur_flags: u32 = 0u32
+    let qcnt: u32 = 0u32
+
+    for item in order {
+        let rt = ps.runtimes[item.rt_idx]
+        let em = model.emitters[rt.emitter_idx]
+        let p = rt.particles[item.p_idx]
+
+        let t = if p.max_age > 0.001f32 { p.age / p.max_age } else { 1.0f32 }
+        let alpha = eval_3pt_curve(t, em.percent_start, em.percent_mid, em.percent_end, em.alpha_start, em.alpha_mid, em.alpha_end)
+        if alpha <= 0.002f32 { continue }
+
+        let sz = eval_3pt_curve(t, em.percent_start, em.percent_mid, em.percent_end, em.size_start, em.size_mid, em.size_end)
+        let half = sz * 0.5f32
+        if half <= 0.005f32 { continue }
+
+        let flags: u32 = if rt.is_additive { 1u32 } else { 0u32 }
+        if qcnt > 0u32 && (rt.tex_id != cur_tex || flags != cur_flags) {
+            GpuHostSys.push_particles(vp, quad_buf.view_of(), qcnt, cur_tex, cur_flags)
+            quad_buf.clear()
+            qcnt = 0u32
+        }
+        cur_tex = rt.tex_id
+        cur_flags = flags
+
+        let cr = eval_3pt_curve(t, em.percent_start, em.percent_mid, em.percent_end, em.color_start[0], em.color_mid[0], em.color_end[0])
+        let cg = eval_3pt_curve(t, em.percent_start, em.percent_mid, em.percent_end, em.color_start[1], em.color_mid[1], em.color_end[1])
+        let cb = eval_3pt_curve(t, em.percent_start, em.percent_mid, em.percent_end, em.color_start[2], em.color_mid[2], em.color_end[2])
+
+        let xg = em.xgrid
+        let yg = em.ygrid
+        let du = 1.0f32 / xg.to_f32()
+        let dv = 1.0f32 / yg.to_f32()
+        let total_cells = xg * yg
+        let cell = if em.fps > 0.01f32 && total_cells > 1u32 {
+            let f_off = (p.age * em.fps).to_u32()
+            let f0 = em.frame_start.to_u32()
+            let f1 = em.frame_end.to_u32()
+            let span = if f1 >= f0 { f1 - f0 + 1u32 } else { total_cells }
+            (f0 + (f_off % span)) % total_cells
+        } else {
+            p.frame
+        }
+        let cx = cell % xg
+        let cy = cell / xg
+        let u0 = cx.to_f32() * du
+        let v0 = cy.to_f32() * dv
+        let u1 = u0 + du
+        let v1 = v0 + dv
+
+        let cos_r = std.f64.cos(p.rot.to_f64()).to_f32()
+        let sin_r = std.f64.sin(p.rot.to_f64()).to_f32()
+        let rstyle = ascii_lower(em.render_style)
+
+        let (bx_x, bx_y, bx_z, by_x, by_y, by_z) = if rstyle == "billboard_to_world_z" {
+            (cos_r * half, sin_r * half, 0.0f32, -sin_r * half, cos_r * half, 0.0f32)
+        } else if rstyle == "billboard_to_local_z" {
+            let nidx = em.owner_node_idx.to_u64()
+            let nm = if nidx < pose.node_world.len() { pose.node_world[nidx] } else { mat4_identity() }
+            let rx = (nm[0] * cos_r + nm[4] * sin_r) * half
+            let ry = (nm[1] * cos_r + nm[5] * sin_r) * half
+            let rz = (nm[2] * cos_r + nm[6] * sin_r) * half
+            let ux = (-nm[0] * sin_r + nm[4] * cos_r) * half
+            let uy = (-nm[1] * sin_r + nm[5] * cos_r) * half
+            let uz = (-nm[2] * sin_r + nm[6] * cos_r) * half
+            (rx, ry, rz, ux, uy, uz)
+        } else {
+            let rx = (cam_right[0] * cos_r + cam_up[0] * sin_r) * half
+            let ry = (cam_right[1] * cos_r + cam_up[1] * sin_r) * half
+            let rz = (cam_right[2] * cos_r + cam_up[2] * sin_r) * half
+            let ux = (-cam_right[0] * sin_r + cam_up[0] * cos_r) * half
+            let uy = (-cam_right[1] * sin_r + cam_up[1] * cos_r) * half
+            let uz = (-cam_right[2] * sin_r + cam_up[2] * cos_r) * half
+            (rx, ry, rz, ux, uy, uz)
+        }
+
+        let p0x = p.x - bx_x - by_x; let p0y = p.y - bx_y - by_y; let p0z = p.z - bx_z - by_z
+        let p1x = p.x + bx_x - by_x; let p1y = p.y + bx_y - by_y; let p1z = p.z + bx_z - by_z
+        let p2x = p.x + bx_x + by_x; let p2y = p.y + bx_y + by_y; let p2z = p.z + bx_z + by_z
+        let p3x = p.x - bx_x + by_x; let p3y = p.y - bx_y + by_y; let p3z = p.z - bx_z + by_z
+
+        push_particle_vert(mut quad_buf, p0x, p0y, p0z, u0, v1, cr, cg, cb, alpha)
+        push_particle_vert(mut quad_buf, p1x, p1y, p1z, u1, v1, cr, cg, cb, alpha)
+        push_particle_vert(mut quad_buf, p2x, p2y, p2z, u1, v0, cr, cg, cb, alpha)
+        push_particle_vert(mut quad_buf, p0x, p0y, p0z, u0, v1, cr, cg, cb, alpha)
+        push_particle_vert(mut quad_buf, p2x, p2y, p2z, u1, v0, cr, cg, cb, alpha)
+        push_particle_vert(mut quad_buf, p3x, p3y, p3z, u0, v0, cr, cg, cb, alpha)
+        qcnt = qcnt + 1u32
+    }
+
+    if qcnt > 0u32 && cur_tex != 0u32 {
+        GpuHostSys.push_particles(vp, quad_buf.view_of(), qcnt, cur_tex, cur_flags)
+    }
+}

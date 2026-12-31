@@ -1,0 +1,766 @@
+namespace klotor
+
+/// Operating mode for KlotOR's shared `FeatBrowser` flow widget.
+@derive(Copy, Eq, Show)
+pub enum FeatBrowserMode {
+    /// Character Creation and Level-Up: full `feat.2da` chains, status filters, Available-First sort, and pick controls.
+    PickSingle
+    /// In-Game Character Record: strictly shows feats owned by the character (no unowned/missing tiers).
+    OwnedOnly
+}
+
+/// Filter chip selection inside `FeatBrowser` (`PickSingle` mode).
+@derive(Copy, Eq, Show)
+pub enum FeatFilterKind {
+    All
+    Available
+    Owned
+}
+
+/// Persistent UI state for one embedded `FeatBrowser` instance.
+@derive(Show)
+pub struct FeatBrowserState {
+    pub filter: FeatFilterKind
+    pub search: str
+    pub search_focused: bool
+    pub inspected_id: u32
+    pub scroll: u64
+    pub desc_scroll: u64
+}
+
+pub fn FeatBrowserState.new() -> FeatBrowserState {
+    FeatBrowserState {
+        filter: .All,
+        search: "",
+        search_focused: false,
+        inspected_id: 0xFFFF_FFFFu32,
+        scroll: 0u64,
+        desc_scroll: 0u64,
+    }
+}
+
+priv fn roman_tier(n: u32) -> str {
+    match n {
+        1u32 => "I"
+        2u32 => "II"
+        3u32 => "III"
+        4u32 => "IV"
+        5u32 => "V"
+        6u32 => "VI"
+        _ => "$n"
+    }
+}
+
+priv fn row_has_available(row: FeatTreeRow) -> bool {
+    for n in row.tiers {
+        if n.available { return true }
+    }
+    false
+}
+
+priv fn row_has_owned(row: FeatTreeRow) -> bool {
+    for n in row.tiers {
+        if n.owned { return true }
+    }
+    false
+}
+
+priv fn row_owned_count(row: FeatTreeRow) -> u64 {
+    let c: u64 = 0u64
+    for n in row.tiers {
+        if n.owned { c = c + 1u64 }
+    }
+    c
+}
+
+priv fn row_has_id(row: FeatTreeRow, fid: u32) -> bool {
+    if fid == 0xFFFF_FFFFu32 { return false }
+    for n in row.tiers {
+        if n.id == fid { return true }
+    }
+    false
+}
+
+priv fn row_best_avail_recom(row: FeatTreeRow) -> u64 {
+    let best: u64 = 9999u64
+    for n in row.tiers {
+        if n.available && n.recom < best {
+            best = n.recom
+        }
+    }
+    best
+}
+
+priv fn row_matches_search(row: FeatTreeRow, search_low: str) -> bool {
+    if search_low == "" { return true }
+    if ascii_lower(row.chain_name).contains(search_low) { return true }
+    for n in row.tiers {
+        if ascii_lower(n.name).contains(search_low) || ascii_lower(n.description).contains(search_low) {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the best class-recommended available feat ID inside `tree` (returns `0xFFFF_FFFF` if none).
+pub fn find_best_recommended_feat_id(tree: Vec<FeatTreeRow>) -> u32 {
+    let best_id: u32 = 0xFFFF_FFFFu32
+    let best_p: u64 = 9999u64
+    for row in tree {
+        for n in row.tiers {
+            if n.available && n.recom < best_p {
+                best_p = n.recom
+                best_id = n.id
+            }
+        }
+    }
+    if best_id == 0xFFFF_FFFFu32 {
+        for row in tree {
+            for n in row.tiers {
+                if n.available {
+                    return n.id
+                }
+            }
+        }
+    }
+    best_id
+}
+
+/// Resolve a feat's display name by ID inside `tree`.
+pub fn find_feat_name_in_tree(tree: Vec<FeatTreeRow>, fid: u32) -> str {
+    if fid == 0xFFFF_FFFFu32 { return "" }
+    for row in tree {
+        for n in row.tiers {
+            if n.id == fid { return n.name.clone() }
+        }
+    }
+    ""
+}
+
+/// Visual state for a single feat tier node (kept strictly distinct from `inspected` focus halo).
+@derive(Copy, Eq, Show)
+priv enum FeatNodeVisual {
+    Picked
+    Owned
+    Available
+    Locked
+}
+
+/// Draw one clean 8px KotOR-framed feat tier node with unmistakable 5-state coding
+/// (`Picked`, `Owned`, `Available`, `Locked`, plus independent outer `inspected` focus halo).
+priv fn draw_feat_node(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    id: str,
+    r: UiRect,
+    node: FeatTreeNode,
+    vis: FeatNodeVisual,
+    inspected: bool,
+    scale: f32,
+) -> (bool, bool, bool) needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let pal = ui.theme.palette
+    let hov = r.contains(inp.mx, inp.my)
+    if hov {
+        ui.note_hover(vfs, id)
+    }
+
+    // Independent outer focus ring when inspected (never conflated with Picked gold card).
+    if inspected {
+        let halo_r = UiRect {
+            x: r.x - 3.0f32 * scale,
+            y: r.y - 3.0f32 * scale,
+            w: r.w + 6.0f32 * scale,
+            h: r.h + 6.0f32 * scale,
+        }
+        let halo_t = if 2.0f32 * scale > 2.0f32 { 2.0f32 * scale } else { 2.0f32 }
+        ui.draw_outline(halo_r, halo_t, ui_rgba(0.76f32, 0.98f32, 0.96f32, 0.96f32), .None)
+    }
+
+    // Card fill tuned per state
+    let fill = match vis {
+        .Picked => ui_rgba(0.26f32, 0.22f32, 0.06f32, 0.94f32)
+        .Owned => if hov { ui_rgba(0.06f32, 0.22f32, 0.20f32, 0.94f32) } else { ui_rgba(0.04f32, 0.15f32, 0.14f32, 0.92f32) }
+        .Available => if hov { ui_rgba(0.06f32, 0.18f32, 0.19f32, 0.94f32) } else { ui_rgba(0.025f32, 0.072f32, 0.082f32, 0.92f32) }
+        .Locked => if hov { ui_rgba(0.03f32, 0.045f32, 0.052f32, 0.90f32) } else { ui_rgba(0.014f32, 0.024f32, 0.030f32, 0.88f32) }
+    }
+    ui.draw_rect(r.inset(2.0f32 * scale, 2.0f32 * scale), fill, .None)
+
+    // Crisp feat icon inside well
+    if node.icon != "" {
+        let ic_r = r.inset(5.0f32 * scale, 5.0f32 * scale)
+        let iinfo = ui.load_tex_info(vfs, node.icon)
+        if iinfo.tex_id != 0u32 {
+            let iflags = if iinfo.additive { 1u32 } else { 0u32 }
+            let tint = match vis {
+                .Picked => k2_white(1.0f32)
+                .Owned => ui_rgba(0.86f32, 1.0f32, 0.96f32, 1.0f32)
+                .Available => k2_white(1.0f32)
+                .Locked => if hov { ui_rgba(0.58f32, 0.62f32, 0.64f32, 0.78f32) } else { ui_rgba(0.38f32, 0.42f32, 0.45f32, 0.58f32) }
+            }
+            ui.draw_tex(ic_r, iinfo.tex_id, tint, iflags, .Some(ic_r))
+        }
+    }
+
+    // Smooth 8px KotOR beveled frame (no broken 4px L-brackets) + crisp outline per state
+    let bthick = if 1.5f32 * scale > 1.5f32 { 1.5f32 * scale } else { 1.5f32 }
+    match vis {
+        .Picked => {
+            ui.draw_gui_border(vfs, r, ui.theme.button_hover, scale, 1.0f32, false, .None)
+            ui.draw_outline(r, bthick, pal.highlight, .None)
+        }
+        .Owned => {
+            ui.draw_gui_border(vfs, r, ui.theme.button_active, scale, 0.95f32, false, .None)
+        }
+        .Available => {
+            if hov {
+                ui.draw_gui_border(vfs, r, ui.theme.button_hover, scale, 0.95f32, false, .None)
+            } else {
+                ui.draw_outline(r, bthick, ui_rgba(0.46f32, 0.86f32, 0.80f32, 0.88f32), .None)
+            }
+        }
+        .Locked => {
+            let lcol = if hov { ui_rgba(0.42f32, 0.50f32, 0.52f32, 0.80f32) } else { ui_rgba(0.20f32, 0.28f32, 0.30f32, 0.55f32) }
+            ui.draw_outline(r, 1.0f32, lcol, .None)
+        }
+    }
+
+    // Subtle top-left Roman tier indicator (`I`, `II`, `III`, ...)
+    let tier_tag = roman_tier(node.tier_num)
+    let tr = UiRect { x: r.x + 2.0f32 * scale, y: r.y + 1.0f32 * scale, w: 20.0f32 * scale, h: 14.0f32 * scale }
+    let tcol = match vis {
+        .Picked => pal.highlight
+        .Owned => pal.primary_bright
+        .Available => pal.text_primary
+        .Locked => pal.text_muted
+    }
+    ui.draw_styled_text_shadow(vfs, .Badge, tier_tag, tr, scale * 0.85f32, tcol, UI_ALIGN_LEFT | UI_ALIGN_TOP, false, .Some(r))
+
+    // Bottom status pill on Picked / Owned so state is legible at a glance
+    if vis == .Picked || vis == .Owned {
+        let ph = 14.0f32 * scale
+        let pr = UiRect { x: r.x + 2.0f32 * scale, y: r.y + r.h - ph - 2.0f32 * scale, w: r.w - 4.0f32 * scale, h: ph }
+        let pbg = if vis == .Picked { ui_rgba(0.88f32, 0.78f32, 0.34f32, 0.94f32) } else { ui_rgba(0.06f32, 0.42f32, 0.34f32, 0.92f32) }
+        let pfg = if vis == .Picked { ui_rgba(0.04f32, 0.05f32, 0.04f32, 1.0f32) } else { k2_white(1.0f32) }
+        let plbl = if vis == .Picked { "PICKED" } else { "OWNED" }
+        ui.draw_rect(pr, pbg, .Some(r))
+        ui.draw_styled_text(vfs, .Badge, plbl, pr, scale * 0.78f32, pfg, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(pr))
+    }
+
+    let clicked = hov && inp.left_pressed
+    let dclicked = hov && inp.left_dbl
+    if clicked {
+        ui.play_sfx(vfs, ui.theme.sfx_click)
+    }
+    (hov, clicked, dclicked)
+}
+
+/// Draw KlotOR's shared, mod-friendly Feats Flow Browser & Inspector across `browser_rect` (flow list)
+/// and `inspector_rect` (feat details, live `feat.2da` prerequisite checklist, and pick button).
+/// Returns `.Some(feat_id)` when the user confirms a new feat pick in `FeatBrowserMode.PickSingle`.
+pub fn draw_feat_browser(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    id_prefix: str,
+    mode: FeatBrowserMode,
+    tree: Vec<FeatTreeRow>,
+    picked_id: u32,
+    mut st: FeatBrowserState,
+    browser_rect: UiRect,
+    inspector_rect: UiRect,
+    scale: f32,
+) -> Option<u32> needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let pal = ui.theme.palette
+    let pick_result: Option<u32> = .None
+
+    // Count total owned & available feats for clear header readouts
+    let owned_total: u64 = 0u64
+    let avail_total: u64 = 0u64
+    for row in tree {
+        for n in row.tiers {
+            if n.owned { owned_total = owned_total + 1u64 }
+            if n.available { avail_total = avail_total + 1u64 }
+        }
+    }
+
+    let panel_title = match mode {
+        .PickSingle => "Select Bonus Feat"
+        .OwnedOnly => "Known Feats ($owned_total)"
+    }
+    let flow_in = ui.draw_panel(vfs, browser_rect, panel_title, true, scale)
+
+    // Top controls bar:
+    // - PickSingle: Pinned selection bar + Filter chips (All / Available / Owned) + Live search
+    // - OwnedOnly: Live search bar + count hint
+    let search_r = UiRect.zero()
+    let list_outer = flow_in
+    match mode {
+        .PickSingle => {
+            let (sel_bar, below_sel) = flow_in.split_top(30.0f32 * scale, 8.0f32 * scale)
+            let picked_name = find_feat_name_in_tree(tree, picked_id)
+            let sel_fill = if picked_name != "" { ui_rgba(0.20f32, 0.17f32, 0.05f32, 0.88f32) } else { pal.surface_card }
+            let sel_hov = sel_bar.contains(inp.mx, inp.my) && picked_id != 0xFFFF_FFFFu32
+            ui.draw_rect(sel_bar, sel_fill, .None)
+            ui.draw_outline(sel_bar, 1.0f32, if picked_name != "" { pal.highlight } else { pal.divider }, .None)
+            let sel_lbl = if picked_name != "" {
+                "Selected Bonus Feat:  $picked_name"
+            } else {
+                "Selected Bonus Feat:  None  (Double-click an available feat or click Select)"
+            }
+            ui.draw_styled_text(
+                vfs, .Small, sel_lbl, sel_bar.inset(10.0f32 * scale, 2.0f32 * scale), scale,
+                if picked_name != "" { pal.highlight } else { pal.text_muted },
+                UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(sel_bar),
+            )
+            if sel_hov && inp.left_pressed {
+                st.inspected_id = picked_id
+                st.desc_scroll = 0u64
+                ui.play_sfx(vfs, ui.theme.sfx_click)
+            }
+
+            let (ctrl_row, rest_r) = below_sel.split_top(34.0f32 * scale, 8.0f32 * scale)
+            let (tabs_r, sr_r) = ctrl_row.split_right(190.0f32 * scale, 8.0f32 * scale)
+            search_r = sr_r
+            list_outer = rest_r
+
+            let f_lbls: [str; 3] = ["All", "Available ($avail_total)", "Owned ($owned_total)"]
+            let f_done: [bool; 3] = [false, false, false]
+            let f_dis: [bool; 3] = [false, false, false]
+            let cur_fi = match st.filter {
+                .All => 0u64
+                .Available => 1u64
+                .Owned => 2u64
+            }
+            if ui.tab_bar(vfs, inp, "${id_prefix}_flt", tabs_r, f_lbls, f_done, f_dis, cur_fi, scale) is .Some(fi) {
+                st.filter = match fi {
+                    1u64 => .Available
+                    2u64 => .Owned
+                    _ => .All
+                }
+                st.scroll = 0u64
+            }
+        }
+        .OwnedOnly => {
+            let (ctrl_row, rest_r) = flow_in.split_top(34.0f32 * scale, 8.0f32 * scale)
+            let (hint_r, sr_r) = ctrl_row.split_right(230.0f32 * scale, 10.0f32 * scale)
+            ui.draw_styled_text(
+                vfs, .Small,
+                "Click any feat to inspect its effects & prerequisites",
+                hint_r, scale, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(hint_r),
+            )
+            search_r = sr_r
+            list_outer = rest_r
+        }
+    }
+
+    // Handle live search input focus & typing
+    let sr_resp = ui.text_input(vfs, inp, "${id_prefix}_srch", search_r, st.search, "Search feats...", st.search_focused, scale)
+    if sr_resp.clicked {
+        st.search_focused = true
+    } else if inp.left_pressed && !search_r.contains(inp.mx, inp.my) {
+        st.search_focused = false
+    }
+    if st.search_focused {
+        if inp.has_key(KL_KEY_BACKSPACE) {
+            let raw = std.bytes.of_str(st.search)
+            if raw.len() > 0u64 {
+                st.search = std.text.from_utf8_lossy(raw[0u64..(raw.len() - 1u64)])
+                st.scroll = 0u64
+            }
+        }
+        if inp.text != "" {
+            let raw = std.bytes.of_str(st.search)
+            if raw.len() < 32u64 {
+                st.search = "${st.search}${inp.text}"
+                st.scroll = 0u64
+            }
+        }
+    }
+
+    // Filter rows by active filter chip & search query
+    let search_low = ascii_lower(st.search)
+    let visible_indices = Vec.new<u64>()
+    for ri in 0u64..tree.len() {
+        let row = tree[ri]
+        if !row_matches_search(row, search_low) { continue }
+        let keep = match mode {
+            .OwnedOnly => row_has_owned(row)
+            .PickSingle => match st.filter {
+                .All => true
+                .Available => row_has_available(row) || row_has_id(row, picked_id)
+                .Owned => row_has_owned(row) || row_has_id(row, picked_id)
+            }
+        }
+        if keep {
+            visible_indices.push(ri)
+        }
+    }
+
+    // Sort visible rows:
+    // - PickSingle: Picked chain -> Recommended Available -> Available -> Owned -> Locked (preserving feat.2da order on ties)
+    // - OwnedOnly: Alphabetical by chain name for crisp reference lookup
+    let n_vis = visible_indices.len()
+    for i in 1u64..n_vis {
+        let cur_idx = visible_indices[i]
+        let cur_row = tree[cur_idx]
+        let cur_key: u64 = match mode {
+            .PickSingle => {
+                if row_has_id(cur_row, picked_id) {
+                    0u64
+                } else if row_has_available(cur_row) {
+                    let rec = row_best_avail_recom(cur_row)
+                    if rec < 999u64 { 1000u64 + rec } else { 3000u64 + cur_idx }
+                } else if row_has_owned(cur_row) {
+                    5000u64 + cur_idx
+                } else {
+                    8000u64 + cur_idx
+                }
+            }
+            .OwnedOnly => cur_idx
+        }
+        let j = i
+        while j > 0u64 {
+            let prev_idx = visible_indices[j - 1u64]
+            let prev_row = tree[prev_idx]
+            let swap = match mode {
+                .PickSingle => {
+                    let prev_key: u64 = if row_has_id(prev_row, picked_id) {
+                        0u64
+                    } else if row_has_available(prev_row) {
+                        let rec = row_best_avail_recom(prev_row)
+                        if rec < 999u64 { 1000u64 + rec } else { 3000u64 + prev_idx }
+                    } else if row_has_owned(prev_row) {
+                        5000u64 + prev_idx
+                    } else {
+                        8000u64 + prev_idx
+                    }
+                    cur_key < prev_key
+                }
+                .OwnedOnly => ascii_lower(cur_row.chain_name) < ascii_lower(prev_row.chain_name)
+            }
+            if !swap { break }
+            visible_indices[j] = prev_idx
+            j = j - 1u64
+        }
+        visible_indices[j] = cur_idx
+    }
+
+    // Ensure `st.inspected_id` always resolves to a valid feat when tree is non-empty
+    if st.inspected_id == 0xFFFF_FFFFu32 || find_feat_name_in_tree(tree, st.inspected_id) == "" {
+        if picked_id != 0xFFFF_FFFFu32 && find_feat_name_in_tree(tree, picked_id) != "" {
+            st.inspected_id = picked_id
+        } else if !visible_indices.is_empty() {
+            let r0 = tree[visible_indices[0]]
+            if !r0.tiers.is_empty() {
+                st.inspected_id = r0.tiers[0].id
+            }
+        }
+    }
+
+    // Scrollable labeled horizontal flow list
+    let sb_w = 8.0f32 * scale
+    let sb_gap = 6.0f32 * scale
+    let content_r = UiRect { x: list_outer.x, y: list_outer.y, w: list_outer.w - sb_w - sb_gap, h: list_outer.h }
+    let row_h = 70.0f32 * scale
+    let row_gap = 6.0f32 * scale
+    let step_h = row_h + row_gap
+    let vis_cap_i = std.f32.floor((content_r.h + row_gap) / step_h).to_i32()
+    let vis_cap: u64 = if vis_cap_i < 1i32 { 1u64 } else { vis_cap_i.to_u64() }
+
+    if list_outer.contains(inp.mx, inp.my) {
+        if inp.wheel < -0.1f32 && st.scroll + vis_cap < n_vis { st.scroll = st.scroll + 1u64 }
+        else if inp.wheel > 0.1f32 && st.scroll > 0u64 { st.scroll = st.scroll - 1u64 }
+    }
+    if n_vis <= vis_cap { st.scroll = 0u64 }
+    else if st.scroll > n_vis - vis_cap { st.scroll = n_vis - vis_cap }
+
+    let arrow_info = ui.load_tex_info(vfs, ui.theme.icon_arrow_feat)
+
+    if n_vis == 0u64 {
+        let empty_msg = if st.search != "" {
+            "No feats match '${st.search}'."
+        } else if mode == .OwnedOnly {
+            "This character does not currently possess any feats."
+        } else {
+            "No feats in this category."
+        }
+        ui.draw_styled_text(vfs, .Body, empty_msg, content_r, scale, pal.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, true, .Some(content_r))
+    } else {
+        for vi in 0u64..vis_cap {
+            let list_pos = st.scroll + vi
+            if list_pos >= n_vis { break }
+            let ri = visible_indices[list_pos]
+            let row = tree[ri]
+            let rr = UiRect { x: content_r.x, y: content_r.y + vi.to_f32() * step_h, w: content_r.w, h: row_h }
+
+            let has_pick = mode == .PickSingle && row_has_id(row, picked_id)
+            let has_insp = row_has_id(row, st.inspected_id)
+            let has_avail = row_has_available(row)
+            let has_own = row_has_owned(row)
+            let own_cnt = row_owned_count(row)
+            let total_tiers = row.tiers.len()
+
+            let row_bg = if has_pick {
+                ui_rgba(0.10f32, 0.09f32, 0.03f32, 0.84f32)
+            } else if has_insp {
+                pal.surface_hover
+            } else {
+                pal.surface_card
+            }
+            let row_bdr = if has_pick {
+                pal.highlight
+            } else if has_insp {
+                pal.primary_bright
+            } else {
+                pal.divider
+            }
+            ui.draw_rect(rr, row_bg, .Some(content_r))
+            ui.draw_outline(rr, 1.0f32, row_bdr, .Some(content_r))
+
+            let inner_rr = rr.inset(10.0f32 * scale, 5.0f32 * scale)
+            let (lbl_col, track_col) = inner_rr.columns2(0.42f32, 10.0f32 * scale)
+
+            // Left column: chain title + compact status subtitle
+            let (title_r, sub_r) = lbl_col.split_top(lbl_col.h * 0.56f32, 2.0f32 * scale)
+            let title_col = if has_pick {
+                pal.highlight
+            } else if has_avail {
+                pal.text_primary
+            } else if has_own {
+                pal.primary_bright
+            } else {
+                pal.text_muted
+            }
+            ui.draw_styled_text(vfs, .Label, row.chain_name, title_r, scale, title_col, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(title_r))
+
+            let (sub_txt, sub_col) = match mode {
+                .OwnedOnly => {
+                    let s_lbl = if total_tiers == 1u64 {
+                        "Tier ${roman_tier(row.tiers[0].tier_num)}  -  Owned"
+                    } else {
+                        "$total_tiers Tiers Owned"
+                    }
+                    (s_lbl, pal.primary_bright)
+                }
+                .PickSingle => {
+                    if has_pick {
+                        ("PICKED  ($own_cnt / $total_tiers owned)", pal.highlight)
+                    } else if has_avail {
+                        let rec = row_best_avail_recom(row)
+                        if rec < 999u64 {
+                            ("Recommended  -  Available", pal.primary_bright)
+                        } else if own_cnt > 0u64 {
+                            ("Available Upgrade  ($own_cnt / $total_tiers)", pal.primary_bright)
+                        } else {
+                            ("Available", pal.text_body)
+                        }
+                    } else if own_cnt == total_tiers {
+                        ("Mastered  ($own_cnt / $total_tiers owned)", pal.primary)
+                    } else if own_cnt > 0u64 {
+                        ("Owned  ($own_cnt / $total_tiers)  -  Next Locked", pal.text_muted)
+                    } else {
+                        ("Locked  -  Prerequisites Unmet", pal.text_muted)
+                    }
+                }
+            }
+            ui.draw_styled_text(vfs, .Badge, sub_txt, sub_r, scale, sub_col, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(sub_r))
+
+            // Clicking the left label area inspects the most relevant tier in this row
+            if lbl_col.contains(inp.mx, inp.my) && inp.left_pressed && !row.tiers.is_empty() {
+                let target_id = row.tiers[0].id
+                for n in row.tiers {
+                    if mode == .PickSingle && n.id == picked_id { target_id = n.id; break }
+                    if n.available { target_id = n.id; break }
+                }
+                st.inspected_id = target_id
+                st.desc_scroll = 0u64
+                ui.play_sfx(vfs, ui.theme.sfx_click)
+            }
+
+            // Right column: dynamic 1..N horizontal flow nodes + connector arrows
+            let max_node_h = inner_rr.h - 2.0f32 * scale
+            let pref_sz = if max_node_h < 56.0f32 * scale { max_node_h } else { 56.0f32 * scale }
+            let nt = row.tiers.len()
+            let arrow_gap = if nt <= 3u64 { 26.0f32 * scale } else { 14.0f32 * scale }
+            let total_needed = nt.to_f32() * pref_sz + (if nt > 1u64 { (nt - 1u64).to_f32() * arrow_gap } else { 0.0f32 })
+            let node_sz = if total_needed > track_col.w && nt > 0u64 {
+                let rem = track_col.w - (if nt > 1u64 { (nt - 1u64).to_f32() * arrow_gap } else { 0.0f32 })
+                let shrunk = rem / nt.to_f32()
+                if shrunk < 30.0f32 * scale { 30.0f32 * scale } else { shrunk }
+            } else {
+                pref_sz
+            }
+            let ny = track_col.y + (track_col.h - node_sz) * 0.5f32
+            let arrow_sz = if arrow_gap * 0.58f32 < 14.0f32 * scale { arrow_gap * 0.58f32 } else { 14.0f32 * scale }
+
+            for ti in 0u64..nt {
+                let node = row.tiers[ti]
+                let nx = track_col.x + ti.to_f32() * (node_sz + arrow_gap)
+                let nr = UiRect { x: nx, y: ny, w: node_sz, h: node_sz }
+
+                let vis = if mode == .PickSingle && node.id == picked_id {
+                    FeatNodeVisual.Picked
+                } else if node.owned {
+                    FeatNodeVisual.Owned
+                } else if node.available {
+                    FeatNodeVisual.Available
+                } else {
+                    FeatNodeVisual.Locked
+                }
+                let is_insp = node.id == st.inspected_id
+                let (nhov, nclick, ndclick) = draw_feat_node(
+                    mut ui, vfs, inp, "${id_prefix}_n_${node.id}", nr, node, vis, is_insp, scale,
+                )
+                if nhov {
+                    let tip_sub = match vis {
+                        .Picked => "Selected Bonus Feat"
+                        .Owned => "Owned"
+                        .Available => "Available - Double-click to select"
+                        .Locked => "Locked - Click to view prerequisites"
+                    }
+                    ui.push_tooltip(nr, node.name, tip_sub)
+                }
+                if nclick {
+                    if st.inspected_id != node.id {
+                        st.inspected_id = node.id
+                        st.desc_scroll = 0u64
+                    }
+                }
+                if ndclick && mode == .PickSingle && node.available && !node.owned {
+                    pick_result = .Some(node.id)
+                }
+
+                // Draw flow arrow between tier `ti` and `ti + 1`
+                if ti + 1u64 < nt {
+                    let ax = nx + node_sz + (arrow_gap - arrow_sz) * 0.5f32
+                    let ay = ny + (node_sz - arrow_sz) * 0.5f32
+                    let ar = UiRect { x: ax, y: ay, w: arrow_sz, h: arrow_sz }
+                    let atint = if node.owned || (mode == .PickSingle && node.id == picked_id) {
+                        pal.primary_bright
+                    } else if node.available {
+                        ui_rgba(0.65f32, 0.85f32, 0.82f32, 0.80f32)
+                    } else {
+                        ui_rgba(0.32f32, 0.40f32, 0.42f32, 0.48f32)
+                    }
+                    if arrow_info.tex_id != 0u32 {
+                        let aflags = if arrow_info.additive { 1u32 } else { 0u32 }
+                        ui.draw_tex(ar, arrow_info.tex_id, atint, aflags, .Some(content_r))
+                    } else {
+                        ui.draw_styled_text(vfs, .Badge, ">", ar, scale, atint, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(content_r))
+                    }
+                }
+            }
+        }
+    }
+
+    ui.draw_slim_scrollbar(
+        UiRect { x: list_outer.x + list_outer.w - sb_w, y: list_outer.y, w: sb_w, h: list_outer.h },
+        st.scroll,
+        n_vis,
+        vis_cap,
+        scale,
+    )
+
+    // Right-hand Feat Inspector (full name, icon, status pill, live `feat.2da` prerequisite checklist, description, Select button)
+    let insp_ri: u64 = 0xFFFF_FFFFu64
+    let insp_ti: u64 = 0xFFFF_FFFFu64
+    for ri in 0u64..tree.len() {
+        let tiers = tree[ri].tiers
+        for ti in 0u64..tiers.len() {
+            if tiers[ti].id == st.inspected_id {
+                insp_ri = ri
+                insp_ti = ti
+                break
+            }
+        }
+        if insp_ri != 0xFFFF_FFFFu64 { break }
+    }
+
+    if insp_ri < tree.len() && insp_ti < tree[insp_ri].tiers.len() {
+        let node = tree[insp_ri].tiers[insp_ti]
+        let insp_in = ui.draw_panel(vfs, inspector_rect, node.name, true, scale)
+        let (hdr_r, body_r) = insp_in.split_top(62.0f32 * scale, 10.0f32 * scale)
+        let (ic_box, meta_r) = hdr_r.split_left(58.0f32 * scale, 12.0f32 * scale)
+        let vis = if mode == .PickSingle && node.id == picked_id {
+            FeatNodeVisual.Picked
+        } else if node.owned {
+            FeatNodeVisual.Owned
+        } else if node.available {
+            FeatNodeVisual.Available
+        } else {
+            FeatNodeVisual.Locked
+        }
+        let _ign = draw_feat_node(mut ui, vfs, inactive_input_frame(inp), "${id_prefix}_insp_ic", ic_box, node, vis, false, scale)
+
+        let (st_line, tier_line) = meta_r.split_top(26.0f32 * scale, 4.0f32 * scale)
+        let (st_txt, st_col) = match vis {
+            .Picked => ("Selected Bonus Feat", pal.highlight)
+            .Owned => ("Owned Feat", pal.primary_bright)
+            .Available => ("Available to Select", pal.primary_bright)
+            .Locked => ("Locked (Prerequisites Unmet)", pal.delta_neg)
+        }
+        ui.draw_styled_text(vfs, .Label, st_txt, st_line, scale, st_col, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(st_line))
+        let rec_tag = if mode == .PickSingle && node.available && node.recom < 999u64 { "   -   Class Recommended" } else { "" }
+        ui.draw_styled_text(vfs, .Small, "Tier ${roman_tier(node.tier_num)}$rec_tag", tier_line, scale, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(tier_line))
+
+        // Scrollable description + live prerequisite checklist & Select button in PickSingle mode
+        let dtxt = if node.description != "" { node.description.clone() } else { "No description available." }
+        match mode {
+            .PickSingle => {
+                // Live prerequisite checklist card (derived straight from `feat.2da`, supporting modded rules)
+                let prereq_cnt = if node.prereqs.is_empty() { 1u64 } else { node.prereqs.len() }
+                let shown_pr = if prereq_cnt > 4u64 { 4u64 } else { prereq_cnt }
+                let prereq_h = (56.0f32 + shown_pr.to_f32() * 22.0f32) * scale
+                let (prereq_r, after_pr) = body_r.split_top(prereq_h, 10.0f32 * scale)
+                let pr_in = ui.draw_panel(vfs, prereq_r, "Prerequisites", false, scale)
+                if node.prereqs.is_empty() {
+                    ui.draw_styled_text(vfs, .Small, "[OK]  None", pr_in, scale, pal.primary_bright, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(pr_in))
+                } else {
+                    let pr_rh = 21.0f32 * scale
+                    for pi in 0u64..shown_pr {
+                        let pr = node.prereqs[pi]
+                        let pr_row = UiRect { x: pr_in.x, y: pr_in.y + pi.to_f32() * pr_rh, w: pr_in.w, h: pr_rh }
+                        let mark = if pr.met { "[OK]" } else { "[X] " }
+                        let pcol = if pr.met { pal.primary_bright } else { pal.delta_neg }
+                        ui.draw_styled_text(vfs, .Small, "$mark  ${pr.label}", pr_row, scale, pcol, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(pr_row))
+                    }
+                }
+
+                let (desc_r, btn_r) = after_pr.split_bottom(40.0f32 * scale, 10.0f32 * scale)
+                ui.text_box(vfs, inp, desc_r, dtxt, mut st.desc_scroll, scale)
+
+                let can_pick = node.available && !node.owned && node.id != picked_id
+                let btn_lbl = if node.id == picked_id {
+                    "Selected Bonus Feat"
+                } else if node.owned {
+                    "Already Owned"
+                } else if node.available {
+                    "Select Feat"
+                } else {
+                    "Prerequisites Unmet"
+                }
+                let btn_hk = if can_pick { "Space" } else { "" }
+                let bresp = ui.button(
+                    vfs, inp, "${id_prefix}_pick", btn_r, btn_lbl,
+                    UiButtonOpts { selected: node.id == picked_id, disabled: !can_pick, primary: can_pick, icon: "", hotkey: btn_hk },
+                    scale,
+                )
+                if can_pick && (bresp.clicked || (!st.search_focused && inp.has_key(KL_KEY_SPACE))) {
+                    if !bresp.clicked {
+                        ui.play_sfx(vfs, ui.theme.sfx_click)
+                    }
+                    pick_result = .Some(node.id)
+                }
+            }
+            .OwnedOnly => {
+                ui.text_box(vfs, inp, body_r, dtxt, mut st.desc_scroll, scale)
+            }
+        }
+    } else {
+        let empty_in = ui.draw_panel(vfs, inspector_rect, "Feat Inspector", true, scale)
+        ui.draw_styled_text(vfs, .Body, "Select a feat to inspect its description and prerequisites.", empty_in, scale, pal.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, true, .Some(empty_in))
+    }
+
+    pick_result
+}

@@ -1,0 +1,1063 @@
+namespace klotor
+
+/// Normalized RGBA color (`0.0..1.0`) for 2D UI rendering.
+@derive(Copy, Show)
+pub struct UiRgba {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+pub fn ui_rgba(r: f32, g: f32, b: f32, a: f32) -> UiRgba {
+    UiRgba { r, g, b, a }
+}
+
+/// Canonical KotOR 2 palette helpers (matching native `.gui` `BORDER`/`HILIGHT`/`TEXT` colors).
+pub fn k2_teal(a: f32) -> UiRgba { ui_rgba(0.102f32, 0.698f32, 0.549f32, a) }
+pub fn k2_teal_bright(a: f32) -> UiRgba { ui_rgba(0.32f32, 0.92f32, 0.76f32, a) }
+pub fn k2_gold(a: f32) -> UiRgba { ui_rgba(0.92f32, 0.90f32, 0.68f32, a) }
+pub fn k2_panel_bg(a: f32) -> UiRgba { ui_rgba(0.02f32, 0.06f32, 0.06f32, a) }
+pub fn k2_text_main(a: f32) -> UiRgba { ui_rgba(0.102f32, 0.698f32, 0.549f32, a) }
+pub fn k2_text_muted(a: f32) -> UiRgba { ui_rgba(0.35f32, 0.56f32, 0.50f32, a) }
+pub fn k2_hp_red(a: f32) -> UiRgba { ui_rgba(0.95f32, 0.14f32, 0.14f32, a) }
+pub fn k2_white(a: f32) -> UiRgba { ui_rgba(1.0f32, 1.0f32, 1.0f32, a) }
+
+/// GPU-uploaded KotOR 2 `.tpc` bitmap font atlas paired with parsed TXI glyph metrics.
+pub struct LoadedBitmapFont {
+    pub tex_id: u32
+    pub metrics: BitmapFontMetrics
+}
+
+/// Text alignment bitmask helpers matching Odyssey `.gui` `TEXT.ALIGNMENT` conventions.
+pub const UI_ALIGN_LEFT: i32 = 1i32
+pub const UI_ALIGN_HCENTER: i32 = 2i32
+pub const UI_ALIGN_RIGHT: i32 = 4i32
+pub const UI_ALIGN_TOP: i32 = 8i32
+pub const UI_ALIGN_VCENTER: i32 = 16i32
+pub const UI_ALIGN_BOTTOM: i32 = 32i32
+
+/// Semantic text hierarchy for KlotOR's Native-Styled Modern UI (rasterized via `stb_truetype`
+/// Chakra Petch SIL-OFL at exact physical pixel heights, with `.tpc` TXI bitmap fallback).
+@derive(Copy, Eq, Show)
+pub enum UiTextStyle {
+    Heading
+    Title
+    Body
+    Label
+    Small
+    StatNum
+    Badge
+}
+
+/// Metrics for one Latin-1 glyph baked by `kl_gpu_rasterize_ttf_atlas`.
+@derive(Copy, Show)
+pub struct TtfGlyph {
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+    pub xoff: f32
+    pub yoff: f32
+    pub w: f32
+    pub h: f32
+    pub xadvance: f32
+}
+
+/// GPU-uploaded rasterized TTF atlas for one `(bold, pixel_height)` pair.
+pub struct LoadedTtfFont {
+    pub tex_id: u32
+    pub px_height: f32
+    pub ascent: f32
+    pub descent: f32
+    pub line_height: f32
+    pub glyphs: Vec<TtfGlyph>
+}
+
+/// Deferred hover tooltip rendered at end of frame clamped inside the viewport.
+pub struct UiTooltip {
+    pub anchor: UiRect
+    pub title: str
+    pub body: str
+}
+
+/// Cached UI texture handle paired with its TXI `blending additive` flag.
+@derive(Copy, Show)
+pub struct CachedUiTex {
+    pub tex_id: u32
+    pub additive: bool
+}
+
+/// Batched 2D UI & typography renderer backed by `GpuHostSys.ui_push_quads`.
+pub struct UiRenderer {
+    pub white_tex: u32
+    pub theme: UiTheme
+    pub theme_loaded: bool
+    pub tex_cache: Map<str, CachedUiTex>
+    pub font_cache: Map<str, LoadedBitmapFont>
+    pub ttf_regular: Vec<u8>
+    pub ttf_bold: Vec<u8>
+    pub ttf_loaded_files: bool
+    pub ttf_cache: Map<str, LoadedTtfFont>
+    pub audio_cache: Map<str, u32>
+    pub pulse_time: f32
+    pub headless: bool
+    pub prev_hover_id: str
+    pub curr_hover_id: str
+    pub pending_tooltip: Option<UiTooltip>
+    pub quad_buf: Vec<f32>
+}
+
+pub fn UiRenderer.new(white_tex: u32, headless: bool) -> UiRenderer {
+    UiRenderer {
+        white_tex,
+        theme: UiTheme.default_for_profile(.Kotor2),
+        theme_loaded: false,
+        tex_cache: Map.new<str, CachedUiTex>(),
+        font_cache: Map.new<str, LoadedBitmapFont>(),
+        ttf_regular: Vec.new<u8>(),
+        ttf_bold: Vec.new<u8>(),
+        ttf_loaded_files: false,
+        ttf_cache: Map.new<str, LoadedTtfFont>(),
+        audio_cache: Map.new<str, u32>(),
+        pulse_time: 0.0f32,
+        headless,
+        prev_hover_id: "",
+        curr_hover_id: "",
+        pending_tooltip: .None,
+        quad_buf: Vec.with_capacity<f32>(2048u64),
+    }
+}
+
+/// Extract & cache the live `UiTheme` from the active VFS (KotOR 2 teal/gold or KotOR 1 blue/gold + `override/`).
+pub fn UiRenderer.load_theme(mut ui: UiRenderer, vfs: Vfs) needs { std.sys.Fs } {
+    ui.theme = UiTheme.extract(vfs)
+    ui.theme_loaded = true
+}
+
+/// Reset per-frame hover tracking and tooltip queue at the start of a UI frame.
+pub fn UiRenderer.begin_frame(mut ui: UiRenderer) {
+    ui.prev_hover_id = ui.curr_hover_id.clone()
+    ui.curr_hover_id = ""
+    ui.pending_tooltip = .None
+}
+
+/// Record a hovered widget ID and trigger `theme.sfx_hover` cleanly once on hover-enter.
+pub fn UiRenderer.note_hover(mut ui: UiRenderer, vfs: Vfs, id: str) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if id == "" {
+        return
+    }
+    ui.curr_hover_id = id.clone()
+    if ui.prev_hover_id != id {
+        ui.play_sfx(vfs, ui.theme.sfx_hover)
+    }
+}
+
+/// Enqueue a deferred hover tooltip drawn on top of all panels at frame end.
+pub fn UiRenderer.push_tooltip(mut ui: UiRenderer, anchor: UiRect, title: str, body: str) {
+    ui.pending_tooltip = .Some(UiTooltip {
+        anchor,
+        title: title.clone(),
+        body: body.clone(),
+    })
+}
+
+/// Advance UI animation clock (used for pulsing borders/selection highlights).
+pub fn UiRenderer.tick(mut ui: UiRenderer, dt: f32) {
+    ui.pulse_time = ui.pulse_time + dt
+}
+
+/// Flip RGBA8 pixels vertically so bottom-up Odyssey `.tpc` textures match top-down 2D UI coordinates.
+priv fn flip_rgba_vertical(w: u32, h: u32, src: [u8]) -> Vec<u8> {
+    let row_bytes = w.to_u64() * 4u64
+    let total = row_bytes * h.to_u64()
+    if total == 0u64 || src.len() < total {
+        return []
+    }
+    let out = std.bytes.Bytes.zeroed(total)
+    let dst = out.slice_mut(0u64, total)
+    let hh = h.to_u64()
+    for y in 0u64..hh {
+        let src_row = (hh - 1u64 - y) * row_bytes
+        let dst_row = y * row_bytes
+        for x in 0u64..row_bytes {
+            dst[dst_row + x] = src[src_row + x]
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Load & cache a UI texture (`.tga` override + optional `.txi` first, then `.tpc`), preserving TXI `blending additive`.
+pub fn UiRenderer.load_tex_info(mut ui: UiRenderer, vfs: Vfs, name: str) -> CachedUiTex needs {
+    std.sys.Fs,
+    GpuHostSys,
+} {
+    let key = file_stem_lower(name)
+    if key == "" || key == "null" {
+        return CachedUiTex { tex_id: 0u32, additive: false }
+    }
+    if ui.tex_cache.get_view(key) is .Some(info) {
+        return info.to_owned()
+    }
+    let tga_opt: Option<Vec<u8>> = try {
+        vfs.read_resource("${key}.tga")?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let from_tpc = false
+    let decoded: Option<DecodedTexture> = if tga_opt is .Some(b) {
+        try { Option.Some(parse_tga(b)?) } catch {
+            FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+        }
+    } else {
+        let tpc_opt: Option<Vec<u8>> = try {
+            vfs.read_resource("${key}.tpc")?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if tpc_opt is .Some(b) {
+            from_tpc = true
+            try { Option.Some(parse_tpc(b)?) } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+        } else {
+            Option.None
+        }
+    }
+
+    let info = if decoded is .Some(tex) {
+        let add_flag = tex.blending_additive
+        if !from_tpc && !add_flag {
+            let txi_opt: Option<Vec<u8>> = try {
+                vfs.read_resource("${key}.txi")?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            if txi_opt is .Some(tb) {
+                let ts = ascii_lower(std.text.from_utf8_lossy(tb))
+                if ts.contains("blending additive") {
+                    add_flag = true
+                }
+            }
+        }
+        let tid = if from_tpc {
+            let flipped = flip_rgba_vertical(tex.width, tex.height, tex.rgba.view_of())
+            GpuHostSys.upload_texture_rgba8(tex.width, tex.height, flipped.view_of())
+        } else {
+            GpuHostSys.upload_texture_rgba8(tex.width, tex.height, tex.rgba.view_of())
+        }
+        CachedUiTex { tex_id: tid, additive: add_flag }
+    } else {
+        CachedUiTex { tex_id: 0u32, additive: false }
+    }
+    ui.tex_cache.insert(move key, info)
+    info
+}
+
+/// Load & cache a UI texture (`.tga` override first, then `.tpc` from `swpc_tex_gui.erf` / `tpa`), returning `0` if absent.
+pub fn UiRenderer.load_tex(mut ui: UiRenderer, vfs: Vfs, name: str) -> u32 needs {
+    std.sys.Fs,
+    GpuHostSys,
+} {
+    ui.load_tex_info(vfs, name).tex_id
+}
+
+/// Load & cache a bundled local 24/32-bit `.tga` asset from disk (e.g. `assets/klotor_logo.tga`), returning `0` if absent.
+pub fn UiRenderer.load_local_tga(mut ui: UiRenderer, rel_path: str) -> u32 needs {
+    std.sys.Fs,
+    GpuHostSys,
+} {
+    let key = "__local:${rel_path}"
+    if ui.tex_cache.get_view(key) is .Some(info) {
+        return info.tex_id
+    }
+    let raw_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(rel_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let tex_id: u32 = if raw_opt is .Some(bytes) {
+        let dec: Option<DecodedTexture> = try {
+            Option.Some(parse_tga(bytes)?)
+        } catch {
+            FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+        }
+        if dec is .Some(tex) {
+            GpuHostSys.upload_texture_rgba8(tex.width, tex.height, tex.rgba.view_of())
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    ui.tex_cache.insert(move key, CachedUiTex { tex_id, additive: false })
+    tex_id
+}
+
+/// Load & cache a KotOR 2 native bitmap font atlas (`.tga` + `.txi` override first, then `.tpc` + embedded TXI).
+pub fn UiRenderer.ensure_font(mut ui: UiRenderer, vfs: Vfs, font_name: str) -> str needs {
+    std.sys.Fs,
+    GpuHostSys,
+} {
+    let primary = file_stem_lower(font_name)
+    let candidates: [str; 4] = [
+        if primary != "" { primary } else { "dialogfont16x16" },
+        "dialogfont16x16",
+        "fnt_d16x16",
+        "fnt_d16x16b",
+    ]
+    for cand in candidates {
+        if ui.font_cache.get_view(cand).is_some() {
+            return cand.clone()
+        }
+        // Check `.tga` + `.txi` override pair first (used by HD font mods in `override/`).
+        let tga_opt: Option<Vec<u8>> = try {
+            vfs.read_resource("${cand}.tga")?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if tga_opt is .Some(tga_bytes) {
+            let txi_opt: Option<Vec<u8>> = try {
+                vfs.read_resource("${cand}.txi")?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            if txi_opt is .Some(txi_bytes) {
+                let dec_tga: Option<DecodedTexture> = try {
+                    Option.Some(parse_tga(tga_bytes)?)
+                } catch {
+                    FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+                }
+                if dec_tga is .Some(tex) {
+                    let txi_str = std.text.from_utf8_lossy(txi_bytes)
+                    let m_opt: Option<BitmapFontMetrics> = try {
+                        Option.Some(parse_txi_font(txi_str, tex.width, tex.height)?)
+                    } catch {
+                        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+                    }
+                    if m_opt is .Some(metrics) {
+                        let tid = GpuHostSys.upload_texture_rgba8(tex.width, tex.height, tex.rgba.view_of())
+                        if tid != 0u32 {
+                            ui.font_cache.insert(cand.clone(), LoadedBitmapFont { tex_id: tid, metrics })
+                            return cand.clone()
+                        }
+                    }
+                }
+            }
+        }
+
+        let tpc_opt: Option<Vec<u8>> = try {
+            vfs.read_resource("${cand}.tpc")?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        let .Some(bytes) = tpc_opt else { continue }
+        let dec: Option<DecodedTexture> = try {
+            Option.Some(parse_tpc(bytes)?)
+        } catch {
+            FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+        }
+        let .Some(tex) = dec else { continue }
+        let metrics_opt: Option<BitmapFontMetrics> = try {
+            Option.Some(parse_txi_font(tex.txi_text, tex.width, tex.height)?)
+        } catch {
+            FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+        }
+        let .Some(metrics) = metrics_opt else { continue }
+        let flipped = flip_rgba_vertical(tex.width, tex.height, tex.rgba.view_of())
+        let tid = GpuHostSys.upload_texture_rgba8(tex.width, tex.height, flipped.view_of())
+        if tid != 0u32 {
+            ui.font_cache.insert(cand.clone(), LoadedBitmapFont { tex_id: tid, metrics })
+            return cand.clone()
+        }
+    }
+    ""
+}
+
+/// Play a short 2D KotOR 2 GUI sound effect (`gui_actuse`, `gui_scroll`, `gui_click`, `gui_denied`).
+pub fn UiRenderer.play_sfx(mut ui: UiRenderer, vfs: Vfs, stem: str) needs {
+    std.sys.Fs,
+    AudioHostSys,
+    KlLog,
+} {
+    if ui.headless || stem == "" {
+        return
+    }
+    let bid: u32 = try {
+        load_or_cache_audio(vfs, stem, false, mut ui.audio_cache)?
+    } catch {
+        std.sys.IoError { .. } => 0u32
+    }
+    if bid != 0u32 {
+        let _src = AudioHostSys.play_2d(bid, 0.55f32, 0u32)
+    }
+}
+
+priv fn push_quad_verts(
+    mut buf: Vec<f32>,
+    x0: f32, y0: f32, x1: f32, y1: f32,
+    u0: f32, v0: f32, u1: f32, v1: f32,
+    c: UiRgba,
+) {
+    buf.push(x0); buf.push(y0); buf.push(u0); buf.push(v0); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x1); buf.push(y0); buf.push(u1); buf.push(v0); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x1); buf.push(y1); buf.push(u1); buf.push(v1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x0); buf.push(y0); buf.push(u0); buf.push(v0); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x1); buf.push(y1); buf.push(u1); buf.push(v1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x0); buf.push(y1); buf.push(u0); buf.push(v1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+}
+
+priv fn push_quad_verts_uv4(
+    mut buf: Vec<f32>,
+    x0: f32, y0: f32, x1: f32, y1: f32,
+    tl: (f32, f32), tr: (f32, f32), br: (f32, f32), bl: (f32, f32),
+    c: UiRgba,
+) {
+    buf.push(x0); buf.push(y0); buf.push(tl.0); buf.push(tl.1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x1); buf.push(y0); buf.push(tr.0); buf.push(tr.1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x1); buf.push(y1); buf.push(br.0); buf.push(br.1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x0); buf.push(y0); buf.push(tl.0); buf.push(tl.1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x1); buf.push(y1); buf.push(br.0); buf.push(br.1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+    buf.push(x0); buf.push(y1); buf.push(bl.0); buf.push(bl.1); buf.push(c.r); buf.push(c.g); buf.push(c.b); buf.push(c.a)
+}
+
+priv fn submit_quads(buf: Vec<f32>, tex_id: u32, flags: u32, clip: Option<UiRect>) needs { GpuHostSys } {
+    let qcnt = (buf.len() / 48u64).to_u32()
+    if qcnt == 0u32 || tex_id == 0u32 {
+        return
+    }
+    let (cx, cy, cw, ch) = if clip is .Some(r) {
+        let x0 = std.f32.floor(r.x).to_i32()
+        let y0 = std.f32.floor(r.y).to_i32()
+        let x1 = std.f32.ceil(r.x + r.w).to_i32()
+        let y1 = std.f32.ceil(r.y + r.h).to_i32()
+        let w = if x1 > x0 { x1 - x0 } else { 1i32 }
+        let h = if y1 > y0 { y1 - y0 } else { 1i32 }
+        (x0, y0, w, h)
+    } else {
+        (0i32, 0i32, 0i32, 0i32)
+    }
+    GpuHostSys.ui_push_quads(buf.view_of(), qcnt, tex_id, flags, cx, cy, cw, ch)
+}
+
+/// Draw a solid colored rectangle.
+pub fn UiRenderer.draw_rect(mut ui: UiRenderer, r: UiRect, color: UiRgba, clip: Option<UiRect>) needs { GpuHostSys } {
+    if r.w <= 0.0f32 || r.h <= 0.0f32 || color.a <= 0.001f32 {
+        return
+    }
+    ui.quad_buf.clear()
+    push_quad_verts(mut ui.quad_buf, r.x, r.y, r.x + r.w, r.y + r.h, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color)
+    submit_quads(ui.quad_buf, ui.white_tex, 0u32, clip)
+}
+
+/// Draw a 1-quad textured rectangle with tint and optional additive/repeat flags (`bit0=add`, `bit1=repeat`).
+pub fn UiRenderer.draw_tex(
+    mut ui: UiRenderer,
+    r: UiRect,
+    tex_id: u32,
+    color: UiRgba,
+    flags: u32,
+    clip: Option<UiRect>,
+) needs { GpuHostSys } {
+    if r.w <= 0.0f32 || r.h <= 0.0f32 || tex_id == 0u32 || color.a <= 0.001f32 {
+        return
+    }
+    ui.quad_buf.clear()
+    push_quad_verts(mut ui.quad_buf, r.x, r.y, r.x + r.w, r.y + r.h, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color)
+    submit_quads(ui.quad_buf, tex_id, flags, clip)
+}
+
+/// Draw a 1-quad textured rectangle with explicit UV coordinates (for partial progress bars or flipped arrows).
+pub fn UiRenderer.draw_tex_uv(
+    mut ui: UiRenderer,
+    r: UiRect,
+    tex_id: u32,
+    u0: f32, v0: f32, u1: f32, v1: f32,
+    color: UiRgba,
+    flags: u32,
+    clip: Option<UiRect>,
+) needs { GpuHostSys } {
+    if r.w <= 0.0f32 || r.h <= 0.0f32 || tex_id == 0u32 || color.a <= 0.001f32 {
+        return
+    }
+    ui.quad_buf.clear()
+    push_quad_verts(mut ui.quad_buf, r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, color)
+    submit_quads(ui.quad_buf, tex_id, flags, clip)
+}
+
+/// Draw a 1-quad textured rectangle rotated clockwise by `angle_rad` around its center (for minimap/map arrows).
+pub fn UiRenderer.draw_tex_rotated(
+    mut ui: UiRenderer,
+    r: UiRect,
+    tex_id: u32,
+    angle_rad: f32,
+    color: UiRgba,
+    flags: u32,
+    clip: Option<UiRect>,
+) needs { GpuHostSys } {
+    if r.w <= 0.0f32 || r.h <= 0.0f32 || tex_id == 0u32 || color.a <= 0.001f32 {
+        return
+    }
+    let cx = r.x + r.w * 0.5f32
+    let cy = r.y + r.h * 0.5f32
+    let hw = r.w * 0.5f32
+    let hh = r.h * 0.5f32
+    let ca = std.f64.cos(angle_rad.to_f64()).to_f32()
+    let sa = std.f64.sin(angle_rad.to_f64()).to_f32()
+
+    let tlx = cx + (-hw * ca - (-hh) * sa); let tly = cy + (-hw * sa + (-hh) * ca)
+    let trx = cx + (hw * ca - (-hh) * sa);  let try_ = cy + (hw * sa + (-hh) * ca)
+    let brx = cx + (hw * ca - hh * sa);     let bry = cy + (hw * sa + hh * ca)
+    let blx = cx + (-hw * ca - hh * sa);    let bly = cy + (-hw * sa + hh * ca)
+
+    ui.quad_buf.clear()
+    ui.quad_buf.push(tlx); ui.quad_buf.push(tly); ui.quad_buf.push(0.0f32); ui.quad_buf.push(0.0f32); ui.quad_buf.push(color.r); ui.quad_buf.push(color.g); ui.quad_buf.push(color.b); ui.quad_buf.push(color.a)
+    ui.quad_buf.push(trx); ui.quad_buf.push(try_); ui.quad_buf.push(1.0f32); ui.quad_buf.push(0.0f32); ui.quad_buf.push(color.r); ui.quad_buf.push(color.g); ui.quad_buf.push(color.b); ui.quad_buf.push(color.a)
+    ui.quad_buf.push(brx); ui.quad_buf.push(bry); ui.quad_buf.push(1.0f32); ui.quad_buf.push(1.0f32); ui.quad_buf.push(color.r); ui.quad_buf.push(color.g); ui.quad_buf.push(color.b); ui.quad_buf.push(color.a)
+    ui.quad_buf.push(tlx); ui.quad_buf.push(tly); ui.quad_buf.push(0.0f32); ui.quad_buf.push(0.0f32); ui.quad_buf.push(color.r); ui.quad_buf.push(color.g); ui.quad_buf.push(color.b); ui.quad_buf.push(color.a)
+    ui.quad_buf.push(brx); ui.quad_buf.push(bry); ui.quad_buf.push(1.0f32); ui.quad_buf.push(1.0f32); ui.quad_buf.push(color.r); ui.quad_buf.push(color.g); ui.quad_buf.push(color.b); ui.quad_buf.push(color.a)
+    ui.quad_buf.push(blx); ui.quad_buf.push(bly); ui.quad_buf.push(0.0f32); ui.quad_buf.push(1.0f32); ui.quad_buf.push(color.r); ui.quad_buf.push(color.g); ui.quad_buf.push(color.b); ui.quad_buf.push(color.a)
+    submit_quads(ui.quad_buf, tex_id, flags, clip)
+}
+
+/// Draw a crisp rectangle border outline of pixel thickness `t`.
+pub fn UiRenderer.draw_outline(mut ui: UiRenderer, r: UiRect, t: f32, color: UiRgba, clip: Option<UiRect>) needs { GpuHostSys } {
+    if r.w <= 0.0f32 || r.h <= 0.0f32 || t <= 0.0f32 || color.a <= 0.001f32 {
+        return
+    }
+    let th = if t < 1.0f32 { 1.0f32 } else { t }
+    ui.quad_buf.clear()
+    push_quad_verts(mut ui.quad_buf, r.x, r.y, r.x + r.w, r.y + th, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color)
+    push_quad_verts(mut ui.quad_buf, r.x, r.y + r.h - th, r.x + r.w, r.y + r.h, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color)
+    push_quad_verts(mut ui.quad_buf, r.x, r.y + th, r.x + th, r.y + r.h - th, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color)
+    push_quad_verts(mut ui.quad_buf, r.x + r.w - th, r.y + th, r.x + r.w, r.y + r.h - th, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color)
+    submit_quads(ui.quad_buf, ui.white_tex, 0u32, clip)
+}
+
+/// Render an Odyssey 9-slice `GuiBorder` (`FILL`, 4 mirrored `CORNER` tiles, 4 outward-oriented `EDGE` strips).
+/// Matches KotOR 2's top-left `uibit_brdr_16wc`/`16wct` and top-edge `uibit_brdr_16we`/`16wet` texture layouts.
+pub fn UiRenderer.draw_gui_border(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    rect: UiRect,
+    border: GuiBorder,
+    scale: f32,
+    alpha: f32,
+    flip_v: bool,
+    clip: Option<UiRect>,
+) needs { std.sys.Fs, GpuHostSys } {
+    if rect.w <= 0.5f32 || rect.h <= 0.5f32 || alpha <= 0.001f32 {
+        return
+    }
+    let pulse = if border.pulsing {
+        0.74f32 + 0.26f32 * std.f64.sin(ui.pulse_time.to_f64() * 4.5).to_f32()
+    } else {
+        1.0f32
+    }
+    let tint = ui_rgba(border.color.r, border.color.g, border.color.b, alpha * pulse)
+    let has_frame = border.corner != "" || border.edge != ""
+    // Snap outer border rect to exact integer physical pixels so 9-slice edge strokes never fall between pixel centers.
+    let rx0 = std.f32.floor(rect.x + 0.5f32)
+    let ry0 = std.f32.floor(rect.y + 0.5f32)
+    let rx1 = std.f32.floor(rect.x + rect.w + 0.5f32)
+    let ry1 = std.f32.floor(rect.y + rect.h + 0.5f32)
+    let rw = rx1 - rx0
+    let rh = ry1 - ry0
+    if rw <= 0.5f32 || rh <= 0.5f32 {
+        return
+    }
+    let raw_dim = if border.dimension > 0i32 {
+        border.dimension.to_f32() * scale
+    } else if has_frame {
+        12.0f32 * scale
+    } else {
+        0.0f32
+    }
+    // `uibit_brdr_16w*` textures have a 4/32-texel outer stroke; keeping `cd >= 12px` guarantees >= 1.5px stroke width
+    // so none of the four edges ever drop out from sub-pixel aliasing on 720p/1080p displays.
+    let min_cd = if has_frame && border.dimension >= 6i32 { 12.0f32 } else { 0.0f32 }
+    let dim = if raw_dim < min_cd { min_cd } else { raw_dim }
+    let max_d = if rw * 0.5f32 < rh * 0.5f32 { rw * 0.5f32 } else { rh * 0.5f32 }
+    let cd_raw = if dim > max_d { max_d } else { dim }
+    let cd = std.f32.floor(cd_raw + 0.5f32)
+
+    if border.fill != "" {
+        let finfo = ui.load_tex_info(vfs, border.fill)
+        if finfo.tex_id != 0u32 {
+            let fflags = if finfo.additive { 1u32 } else { 0u32 }
+            if has_frame {
+                // Draw interior fill strictly inside the 9-slice border frame so corners & translucent edges never double-blend.
+                let inner = UiRect { x: rx0 + cd, y: ry0 + cd, w: rw - cd * 2.0f32, h: rh - cd * 2.0f32 }
+                if inner.w > 0.5f32 && inner.h > 0.5f32 {
+                    ui.draw_tex(inner, finfo.tex_id, tint, fflags, clip)
+                }
+            } else {
+                let v0 = if flip_v { 1.0f32 } else { 0.0f32 }
+                let v1 = if flip_v { 0.0f32 } else { 1.0f32 }
+                ui.draw_tex_uv(UiRect { x: rx0, y: ry0, w: rw, h: rh }, finfo.tex_id, 0.0f32, v0, 1.0f32, v1, tint, fflags, clip)
+            }
+        }
+    }
+
+    if border.corner != "" && cd > 0.5f32 {
+        let cinfo = ui.load_tex_info(vfs, border.corner)
+        if cinfo.tex_id != 0u32 {
+            let cflags = if cinfo.additive { 1u32 } else { 0u32 }
+            ui.quad_buf.clear()
+            // Top-left (native orientation of `uibit_brdr_16wc` / `16wct` / `16bct`)
+            push_quad_verts_uv4(mut ui.quad_buf, rx0, ry0, rx0 + cd, ry0 + cd,
+                (0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32), tint)
+            // Top-right (mirror X)
+            push_quad_verts_uv4(mut ui.quad_buf, rx1 - cd, ry0, rx1, ry0 + cd,
+                (1.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32), tint)
+            // Bottom-left (mirror Y)
+            push_quad_verts_uv4(mut ui.quad_buf, rx0, ry1 - cd, rx0 + cd, ry1,
+                (0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32), tint)
+            // Bottom-right (mirror X & Y)
+            push_quad_verts_uv4(mut ui.quad_buf, rx1 - cd, ry1 - cd, rx1, ry1,
+                (1.0f32, 1.0f32), (0.0f32, 1.0f32), (0.0f32, 0.0f32), (1.0f32, 0.0f32), tint)
+            submit_quads(ui.quad_buf, cinfo.tex_id, cflags, clip)
+        }
+    }
+
+    if border.edge != "" && cd > 0.5f32 {
+        let einfo = ui.load_tex_info(vfs, border.edge)
+        if einfo.tex_id != 0u32 {
+            let eflags = if einfo.additive { 1u32 } else { 0u32 }
+            ui.quad_buf.clear()
+            if rw > cd * 2.0f32 + 0.5f32 {
+                // Top edge (`v=0` border line along outer top)
+                push_quad_verts_uv4(mut ui.quad_buf, rx0 + cd, ry0, rx1 - cd, ry0 + cd,
+                    (0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32), (0.0f32, 1.0f32), tint)
+                // Bottom edge (`v=0` border line along outer bottom)
+                push_quad_verts_uv4(mut ui.quad_buf, rx0 + cd, ry1 - cd, rx1 - cd, ry1,
+                    (0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32), (0.0f32, 0.0f32), tint)
+            }
+            if rh > cd * 2.0f32 + 0.5f32 {
+                // Left edge (`v=0` border line along outer left)
+                push_quad_verts_uv4(mut ui.quad_buf, rx0, ry0 + cd, rx0 + cd, ry1 - cd,
+                    (0.0f32, 0.0f32), (0.0f32, 1.0f32), (1.0f32, 1.0f32), (1.0f32, 0.0f32), tint)
+                // Right edge (`v=0` border line along outer right)
+                push_quad_verts_uv4(mut ui.quad_buf, rx1 - cd, ry0 + cd, rx1, ry1 - cd,
+                    (0.0f32, 1.0f32), (0.0f32, 0.0f32), (1.0f32, 0.0f32), (1.0f32, 1.0f32), tint)
+            }
+            submit_quads(ui.quad_buf, einfo.tex_id, eflags, clip)
+        }
+    }
+}
+
+/// Render bitmap font text inside `rect`, supporting KotOR 2 native `.tpc` + TXI fonts, wrapping, and alignment.
+pub fn UiRenderer.draw_text(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    font_name: str,
+    text: str,
+    rect: UiRect,
+    scale: f32,
+    color: UiRgba,
+    align: i32,
+    wrap: bool,
+    clip: Option<UiRect>,
+) needs { std.sys.Fs, GpuHostSys } {
+    if text == "" || rect.w <= 1.0f32 || rect.h <= 1.0f32 || color.a <= 0.001f32 {
+        return
+    }
+    let fkey = ui.ensure_font(vfs, font_name)
+    if fkey == "" {
+        return
+    }
+    let .Some(font) = ui.font_cache.get_view(fkey) else {
+        return
+    }
+    let tex_id = font.tex_id
+    let font_flags: u32 = if font.metrics.filter_nearest { 4u32 } else { 0u32 }
+    let lh = font.metrics.line_height * scale
+    let line_step = (font.metrics.line_height + font.metrics.spacing_b) * scale
+
+    let lines = if wrap {
+        wrap_font_text(font.metrics, text, rect.w, scale)
+    } else {
+        let single = Vec.new<str>()
+        single.push(text.clone())
+        single
+    }
+    if lines.is_empty() {
+        return
+    }
+
+    let total_h = (lines.len().to_f32() - 1.0f32) * line_step + lh
+    // Account for top cell leading baked above cap height (`baseline_height < line_height`) when vertically centering.
+    let vcenter_bias = if font.metrics.baseline_height > 1.0f32 && font.metrics.baseline_height < font.metrics.line_height {
+        (font.metrics.line_height - font.metrics.baseline_height) * 0.35f32 * scale
+    } else {
+        0.0f32
+    }
+    let start_y = if (align & UI_ALIGN_VCENTER) != 0i32 {
+        rect.y + (rect.h - total_h) * 0.5f32 - vcenter_bias
+    } else if (align & UI_ALIGN_BOTTOM) != 0i32 {
+        rect.y + rect.h - total_h
+    } else {
+        rect.y
+    }
+
+    ui.quad_buf.clear()
+    let n = font.metrics.glyphs.len()
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        let ly = start_y + li.to_f32() * line_step
+        if ly > rect.y + rect.h + lh || ly + lh < rect.y - lh {
+            continue
+        }
+        let lw = measure_font_line(font.metrics, line, scale)
+        let cx = if (align & UI_ALIGN_HCENTER) != 0i32 {
+            rect.x + (rect.w - lw) * 0.5f32
+        } else if (align & UI_ALIGN_RIGHT) != 0i32 {
+            rect.x + rect.w - lw
+        } else {
+            rect.x
+        }
+        let raw = std.bytes.of_str(line)
+        for b in raw {
+            let gi = b.to_u64()
+            if gi < n && font.metrics.glyphs[gi].width > 0.01f32 {
+                let g = font.metrics.glyphs[gi]
+                let gw = g.width * scale
+                let gh = g.height * scale
+                if b != 32u8 {
+                    push_quad_verts(mut ui.quad_buf, cx, ly, cx + gw, ly + gh, g.u0, g.v0, g.u1, g.v1, color)
+                }
+                cx = cx + (g.width + font.metrics.spacing_r) * scale
+            } else if b == 32u8 {
+                cx = cx + font.metrics.line_height * 0.35f32 * scale
+            } else {
+                cx = cx + font.metrics.line_height * 0.45f32 * scale
+            }
+        }
+    }
+    let eff_clip: Option<UiRect> = if clip.is_some() { clip } else { .Some(rect) }
+    submit_quads(ui.quad_buf, tex_id, font_flags, eff_clip)
+}
+
+/// Map a semantic `UiTextStyle` + `scale` to `(use_bold, quantized_pixel_height)`.
+priv fn ttf_style_spec(style: UiTextStyle, scale: f32) -> (bool, u32) {
+    let base_px = match style {
+        .Heading => 28.0f32
+        .Title => 20.0f32
+        .StatNum => 20.0f32
+        .Label => 16.0f32
+        .Body => 15.0f32
+        .Small => 13.0f32
+        .Badge => 12.0f32
+    }
+    let bold = match style {
+        .Heading | .Title | .StatNum | .Badge => true
+        .Label | .Body | .Small => false
+    }
+    let scaled = (base_px * scale + 0.5f32).to_i32()
+    let clamped = if scaled < 11i32 { 11i32 } else if scaled > 56i32 { 56i32 } else { scaled }
+    (bold, clamped.to_u32())
+}
+
+/// Lazily load bundled SIL-OFL Chakra Petch TTF font files (`assets/fonts/`).
+priv fn UiRenderer.ensure_ttf_bytes(mut ui: UiRenderer) needs { std.sys.Fs } {
+    if ui.ttf_loaded_files {
+        return
+    }
+    ui.ttf_loaded_files = true
+    let reg_path = std.path.join("assets", std.path.join("fonts", "ChakraPetch-Regular.ttf"))
+    let bold_path = std.path.join("assets", std.path.join("fonts", "ChakraPetch-SemiBold.ttf"))
+    let r_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(reg_path)?) } catch { std.sys.IoError { .. } => Option.None }
+    if r_opt is .Some(rb) { ui.ttf_regular = move rb }
+    let b_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(bold_path)?) } catch { std.sys.IoError { .. } => Option.None }
+    if b_opt is .Some(bb) { ui.ttf_bold = move bb }
+}
+
+/// Rasterize & cache a crisp physical-pixel TTF atlas for `(bold, px)` via `kl_gpu_rasterize_ttf_atlas`.
+priv fn UiRenderer.ensure_ttf_atlas(mut ui: UiRenderer, bold: bool, px: u32) -> str needs { std.sys.Fs, GpuHostSys } {
+    let key = if bold { "b_$px" } else { "r_$px" }
+    if ui.ttf_cache.get_view(key).is_some() {
+        return key
+    }
+    ui.ensure_ttf_bytes()
+    let use_bold = bold && !ui.ttf_bold.is_empty()
+    let has_reg = !ui.ttf_regular.is_empty()
+    if !use_bold && !has_reg {
+        return ""
+    }
+
+    let atlas_sz: u32 = if px <= 28u32 { 512u32 } else { 1024u32 }
+    let rgba_len = atlas_sz.to_u64() * atlas_sz.to_u64() * 4u64
+    let rgba_buf = std.bytes.Bytes.zeroed(rgba_len)
+    let met_len: u64 = 4u64 + 256u64 * 9u64
+    let met_buf = Vec.with_capacity<f32>(met_len)
+    for _i in 0u64..met_len {
+        met_buf.push(0.0f32)
+    }
+
+    let rgba_slice = rgba_buf.slice_mut(0u64, rgba_len)
+    let met_slice = met_buf.slice_mut(0u64, met_len)
+    let ok = if use_bold {
+        GpuHostSys.rasterize_ttf_atlas(
+            ui.ttf_bold.view_of(),
+            px.to_f32(),
+            atlas_sz,
+            atlas_sz,
+            mut rgba_slice,
+            mut met_slice,
+        )
+    } else {
+        GpuHostSys.rasterize_ttf_atlas(
+            ui.ttf_regular.view_of(),
+            px.to_f32(),
+            atlas_sz,
+            atlas_sz,
+            mut rgba_slice,
+            mut met_slice,
+        )
+    }
+    if ok == 0u32 {
+        return ""
+    }
+
+    let rgba_vec = std.bytes.Bytes.into_vec(move rgba_buf)
+    let tex_id = GpuHostSys.upload_texture_rgba8(atlas_sz, atlas_sz, rgba_vec.view_of())
+    if tex_id == 0u32 {
+        return ""
+    }
+
+    let glyphs = Vec.with_capacity<TtfGlyph>(256u64)
+    for cp in 0u64..256u64 {
+        let base = 4u64 + cp * 9u64
+        glyphs.push(TtfGlyph {
+            u0: met_buf[base + 0u64],
+            v0: met_buf[base + 1u64],
+            u1: met_buf[base + 2u64],
+            v1: met_buf[base + 3u64],
+            xoff: met_buf[base + 4u64],
+            yoff: met_buf[base + 5u64],
+            w: met_buf[base + 6u64],
+            h: met_buf[base + 7u64],
+            xadvance: met_buf[base + 8u64],
+        })
+    }
+
+    ui.ttf_cache.insert(key.clone(), LoadedTtfFont {
+        tex_id,
+        px_height: px.to_f32(),
+        ascent: met_buf[0],
+        descent: met_buf[1],
+        line_height: if met_buf[3] > 4.0f32 { met_buf[3] } else { px.to_f32() * 1.25f32 },
+        glyphs,
+    })
+    key
+}
+
+/// Measure pixel width of a single line in a `LoadedTtfFont`.
+priv fn measure_ttf_line(font: LoadedTtfFont, text: str) -> f32 {
+    let raw = std.bytes.of_str(text)
+    let w: f32 = 0.0f32
+    let n = font.glyphs.len()
+    for b in raw {
+        let idx = b.to_u64()
+        if idx >= 32u64 && idx < n && font.glyphs[idx].xadvance > 0.01f32 {
+            w = w + font.glyphs[idx].xadvance
+        } else if b == 32u8 {
+            w = w + font.px_height * 0.30f32
+        }
+    }
+    w
+}
+
+/// Word-wrap `text` into lines fitting within `max_width` physical pixels using `LoadedTtfFont`.
+priv fn wrap_ttf_text(font: LoadedTtfFont, text: str, max_width: f32) -> Vec<str> {
+    let out = Vec.new<str>()
+    if text == "" {
+        return out
+    }
+    let eff_max = if max_width < 28.0f32 { 28.0f32 } else { max_width }
+    let raw = std.bytes.of_str(text)
+    let paras = Vec.new<str>()
+    let pcur = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 10u8 {
+            paras.push(pcur.to_str() ?? "")
+            pcur.clear()
+        } else if b != 13u8 {
+            pcur.push_byte(b)
+        }
+    }
+    paras.push(pcur.to_str() ?? "")
+
+    for para in paras {
+        if para == "" {
+            out.push("")
+            continue
+        }
+        let words = Vec.new<str>()
+        let wcur = std.bytes.Bytes.new()
+        for b in std.bytes.of_str(para) {
+            if b == 32u8 || b == 9u8 {
+                if wcur.len() > 0u64 {
+                    words.push(wcur.to_str() ?? "")
+                    wcur.clear()
+                }
+            } else {
+                wcur.push_byte(b)
+            }
+        }
+        if wcur.len() > 0u64 {
+            words.push(wcur.to_str() ?? "")
+        }
+        let line = ""
+        for word in words {
+            let cand = if line == "" { word.clone() } else { "$line $word" }
+            if line != "" && measure_ttf_line(font, cand) > eff_max {
+                out.push(line)
+                line = word.clone()
+            } else {
+                line = cand
+            }
+        }
+        if line != "" {
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// Measure the line height and wrapped line list for a semantic `UiTextStyle` at `scale`.
+pub fn UiRenderer.measure_styled_wrap(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    style: UiTextStyle,
+    text: str,
+    max_w: f32,
+    scale: f32,
+) -> (Vec<str>, f32) needs { std.sys.Fs, GpuHostSys } {
+    let (bold, px) = ttf_style_spec(style, scale)
+    let key = ui.ensure_ttf_atlas(bold, px)
+    if key != "" {
+        if ui.ttf_cache.get_view(key) is .Some(font) {
+            let lines = wrap_ttf_text(font, text, max_w)
+            return (lines, font.line_height)
+        }
+    }
+    let fkey = ui.ensure_font(vfs, "dialogfont16x16")
+    if fkey != "" {
+        if ui.font_cache.get_view(fkey) is .Some(bf) {
+            let lines = wrap_font_text(bf.metrics, text, max_w, scale)
+            return (lines, (bf.metrics.line_height + bf.metrics.spacing_b) * scale)
+        }
+    }
+    let fallback = Vec.new<str>()
+    if text != "" { fallback.push(text.clone()) }
+    (fallback, px.to_f32() * 1.25f32)
+}
+
+/// Render crisp antialiased TTF text (falling back cleanly to KotOR TXI bitmap font if TTF unavailable).
+pub fn UiRenderer.draw_styled_text(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    style: UiTextStyle,
+    text: str,
+    rect: UiRect,
+    scale: f32,
+    color: UiRgba,
+    align: i32,
+    wrap: bool,
+    clip: Option<UiRect>,
+) needs { std.sys.Fs, GpuHostSys } {
+    if text == "" || rect.w <= 1.0f32 || rect.h <= 1.0f32 || color.a <= 0.001f32 {
+        return
+    }
+    let (bold, px) = ttf_style_spec(style, scale)
+    let key = ui.ensure_ttf_atlas(bold, px)
+    if key == "" {
+        let fb_scale = (px.to_f32() / 16.0f32)
+        ui.draw_text(vfs, "dialogfont16x16", text, rect, fb_scale, color, align, wrap, clip)
+        return
+    }
+    let .Some(font) = ui.ttf_cache.get_view(key) else { return }
+    let tex_id = font.tex_id
+    let lh = font.line_height
+    let ascent = font.ascent
+    let cap_h = ascent * 0.72f32
+
+    let lines = if wrap {
+        wrap_ttf_text(font, text, rect.w)
+    } else {
+        let single = Vec.new<str>()
+        single.push(text.clone())
+        single
+    }
+    if lines.is_empty() {
+        return
+    }
+
+    let total_h = if lines.len() == 1u64 {
+        cap_h
+    } else {
+        (lines.len().to_f32() - 1.0f32) * lh + cap_h
+    }
+    let first_baseline = if (align & UI_ALIGN_VCENTER) != 0i32 {
+        rect.y + (rect.h - total_h) * 0.5f32 + cap_h
+    } else if (align & UI_ALIGN_BOTTOM) != 0i32 {
+        rect.y + rect.h - total_h + cap_h
+    } else {
+        rect.y + ascent
+    }
+
+    ui.quad_buf.clear()
+    let n = font.glyphs.len()
+    for li in 0u64..lines.len() {
+        let line = lines[li]
+        let base_y = std.f32.floor(first_baseline + li.to_f32() * lh + 0.5f32)
+        if base_y - ascent > rect.y + rect.h + lh || base_y + lh < rect.y - lh {
+            continue
+        }
+        let lw = measure_ttf_line(font, line)
+        let cx = if (align & UI_ALIGN_HCENTER) != 0i32 {
+            std.f32.floor(rect.x + (rect.w - lw) * 0.5f32 + 0.5f32)
+        } else if (align & UI_ALIGN_RIGHT) != 0i32 {
+            std.f32.floor(rect.x + rect.w - lw + 0.5f32)
+        } else {
+            std.f32.floor(rect.x + 0.5f32)
+        }
+        let raw = std.bytes.of_str(line)
+        for b in raw {
+            let gi = b.to_u64()
+            if gi >= 32u64 && gi < n {
+                let g = font.glyphs[gi]
+                if b != 32u8 && g.w > 0.01f32 && g.h > 0.01f32 {
+                    let gx0 = cx + g.xoff
+                    let gy0 = base_y + g.yoff
+                    push_quad_verts(mut ui.quad_buf, gx0, gy0, gx0 + g.w, gy0 + g.h, g.u0, g.v0, g.u1, g.v1, color)
+                }
+                cx = cx + g.xadvance
+            } else if b == 32u8 {
+                cx = cx + font.px_height * 0.30f32
+            }
+        }
+    }
+    let eff_clip: Option<UiRect> = if clip.is_some() { clip } else { .Some(rect) }
+    submit_quads(ui.quad_buf, tex_id, 0u32, eff_clip)
+}
+
+/// Render crisp antialiased text with a subtle dark 1px drop shadow (for legibility over 3D scenes).
+pub fn UiRenderer.draw_styled_text_shadow(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    style: UiTextStyle,
+    text: str,
+    rect: UiRect,
+    scale: f32,
+    color: UiRgba,
+    align: i32,
+    wrap: bool,
+    clip: Option<UiRect>,
+) needs { std.sys.Fs, GpuHostSys } {
+    let sh_r = UiRect { x: rect.x + 1.5f32, y: rect.y + 1.5f32, w: rect.w, h: rect.h }
+    ui.draw_styled_text(vfs, style, text, sh_r, scale, ui_rgba(0.0f32, 0.0f32, 0.0f32, color.a * 0.78f32), align, wrap, clip)
+    ui.draw_styled_text(vfs, style, text, rect, scale, color, align, wrap, clip)
+}
+

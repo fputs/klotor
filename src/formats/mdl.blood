@@ -53,13 +53,20 @@ pub struct MdlAnimEvent {
     pub name: str
 }
 
-/// Keyframe animation tracks targeting a single named node.
+/// Keyframe animation tracks targeting a single named node (including optional emitter overrides).
 pub struct MdlAnimNode {
     pub node_name: str
     pub pos_keys: Vec<MdlKeyVec3>
     pub orient_keys: Vec<MdlKeyQuat>
     pub scale_keys: Vec<MdlKeyF32>
     pub alpha_keys: Vec<MdlKeyF32>
+    pub em_birthrate: Option<f32>
+    pub em_rand_birthrate: Option<f32>
+    pub em_life_exp: Option<f32>
+    pub em_alpha_mid: Option<f32>
+    pub em_color_start: Option<[f32; 3]>
+    pub em_color_mid: Option<[f32; 3]>
+    pub em_color_end: Option<[f32; 3]>
 }
 
 /// A parsed animation clip stored inside an Odyssey binary `.mdl`.
@@ -99,6 +106,7 @@ pub struct MdlSubMesh {
     pub has_lightmap: bool
     pub render: bool
     pub alpha: f32
+    pub self_illum: bool
     pub transparency_hint: u32
     pub is_skinned: bool
     /// Packed 10 floats per vertex baked into model-local bind space (fast path for static geometry).
@@ -113,7 +121,57 @@ pub struct MdlSubMesh {
     pub indices: Vec<u32>
 }
 
-/// Parsed Odyssey binary model (`.mdl` + `.mdx`), including skeleton hierarchy, skinning data, and animations.
+/// Parsed Odyssey `MDL_NODE_EMITTER` (`0x0004`) particle emitter definition.
+pub struct MdlEmitter {
+    pub node_name: str
+    pub owner_node_idx: u32
+    pub xgrid: u32
+    pub ygrid: u32
+    pub render_order: u16
+    pub emitter_flags: u32
+    pub update_style: str
+    pub render_style: str
+    pub blend_style: str
+    pub texture: str
+    pub birthrate: f32
+    pub rand_birthrate: f32
+    pub life_exp: f32
+    pub xsize: f32
+    pub ysize: f32
+    pub velocity: f32
+    pub randvel: f32
+    pub spread: f32
+    pub grav: f32
+    pub drag: f32
+    pub particle_rot: f32
+    pub alpha_start: f32
+    pub alpha_mid: f32
+    pub alpha_end: f32
+    pub size_start: f32
+    pub size_mid: f32
+    pub size_end: f32
+    pub color_start: [f32; 3]
+    pub color_mid: [f32; 3]
+    pub color_end: [f32; 3]
+    pub percent_start: f32
+    pub percent_mid: f32
+    pub percent_end: f32
+    pub fps: f32
+    pub frame_start: f32
+    pub frame_end: f32
+}
+
+/// Parsed Odyssey `MDL_NODE_LIGHT` (`0x0002`) dynamic light node.
+pub struct MdlLight {
+    pub node_name: str
+    pub owner_node_idx: u32
+    pub radius: f32
+    pub multiplier: f32
+    pub color: [f32; 3]
+    pub ambient_only: bool
+}
+
+/// Parsed Odyssey binary model (`.mdl` + `.mdx`), including skeleton hierarchy, skinning data, lights, emitters, and animations.
 pub struct MdlModel {
     pub name: str
     pub supermodel: str
@@ -123,6 +181,8 @@ pub struct MdlModel {
     pub bb_max: [f32; 3]
     pub nodes: Vec<MdlNode>
     pub meshes: Vec<MdlSubMesh>
+    pub lights: Vec<MdlLight>
+    pub emitters: Vec<MdlEmitter>
     pub animations: Vec<MdlAnimation>
 }
 
@@ -295,8 +355,8 @@ priv fn read_skin_bone_table(mdl: [u8], sk: u64) -> Vec<u16> fails { FormatError
     out
 }
 
-/// Read bind-pose `MDL_CTRL_ALPHA` (type 132) from a geometry node header's controller list, defaulting to `1.0`.
-priv fn read_node_bind_alpha(mdl: [u8], abs: u64) -> f32 fails { FormatError } {
+/// Read bind-pose `MDL_CTRL_ALPHA` (type 132) and `MDL_CTRL_SELFILLUMCOLOR` (type 100) from a geometry node header.
+priv fn read_node_bind_alpha_and_illum(mdl: [u8], abs: u64) -> (f32, bool) fails { FormatError } {
     let ctrl_off = read_u32_le_at(mdl, abs + 56u64)?.to_u64()
     let ctrl_cnt = read_u32_le_at(mdl, abs + 60u64)?.to_u64()
     let data_off = read_u32_le_at(mdl, abs + 68u64)?.to_u64()
@@ -306,8 +366,10 @@ priv fn read_node_bind_alpha(mdl: [u8], abs: u64) -> f32 fails { FormatError } {
     if ctrl_off == 0u64 || ctrl_cnt == 0u64 || c_abs + ctrl_cnt * 16u64 > mdl.len()
         || data_off == 0u64 || d_abs + data_cnt * 4u64 > mdl.len()
     {
-        return 1.0f32
+        return (1.0f32, false)
     }
+    let alpha = 1.0f32
+    let self_illum = false
     for ci in 0u64..ctrl_cnt {
         let cb = c_abs + ci * 16u64
         let ctype = read_u32_le_at(mdl, cb)?
@@ -315,10 +377,191 @@ priv fn read_node_bind_alpha(mdl: [u8], abs: u64) -> f32 fails { FormatError } {
         let dstart = read_u16_le_at(mdl, cb + 10u64)?.to_u64()
         let ncols = (mdl[cb + 12u64] & 0x0Fu8).to_u64()
         if ctype == MDL_CTRL_ALPHA && nrows > 0u64 && ncols == 1u64 && dstart < data_cnt {
-            return read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+            alpha = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+        } else if ctype == 100u32 && nrows > 0u64 && ncols == 3u64 && dstart + 3u64 <= data_cnt {
+            let sr = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+            let sg = read_f32_le_at(mdl, d_abs + (dstart + 1u64) * 4u64)?
+            let sb = read_f32_le_at(mdl, d_abs + (dstart + 2u64) * 4u64)?
+            if sr >= 0.25f32 || sg >= 0.25f32 || sb >= 0.25f32 {
+                self_illum = true
+            }
         }
     }
-    1.0f32
+    (alpha, self_illum)
+}
+
+/// Parse an `MDL_NODE_LIGHT` (`0x0002`) node's header (`ambient_only`) and radius (88), multiplier (140), and color (76) controllers.
+priv fn parse_mdl_light(mdl: [u8], abs: u64, node_name: str, owner_node_idx: u32) -> MdlLight fails { FormatError } {
+    let radius = 5.0f32
+    let multiplier = 1.0f32
+    let color: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+    let ambient_only = if abs + 80u64 + 72u64 <= mdl.len() {
+        read_u32_le_at(mdl, abs + 80u64 + 68u64)? != 0u32
+    } else {
+        false
+    }
+
+    let ctrl_off = read_u32_le_at(mdl, abs + 56u64)?.to_u64()
+    let ctrl_cnt = read_u32_le_at(mdl, abs + 60u64)?.to_u64()
+    let data_off = read_u32_le_at(mdl, abs + 68u64)?.to_u64()
+    let data_cnt = read_u32_le_at(mdl, abs + 72u64)?.to_u64()
+    let c_abs = MDL_BASE + ctrl_off
+    let d_abs = MDL_BASE + data_off
+    if ctrl_off > 0u64 && ctrl_cnt > 0u64 && c_abs + ctrl_cnt * 16u64 <= mdl.len()
+        && data_off > 0u64 && d_abs + data_cnt * 4u64 <= mdl.len()
+    {
+        for ci in 0u64..ctrl_cnt {
+            let cb = c_abs + ci * 16u64
+            let ctype = read_u32_le_at(mdl, cb)?
+            let nrows = read_u16_le_at(mdl, cb + 6u64)?.to_u64()
+            let dstart = read_u16_le_at(mdl, cb + 10u64)?.to_u64()
+            let ncols = (mdl[cb + 12u64] & 0x0Fu8).to_u64()
+            if nrows == 0u64 || dstart + ncols > data_cnt {
+                continue
+            }
+            if ctype == 88u32 && ncols == 1u64 {
+                radius = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+            } else if ctype == 140u32 && ncols == 1u64 {
+                multiplier = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+            } else if ctype == 76u32 && ncols == 3u64 {
+                let r = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+                let g = read_f32_le_at(mdl, d_abs + (dstart + 1u64) * 4u64)?
+                let b = read_f32_le_at(mdl, d_abs + (dstart + 2u64) * 4u64)?
+                color = [r, g, b]
+            }
+        }
+    }
+    MdlLight { node_name: node_name.clone(), owner_node_idx, radius, multiplier, color, ambient_only }
+}
+
+/// Parse an `MDL_NODE_EMITTER` header (`abs + 80`) and its Odyssey emitter controllers.
+priv fn parse_mdl_emitter(mdl: [u8], abs: u64, node_name: str, owner_node_idx: u32) -> Option<MdlEmitter> fails { FormatError } {
+    let eh = abs + 80u64
+    if eh + 160u64 > mdl.len() {
+        return .None
+    }
+    let xg = read_u32_le_at(mdl, eh + 20u64)?
+    let yg = read_u32_le_at(mdl, eh + 24u64)?
+    let update_style = read_resref_bytes(mdl[eh + 32u64..eh + 64u64])
+    let render_style = read_resref_bytes(mdl[eh + 64u64..eh + 96u64])
+    let blend_style = read_resref_bytes(mdl[eh + 96u64..eh + 128u64])
+    let texture = read_resref_bytes(mdl[eh + 128u64..eh + 160u64])
+    if texture == "" || texture == "null" {
+        return .None
+    }
+
+    let render_order = if eh + 186u64 <= mdl.len() { read_u16_le_at(mdl, eh + 184u64)? } else { 0u16 }
+    let emitter_flags = if eh + 224u64 <= mdl.len() { read_u32_le_at(mdl, eh + 220u64)? } else { 0u32 }
+
+    let em = MdlEmitter {
+        node_name: node_name.clone(),
+        owner_node_idx,
+        xgrid: if xg > 0u32 { xg } else { 1u32 },
+        ygrid: if yg > 0u32 { yg } else { 1u32 },
+        render_order,
+        emitter_flags,
+        update_style,
+        render_style,
+        blend_style,
+        texture,
+        birthrate: 5.0f32,
+        rand_birthrate: 0.0f32,
+        life_exp: 4.0f32,
+        xsize: 100.0f32,
+        ysize: 100.0f32,
+        velocity: 0.0f32,
+        randvel: 0.0f32,
+        spread: 0.0f32,
+        grav: 0.0f32,
+        drag: 0.0f32,
+        particle_rot: 0.0f32,
+        alpha_start: 0.0f32,
+        alpha_mid: 0.5f32,
+        alpha_end: 0.0f32,
+        size_start: 1.0f32,
+        size_mid: 1.5f32,
+        size_end: 2.0f32,
+        color_start: [1.0f32, 1.0f32, 1.0f32],
+        color_mid: [1.0f32, 1.0f32, 1.0f32],
+        color_end: [1.0f32, 1.0f32, 1.0f32],
+        percent_start: 0.0f32,
+        percent_mid: 0.5f32,
+        percent_end: 1.0f32,
+        fps: 0.0f32,
+        frame_start: 0.0f32,
+        frame_end: 0.0f32,
+    }
+
+    let ctrl_off = read_u32_le_at(mdl, abs + 56u64)?.to_u64()
+    let ctrl_cnt = read_u32_le_at(mdl, abs + 60u64)?.to_u64()
+    let data_off = read_u32_le_at(mdl, abs + 68u64)?.to_u64()
+    let data_cnt = read_u32_le_at(mdl, abs + 72u64)?.to_u64()
+    let c_abs = MDL_BASE + ctrl_off
+    let d_abs = MDL_BASE + data_off
+    let has_alpha_mid = false
+    let has_size_mid = false
+    let has_color_mid = false
+    if ctrl_off > 0u64 && ctrl_cnt > 0u64 && c_abs + ctrl_cnt * 16u64 <= mdl.len()
+        && data_off > 0u64 && d_abs + data_cnt * 4u64 <= mdl.len()
+    {
+        for ci in 0u64..ctrl_cnt {
+            let cb = c_abs + ci * 16u64
+            let ctype = read_u32_le_at(mdl, cb)?
+            let nrows = read_u16_le_at(mdl, cb + 6u64)?.to_u64()
+            let dstart = read_u16_le_at(mdl, cb + 10u64)?.to_u64()
+            let ncols = (mdl[cb + 12u64] & 0x0Fu8).to_u64()
+            if nrows == 0u64 || dstart + ncols > data_cnt {
+                continue
+            }
+            if ncols == 1u64 {
+                let v = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+                if ctype == 80u32 { em.alpha_end = v }
+                else if ctype == 84u32 { em.alpha_start = v }
+                else if ctype == 88u32 { em.birthrate = v }
+                else if ctype == 100u32 { em.drag = v }
+                else if ctype == 104u32 { em.fps = v }
+                else if ctype == 108u32 { em.frame_end = v }
+                else if ctype == 112u32 { em.frame_start = v }
+                else if ctype == 116u32 { em.grav = v }
+                else if ctype == 120u32 { em.life_exp = v }
+                else if ctype == 136u32 { em.particle_rot = v }
+                else if ctype == 140u32 { em.randvel = v }
+                else if ctype == 144u32 { em.size_start = v }
+                else if ctype == 148u32 { em.size_end = v }
+                else if ctype == 160u32 { em.spread = v }
+                else if ctype == 168u32 { em.velocity = v }
+                else if ctype == 172u32 { em.xsize = v }
+                else if ctype == 176u32 { em.ysize = v }
+                else if ctype == 216u32 { em.alpha_mid = v; has_alpha_mid = true }
+                else if ctype == 220u32 { em.percent_start = v }
+                else if ctype == 224u32 { em.percent_mid = v }
+                else if ctype == 228u32 { em.percent_end = v }
+                else if ctype == 232u32 { em.size_mid = v; has_size_mid = true }
+                else if ctype == 240u32 { em.rand_birthrate = v }
+            } else if ncols == 3u64 {
+                let r = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+                let g = read_f32_le_at(mdl, d_abs + (dstart + 1u64) * 4u64)?
+                let b = read_f32_le_at(mdl, d_abs + (dstart + 2u64) * 4u64)?
+                if ctype == 392u32 { em.color_start = [r, g, b] }
+                else if ctype == 284u32 { em.color_mid = [r, g, b]; has_color_mid = true }
+                else if ctype == 380u32 { em.color_end = [r, g, b] }
+            }
+        }
+    }
+    if !has_alpha_mid {
+        em.alpha_mid = (em.alpha_start + em.alpha_end) * 0.5f32
+    }
+    if !has_size_mid {
+        em.size_mid = (em.size_start + em.size_end) * 0.5f32
+    }
+    if !has_color_mid {
+        em.color_mid = [
+            (em.color_start[0] + em.color_end[0]) * 0.5f32,
+            (em.color_start[1] + em.color_end[1]) * 0.5f32,
+            (em.color_start[2] + em.color_end[2]) * 0.5f32,
+        ]
+    }
+    .Some(move em)
 }
 
 priv fn walk_mdl_node(
@@ -332,6 +575,8 @@ priv fn walk_mdl_node(
     depth: u32,
     mut nodes: Vec<MdlNode>,
     mut meshes: Vec<MdlSubMesh>,
+    mut lights: Vec<MdlLight>,
+    mut emitters: Vec<MdlEmitter>,
 ) -> i32 fails { FormatError } {
     if depth > 64u32 || node_off == 0u64 {
         return -1i32
@@ -362,7 +607,9 @@ priv fn walk_mdl_node(
         "node_$node_num"
     }
 
-    let bind_alpha = read_node_bind_alpha(mdl, abs)?
+    let bind_ai = read_node_bind_alpha_and_illum(mdl, abs)?
+    let bind_alpha = bind_ai.0
+    let bind_self_illum = bind_ai.1
     let my_idx = nodes.len().to_u32()
     nodes.push(MdlNode {
         node_num: node_num_u16,
@@ -376,6 +623,18 @@ priv fn walk_mdl_node(
         children: Vec.new<u32>(),
         mesh_idx: -1i32,
     })
+
+    // Parse Light node (`MDL_NODE_LIGHT`) when present.
+    if (node_type & MDL_NODE_LIGHT) != 0u16 {
+        lights.push(parse_mdl_light(mdl, abs, node_name, my_idx)?)
+    }
+
+    // Parse Emitter node (`MDL_NODE_EMITTER`) when present.
+    if (node_type & MDL_NODE_EMITTER) != 0u16 {
+        if parse_mdl_emitter(mdl, abs, node_name, my_idx)? is .Some(em) {
+            emitters.push(move em)
+        }
+    }
 
     // Parse Trimesh (including Skin/Dangly base geometry, excluding invisible AABB walkmesh nodes).
     let is_trimesh = (node_type & MDL_NODE_TRIMESH) != 0u16
@@ -601,6 +860,7 @@ priv fn walk_mdl_node(
                     has_lightmap,
                     render,
                     alpha: bind_alpha,
+                    self_illum: bind_self_illum,
                     transparency_hint,
                     is_skinned,
                     vertices: move verts,
@@ -631,6 +891,8 @@ priv fn walk_mdl_node(
                 depth + 1u32,
                 mut nodes,
                 mut meshes,
+                mut lights,
+                mut emitters,
             )?
             if child_idx >= 0i32 {
                 nodes[my_idx.to_u64()].children.push(child_idx.to_u32())
@@ -673,6 +935,13 @@ priv fn walk_anim_node(
     let orient_keys = Vec.new<MdlKeyQuat>()
     let scale_keys = Vec.new<MdlKeyF32>()
     let alpha_keys = Vec.new<MdlKeyF32>()
+    let em_birthrate: Option<f32> = .None
+    let em_rand_birthrate: Option<f32> = .None
+    let em_life_exp: Option<f32> = .None
+    let em_alpha_mid: Option<f32> = .None
+    let em_color_start: Option<[f32; 3]> = .None
+    let em_color_mid: Option<[f32; 3]> = .None
+    let em_color_end: Option<[f32; 3]> = .None
 
     let c_abs = MDL_BASE + ctrl_off
     let d_abs = MDL_BASE + data_off
@@ -744,17 +1013,39 @@ priv fn walk_anim_node(
                         alpha_keys.push(MdlKeyF32 { time: t, val })
                     }
                 }
+            } else if ncols == 1u64 && dstart + 1u64 <= data_cnt {
+                let val = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+                if ctype == 88u32 { em_birthrate = .Some(val) }
+                else if ctype == 120u32 { em_life_exp = .Some(val) }
+                else if ctype == 216u32 { em_alpha_mid = .Some(val) }
+                else if ctype == 240u32 { em_rand_birthrate = .Some(val) }
+            } else if ncols == 3u64 && dstart + 3u64 <= data_cnt {
+                let r = read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+                let g = read_f32_le_at(mdl, d_abs + (dstart + 1u64) * 4u64)?
+                let b = read_f32_le_at(mdl, d_abs + (dstart + 2u64) * 4u64)?
+                if ctype == 392u32 { em_color_start = .Some([r, g, b]) }
+                else if ctype == 284u32 { em_color_mid = .Some([r, g, b]) }
+                else if ctype == 380u32 { em_color_end = .Some([r, g, b]) }
             }
         }
     }
 
-    if !pos_keys.is_empty() || !orient_keys.is_empty() || !scale_keys.is_empty() || !alpha_keys.is_empty() {
+    let has_em_ov = em_birthrate.is_some() || em_rand_birthrate.is_some() || em_life_exp.is_some()
+        || em_alpha_mid.is_some() || em_color_start.is_some() || em_color_mid.is_some() || em_color_end.is_some()
+    if !pos_keys.is_empty() || !orient_keys.is_empty() || !scale_keys.is_empty() || !alpha_keys.is_empty() || has_em_ov {
         out.push(MdlAnimNode {
             node_name,
             pos_keys,
             orient_keys,
             scale_keys,
             alpha_keys,
+            em_birthrate,
+            em_rand_birthrate,
+            em_life_exp,
+            em_alpha_mid,
+            em_color_start,
+            em_color_mid,
+            em_color_end,
         })
     }
 
@@ -849,6 +1140,8 @@ pub fn parse_mdl(mdl: [u8], mdx: [u8], profile: GameProfile) -> MdlModel fails {
 
     let nodes = Vec.new<MdlNode>()
     let meshes = Vec.new<MdlSubMesh>()
+    let lights = Vec.new<MdlLight>()
+    let emitters = Vec.new<MdlEmitter>()
     let _root_idx = walk_mdl_node(
         mdl,
         mdx,
@@ -860,6 +1153,8 @@ pub fn parse_mdl(mdl: [u8], mdx: [u8], profile: GameProfile) -> MdlModel fails {
         0u32,
         mut nodes,
         mut meshes,
+        mut lights,
+        mut emitters,
     )?
     let animations = read_mdl_animations(mdl, node_names.view_of())?
 
@@ -872,6 +1167,8 @@ pub fn parse_mdl(mdl: [u8], mdx: [u8], profile: GameProfile) -> MdlModel fails {
         bb_max,
         nodes,
         meshes,
+        lights,
+        emitters,
         animations,
     }
 }

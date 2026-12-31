@@ -1,0 +1,755 @@
+namespace klotor
+
+/// Interaction result returned by an immediate-mode KotOR-styled widget.
+@derive(Copy, Eq, Show)
+pub struct UiWidgetResp {
+    pub clicked: bool
+    pub hovered: bool
+}
+
+/// Visual options for `UiRenderer.button`.
+pub struct UiButtonOpts {
+    pub selected: bool
+    pub disabled: bool
+    pub primary: bool
+    pub icon: str
+    pub hotkey: str
+}
+
+pub fn UiButtonOpts.normal() -> UiButtonOpts {
+    UiButtonOpts { selected: false, disabled: false, primary: false, icon: "", hotkey: "" }
+}
+
+/// Configuration for one attribute/skill stepper row (`UiRenderer.stepper_row`).
+pub struct UiStepperSpec {
+    pub label: str
+    pub value_str: str
+    pub mod_str: str
+    pub cost_str: str
+    pub fill_frac: f32
+    pub can_dec: bool
+    pub can_inc: bool
+    pub recommended: bool
+    pub selected: bool
+}
+
+/// Action returned by `UiRenderer.stepper_row`.
+@derive(Copy, Eq, Show)
+pub enum UiStepperAction {
+    None
+    Dec
+    Inc
+    Focus
+}
+
+/// Visual state for square icon tiles (`UiRenderer.slot_tile`) such as feat trees, paperdoll slots, and action bar.
+@derive(Copy, Eq, Show)
+pub enum UiSlotState {
+    Owned
+    Available
+    Focused
+    Locked
+}
+
+/// One row item in `UiRenderer.scroll_list`.
+pub struct UiListItem {
+    pub label: str
+    pub sublabel: str
+    pub icon: str
+    pub accent_gold: bool
+    pub muted: bool
+}
+
+/// Text content for `UiRenderer.modal_confirm`.
+pub struct UiConfirmSpec {
+    pub title: str
+    pub message: str
+    pub ok_label: str
+    pub cancel_label: str
+}
+
+/// Result returned by `UiRenderer.modal_confirm`.
+@derive(Copy, Eq, Show)
+pub enum UiConfirmAction {
+    None
+    Confirm
+    Cancel
+}
+
+/// Draw a KotOR-themed 9-slice panel container with translucent backing and optional gold header bar.
+/// Returns the inner content rectangle ready for child layout.
+pub fn UiRenderer.draw_panel(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    r: UiRect,
+    title: str,
+    elevated: bool,
+    scale: f32,
+) -> UiRect needs { std.sys.Fs, GpuHostSys } {
+    let pal = ui.theme.palette
+    let bg = if elevated { pal.surface_bg } else { pal.surface_card }
+    let frame = if elevated { ui.theme.panel_frame } else { ui.theme.card_frame }
+    let pad = (if elevated { 12.0f32 } else { 8.0f32 }) * scale
+
+    ui.draw_rect(r.inset(3.0f32 * scale, 3.0f32 * scale), bg, .None)
+    ui.draw_gui_border(vfs, r, frame, scale, 0.96f32, false, .None)
+
+    let inner = r.inset(pad, pad)
+    if title == "" {
+        return inner
+    }
+
+    let hdr_h = 28.0f32 * scale
+    let (hdr_r, body_r) = inner.split_top(hdr_h, 8.0f32 * scale)
+    ui.draw_styled_text(vfs, .Title, title, hdr_r, scale, pal.highlight, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(hdr_r))
+    let div_r = UiRect { x: hdr_r.x, y: hdr_r.y + hdr_r.h + 2.0f32 * scale, w: hdr_r.w, h: if scale > 1.0f32 { scale } else { 1.0f32 } }
+    ui.draw_rect(div_r, pal.divider, .None)
+    body_r
+}
+
+/// Draw a compact uppercase section header with a subtle divider hairline.
+pub fn UiRenderer.draw_section_header(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    r: UiRect,
+    title: str,
+    scale: f32,
+) needs { std.sys.Fs, GpuHostSys } {
+    let pal = ui.theme.palette
+    ui.draw_styled_text(vfs, .Badge, title, r, scale, pal.highlight, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(r))
+    let div_r = UiRect { x: r.x, y: r.y + r.h - 1.0f32, w: r.w, h: 1.0f32 }
+    ui.draw_rect(div_r, pal.divider, .None)
+}
+
+/// Draw an interactive KotOR-styled beveled button with hover-enter SFX, gold highlight, optional icon, and hotkey badge.
+pub fn UiRenderer.button(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    id: str,
+    r: UiRect,
+    label: str,
+    opts: UiButtonOpts,
+    scale: f32,
+) -> UiWidgetResp needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let pal = ui.theme.palette
+    let hov = !opts.disabled && r.contains(inp.mx, inp.my)
+    if hov {
+        ui.note_hover(vfs, id)
+    }
+
+    let bg = if opts.disabled {
+        ui_rgba(pal.surface_card.r, pal.surface_card.g, pal.surface_card.b, 0.42f32)
+    } else if hov || opts.selected {
+        pal.surface_hover
+    } else if opts.primary {
+        ui_rgba(pal.primary.r * 0.22f32, pal.primary.g * 0.22f32, pal.primary.b * 0.22f32, 0.72f32)
+    } else {
+        pal.surface_card
+    }
+    let alpha = if opts.disabled { 0.38f32 } else { 0.96f32 }
+    ui.draw_rect(r.inset(2.0f32 * scale, 2.0f32 * scale), bg, .None)
+
+    let brdr = if opts.disabled {
+        ui.theme.button_frame
+    } else if hov {
+        ui.theme.button_hover
+    } else if opts.selected {
+        ui.theme.button_active
+    } else {
+        ui.theme.button_frame
+    }
+    ui.draw_gui_border(vfs, r, brdr, scale, alpha, false, .None)
+
+    let text_col = if opts.disabled {
+        pal.text_muted
+    } else if hov || opts.selected {
+        pal.highlight
+    } else if opts.primary {
+        pal.text_primary
+    } else {
+        pal.text_body
+    }
+
+    let inner = r.inset(10.0f32 * scale, 2.0f32 * scale)
+    if opts.icon != "" {
+        let ic_sz = if inner.h - 4.0f32 * scale > 14.0f32 * scale { inner.h - 4.0f32 * scale } else { 14.0f32 * scale }
+        let ic_r = UiRect { x: inner.x, y: inner.y + (inner.h - ic_sz) * 0.5f32, w: ic_sz, h: ic_sz }
+        let iinfo = ui.load_tex_info(vfs, opts.icon)
+        if iinfo.tex_id != 0u32 {
+            let iflags = if iinfo.additive { 1u32 } else { 0u32 }
+            let ic_col = if opts.disabled { ui_rgba(0.6f32, 0.6f32, 0.6f32, 0.45f32) } else { k2_white(1.0f32) }
+            ui.draw_tex(ic_r, iinfo.tex_id, ic_col, iflags, .Some(inner))
+        }
+        let lbl_r = UiRect { x: ic_r.x + ic_sz + 8.0f32 * scale, y: inner.y, w: inner.w - ic_sz - 8.0f32 * scale, h: inner.h }
+        ui.draw_styled_text(vfs, .Label, label, lbl_r, scale, text_col, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(lbl_r))
+    } else {
+        ui.draw_styled_text(vfs, .Label, label, inner, scale, text_col, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(inner))
+    }
+
+    if opts.hotkey != "" {
+        let hk_col = if opts.disabled { pal.text_muted } else { pal.text_muted }
+        ui.draw_styled_text(vfs, .Badge, opts.hotkey, inner, scale, hk_col, UI_ALIGN_RIGHT | UI_ALIGN_VCENTER, false, .Some(inner))
+    }
+
+    let clicked = hov && inp.left_pressed
+    if clicked {
+        ui.play_sfx(vfs, ui.theme.sfx_click)
+    } else if opts.disabled && r.contains(inp.mx, inp.my) && inp.left_pressed {
+        ui.play_sfx(vfs, ui.theme.sfx_denied)
+    }
+    UiWidgetResp { clicked, hovered: hov }
+}
+
+/// Draw a horizontal KotOR-styled navigation or stepper tab bar; returns `Some(tab_idx)` when clicked.
+pub fn UiRenderer.tab_bar(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    id_prefix: str,
+    r: UiRect,
+    labels: [str],
+    done_flags: [bool],
+    disabled_flags: [bool],
+    active_idx: u64,
+    scale: f32,
+) -> Option<u64> needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let n = labels.len()
+    if n == 0u64 {
+        return .None
+    }
+    let gap = 6.0f32 * scale
+    let tab_w = (r.w - gap * (n.to_f32() - 1.0f32)) / n.to_f32()
+    let clicked_idx: Option<u64> = .None
+    for i in 0u64..n {
+        let tr = UiRect { x: r.x + i.to_f32() * (tab_w + gap), y: r.y, w: tab_w, h: r.h }
+        let is_done = i < done_flags.len() && done_flags[i]
+        let is_dis = i < disabled_flags.len() && disabled_flags[i]
+        let is_act = i == active_idx
+        let text = if is_done && !is_act { "${labels[i]} *" } else { labels[i].clone() }
+        let resp = ui.button(
+            vfs, inp, "${id_prefix}_$i", tr, text,
+            UiButtonOpts { selected: is_act, disabled: is_dis, primary: is_act, icon: "", hotkey: "" },
+            scale,
+        )
+        if resp.clicked {
+            clicked_idx = .Some(i)
+        }
+    }
+    clicked_idx
+}
+
+/// Draw a modern KotOR-styled numeric stepper row (used for Attributes and Skills) with inline
+/// score, signed modifier, point cost badge, segmented meter, `-`/`+` buttons, and wheel support.
+pub fn UiRenderer.stepper_row(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    id_prefix: str,
+    r: UiRect,
+    spec: UiStepperSpec,
+    scale: f32,
+) -> UiStepperAction needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let pal = ui.theme.palette
+    let row_hov = r.contains(inp.mx, inp.my)
+    let active = spec.selected || row_hov
+
+    let bg = if spec.selected {
+        pal.surface_hover
+    } else if row_hov {
+        ui_rgba(pal.surface_hover.r, pal.surface_hover.g, pal.surface_hover.b, 0.35f32)
+    } else {
+        ui_rgba(pal.surface_card.r, pal.surface_card.g, pal.surface_card.b, 0.55f32)
+    }
+    ui.draw_rect(r.inset(2.0f32 * scale, 2.0f32 * scale), bg, .None)
+    let brdr = if spec.selected {
+        ui.theme.button_active
+    } else if row_hov {
+        ui.theme.button_frame
+    } else {
+        ui.theme.card_frame
+    }
+    ui.draw_gui_border(vfs, r, brdr, scale, if active { 0.96f32 } else { 0.68f32 }, false, .None)
+
+    let inner = r.inset(10.0f32 * scale, 5.0f32 * scale)
+    let btn_sz = 28.0f32 * scale
+    let mod_w = 42.0f32 * scale
+    let val_w = 38.0f32 * scale
+    let cost_w = 56.0f32 * scale
+
+    // Right side controls: [-] [val] [+] [mod] [cost]
+    let right_total = btn_sz * 2.0f32 + val_w + mod_w + cost_w + 18.0f32 * scale
+    let (left_area, right_area) = inner.split_right(right_total, 8.0f32 * scale)
+
+    // Left: label + recommended indicator + progress bar underneath
+    let (lbl_r, bar_r) = left_area.split_top(left_area.h * 0.58f32, 3.0f32 * scale)
+    let lbl_text = if spec.recommended { "${spec.label}  [REC]" } else { spec.label.clone() }
+    let lbl_col = if spec.selected { pal.highlight } else { pal.text_primary }
+    ui.draw_styled_text(vfs, .Label, lbl_text, lbl_r, scale, lbl_col, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(lbl_r))
+
+    // Segmented fill meter
+    let meter_h = 6.0f32 * scale
+    let meter_r = UiRect { x: bar_r.x, y: bar_r.y + (bar_r.h - meter_h) * 0.5f32, w: bar_r.w, h: meter_h }
+    ui.draw_rect(meter_r, ui_rgba(0.02f32, 0.08f32, 0.08f32, 0.90f32), .None)
+    let frac = if spec.fill_frac < 0.0f32 { 0.0f32 } else if spec.fill_frac > 1.0f32 { 1.0f32 } else { spec.fill_frac }
+    if frac > 0.005f32 {
+        let fill_col = if spec.selected { pal.highlight } else { pal.primary }
+        ui.draw_rect(UiRect { x: meter_r.x, y: meter_r.y, w: meter_r.w * frac, h: meter_r.h }, fill_col, .None)
+    }
+
+    // Right controls
+    let cy = right_area.y + (right_area.h - btn_sz) * 0.5f32
+    let dec_r = UiRect { x: right_area.x, y: cy, w: btn_sz, h: btn_sz }
+    let val_r = UiRect { x: dec_r.x + btn_sz + 4.0f32 * scale, y: right_area.y, w: val_w, h: right_area.h }
+    let inc_r = UiRect { x: val_r.x + val_w + 4.0f32 * scale, y: cy, w: btn_sz, h: btn_sz }
+    let mod_r = UiRect { x: inc_r.x + btn_sz + 6.0f32 * scale, y: right_area.y, w: mod_w, h: right_area.h }
+    let cost_r = UiRect { x: mod_r.x + mod_w + 4.0f32 * scale, y: right_area.y, w: cost_w, h: right_area.h }
+
+    let dec_resp = ui.button(vfs, inp, "${id_prefix}_dec", dec_r, "-", UiButtonOpts { selected: false, disabled: !spec.can_dec, primary: false, icon: "", hotkey: "" }, scale)
+    ui.draw_styled_text(vfs, .StatNum, spec.value_str, val_r, scale, pal.text_primary, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(val_r))
+    let inc_resp = ui.button(vfs, inp, "${id_prefix}_inc", inc_r, "+", UiButtonOpts { selected: false, disabled: !spec.can_inc, primary: false, icon: "", hotkey: "" }, scale)
+
+    let mod_col = if spec.mod_str.starts_with("+") && spec.mod_str != "+0" { pal.primary_bright } else if spec.mod_str.starts_with("-") { pal.delta_neg } else { pal.text_muted }
+    ui.draw_styled_text(vfs, .Label, spec.mod_str, mod_r, scale, mod_col, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(mod_r))
+    if spec.cost_str != "" {
+        ui.draw_styled_text(vfs, .Small, spec.cost_str, cost_r, scale, pal.text_muted, UI_ALIGN_RIGHT | UI_ALIGN_VCENTER, false, .Some(cost_r))
+    }
+
+    if dec_resp.clicked {
+        return .Dec
+    }
+    if inc_resp.clicked {
+        return .Inc
+    }
+    if row_hov {
+        if inp.wheel > 0.1f32 && spec.can_inc {
+            ui.play_sfx(vfs, ui.theme.sfx_click)
+            return .Inc
+        }
+        if inp.wheel < -0.1f32 && spec.can_dec {
+            ui.play_sfx(vfs, ui.theme.sfx_click)
+            return .Dec
+        }
+        if inp.left_pressed {
+            return .Focus
+        }
+    }
+    .None
+}
+
+/// Draw a key/value derived stat line with optional gold/red live delta preview (`delta_sign`: +1, -1, 0).
+pub fn UiRenderer.stat_row(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    r: UiRect,
+    label: str,
+    val_str: str,
+    delta_str: str,
+    delta_sign: i32,
+    scale: f32,
+) needs { std.sys.Fs, GpuHostSys } {
+    let pal = ui.theme.palette
+    ui.draw_styled_text(vfs, .Small, label, r, scale, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(r))
+    if delta_str != "" && delta_sign != 0i32 {
+        let dcol = if delta_sign > 0i32 { pal.delta_pos } else { pal.delta_neg }
+        ui.draw_styled_text(vfs, .Label, "$val_str  ($delta_str)", r, scale, dcol, UI_ALIGN_RIGHT | UI_ALIGN_VCENTER, false, .Some(r))
+    } else {
+        ui.draw_styled_text(vfs, .Label, val_str, r, scale, pal.text_primary, UI_ALIGN_RIGHT | UI_ALIGN_VCENTER, false, .Some(r))
+    }
+}
+
+/// Draw a progress bar (horizontal) framed by `theme.card_frame` with optional centered label.
+pub fn UiRenderer.progress_bar(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    r: UiRect,
+    frac_in: f32,
+    fill_col: UiRgba,
+    label: str,
+    scale: f32,
+) needs { std.sys.Fs, GpuHostSys } {
+    let pal = ui.theme.palette
+    let frac = if frac_in < 0.0f32 { 0.0f32 } else if frac_in > 1.0f32 { 1.0f32 } else { frac_in }
+    ui.draw_rect(r, ui_rgba(0.015f32, 0.035f32, 0.04f32, 0.90f32), .None)
+    let inner = r.inset(2.0f32 * scale, 2.0f32 * scale)
+    if frac > 0.002f32 {
+        ui.draw_rect(UiRect { x: inner.x, y: inner.y, w: inner.w * frac, h: inner.h }, fill_col, .Some(inner))
+    }
+    ui.draw_outline(r, if scale > 1.0f32 { scale } else { 1.0f32 }, pal.divider, .None)
+    if label != "" {
+        ui.draw_styled_text_shadow(vfs, .Badge, label, r, scale, k2_white(1.0f32), UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(r))
+    }
+}
+
+/// Draw a square KotOR-framed icon slot (`uibit_brdr_16{g,w,o}{c,e}`) with optional corner badge.
+pub fn UiRenderer.slot_tile(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    id: str,
+    r: UiRect,
+    icon: str,
+    state: UiSlotState,
+    badge: str,
+    scale: f32,
+) -> UiWidgetResp needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let hov = r.contains(inp.mx, inp.my)
+    if hov {
+        ui.note_hover(vfs, id)
+    }
+    ui.draw_rect(r.inset(2.0f32 * scale, 2.0f32 * scale), ui.theme.palette.surface_card, .None)
+
+    if icon != "" {
+        let ic_r = r.inset(4.0f32 * scale, 4.0f32 * scale)
+        let iinfo = ui.load_tex_info(vfs, icon)
+        if iinfo.tex_id != 0u32 {
+            let iflags = if iinfo.additive { 1u32 } else { 0u32 }
+            let tint = match state {
+                .Owned | .Focused => k2_white(1.0f32)
+                .Available => if hov { k2_white(1.0f32) } else { ui_rgba(0.72f32, 0.82f32, 0.80f32, 0.90f32) }
+                .Locked => if hov { ui_rgba(0.78f32, 0.48f32, 0.38f32, 0.95f32) } else { ui_rgba(0.50f32, 0.32f32, 0.26f32, 0.82f32) }
+            }
+            ui.draw_tex(ic_r, iinfo.tex_id, tint, iflags, .Some(ic_r))
+        }
+    }
+
+    let large_tile = r.w >= 64.0f32 * scale
+    let brdr = if hov || state == .Focused {
+        if large_tile { ui.theme.button_hover } else { ui.theme.slot_focus }
+    } else if state == .Owned {
+        if large_tile { ui.theme.button_active } else { ui.theme.slot_owned }
+    } else if state == .Available {
+        if large_tile { ui.theme.button_frame } else { ui.theme.slot_avail }
+    } else {
+        ui.theme.slot_locked
+    }
+    ui.draw_gui_border(vfs, r, brdr, scale, 1.0f32, false, .None)
+
+    if badge != "" {
+        let br = r.inset(4.0f32 * scale, 2.0f32 * scale)
+        ui.draw_styled_text_shadow(vfs, .Badge, badge, br, scale, ui.theme.palette.highlight, UI_ALIGN_RIGHT | UI_ALIGN_BOTTOM, false, .Some(br))
+    }
+
+    let clicked = hov && inp.left_pressed
+    if clicked {
+        ui.play_sfx(vfs, ui.theme.sfx_click)
+    }
+    UiWidgetResp { clicked, hovered: hov }
+}
+
+/// Draw a slim themed vertical scrollbar only when `total > visible`.
+pub fn UiRenderer.draw_slim_scrollbar(
+    mut ui: UiRenderer,
+    r: UiRect,
+    scroll: u64,
+    total: u64,
+    visible: u64,
+    scale: f32,
+) needs { GpuHostSys } {
+    if total <= visible || r.w <= 2.0f32 || r.h <= 8.0f32 {
+        return
+    }
+    let pal = ui.theme.palette
+    ui.draw_rect(r, ui_rgba(pal.primary.r * 0.15f32, pal.primary.g * 0.15f32, pal.primary.b * 0.15f32, 0.65f32), .None)
+    let frac_h = visible.to_f32() / total.to_f32()
+    let thumb_h = if r.h * frac_h < 22.0f32 * scale { 22.0f32 * scale } else { r.h * frac_h }
+    let max_scroll = total - visible
+    let frac_y = if max_scroll > 0u64 { scroll.to_f32() / max_scroll.to_f32() } else { 0.0f32 }
+    let ty = r.y + (r.h - thumb_h) * frac_y
+    ui.draw_rect(UiRect { x: r.x + 1.0f32, y: ty, w: r.w - 2.0f32, h: thumb_h }, pal.primary, .None)
+}
+
+/// Draw a scrollable KotOR-styled list with optional icons, secondary right-aligned text,
+/// hardware scissor clipping, wheel scrolling, and click selection. Returns `Some(row_idx)` on click.
+pub fn UiRenderer.scroll_list(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    id_prefix: str,
+    r: UiRect,
+    rows: [UiListItem],
+    mut scroll: u64,
+    selected: u64,
+    row_h: f32,
+    scale: f32,
+) -> Option<u64> needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let pal = ui.theme.palette
+    ui.draw_rect(r.inset(2.0f32 * scale, 2.0f32 * scale), pal.surface_card, .None)
+    ui.draw_gui_border(vfs, r, ui.theme.card_frame, scale, 0.90f32, false, .None)
+
+    let inner = r.inset(8.0f32 * scale, 8.0f32 * scale)
+    let eff_row_h = if row_h > 18.0f32 { row_h } else { 32.0f32 * scale }
+    let vis_f = inner.h / eff_row_h
+    let visible: u64 = if vis_f >= 1.0f32 { vis_f.to_u64() } else { 1u64 }
+    let total = rows.len()
+
+    if r.contains(inp.mx, inp.my) {
+        if inp.wheel < -0.1f32 && scroll + visible < total {
+            scroll = scroll + 1u64
+        } else if inp.wheel > 0.1f32 && scroll > 0u64 {
+            scroll = scroll - 1u64
+        }
+    }
+    if total <= visible {
+        scroll = 0u64
+    } else if scroll > total - visible {
+        scroll = total - visible
+    }
+
+    let need_sb = total > visible
+    let sb_w = if need_sb { 8.0f32 * scale } else { 0.0f32 }
+    let content_r = UiRect {
+        x: inner.x,
+        y: inner.y,
+        w: inner.w - (if need_sb { sb_w + 6.0f32 * scale } else { 0.0f32 }),
+        h: inner.h,
+    }
+
+    let clicked: Option<u64> = .None
+    for vi in 0u64..visible {
+        let idx = scroll + vi
+        if idx >= total { break }
+        let item = rows[idx]
+        let rr = UiRect {
+            x: content_r.x,
+            y: content_r.y + vi.to_f32() * eff_row_h,
+            w: content_r.w,
+            h: eff_row_h - 3.0f32 * scale,
+        }
+        let is_sel = idx == selected
+        let hov = rr.contains(inp.mx, inp.my) && content_r.contains(inp.mx, inp.my)
+        if hov {
+            ui.note_hover(vfs, "${id_prefix}_$idx")
+        }
+        if is_sel {
+            ui.draw_rect(rr, pal.surface_hover, .Some(content_r))
+            ui.draw_outline(rr, if scale > 1.0f32 { scale } else { 1.0f32 }, pal.highlight, .Some(content_r))
+        } else if hov {
+            ui.draw_rect(rr, ui_rgba(pal.surface_hover.r, pal.surface_hover.g, pal.surface_hover.b, 0.42f32), .Some(content_r))
+        }
+
+        let tx_x = rr.x + 8.0f32 * scale
+        if item.icon != "" {
+            let ic_sz = rr.h - 4.0f32 * scale
+            let ic_r = UiRect { x: rr.x + 4.0f32 * scale, y: rr.y + 2.0f32 * scale, w: ic_sz, h: ic_sz }
+            let iinfo = ui.load_tex_info(vfs, item.icon)
+            if iinfo.tex_id != 0u32 {
+                let iflags = if iinfo.additive { 1u32 } else { 0u32 }
+                ui.draw_tex(ic_r, iinfo.tex_id, k2_white(1.0f32), iflags, .Some(content_r))
+            }
+            tx_x = ic_r.x + ic_sz + 8.0f32 * scale
+        }
+
+        let sub_w = if item.sublabel != "" { 82.0f32 * scale } else { 0.0f32 }
+        let lbl_r = UiRect { x: tx_x, y: rr.y, w: (rr.x + rr.w) - tx_x - sub_w - 6.0f32 * scale, h: rr.h }
+        let tcol = if is_sel || item.accent_gold {
+            pal.highlight
+        } else if item.muted {
+            pal.text_muted
+        } else if hov {
+            pal.text_primary
+        } else {
+            pal.text_body
+        }
+        ui.draw_styled_text(vfs, .Label, item.label, lbl_r, scale, tcol, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(content_r))
+
+        if item.sublabel != "" {
+            let sr = UiRect { x: rr.x + rr.w - sub_w - 6.0f32 * scale, y: rr.y, w: sub_w, h: rr.h }
+            ui.draw_styled_text(vfs, .Small, item.sublabel, sr, scale, pal.text_muted, UI_ALIGN_RIGHT | UI_ALIGN_VCENTER, false, .Some(content_r))
+        }
+
+        if hov && inp.left_pressed {
+            ui.play_sfx(vfs, ui.theme.sfx_click)
+            clicked = .Some(idx)
+        }
+    }
+
+    if need_sb {
+        let sb_r = UiRect { x: inner.x + inner.w - sb_w, y: inner.y, w: sb_w, h: inner.h }
+        ui.draw_slim_scrollbar(sb_r, scroll, total, visible, scale)
+    }
+    clicked
+}
+
+/// Draw a scrollable wrapped text description card with automatic scrollbar hiding.
+pub fn UiRenderer.text_box(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    r: UiRect,
+    text: str,
+    mut scroll: u64,
+    scale: f32,
+) needs { std.sys.Fs, GpuHostSys } {
+    let pal = ui.theme.palette
+    ui.draw_rect(r.inset(2.0f32 * scale, 2.0f32 * scale), pal.surface_card, .None)
+    ui.draw_gui_border(vfs, r, ui.theme.card_frame, scale, 0.88f32, false, .None)
+
+    let inner = r.inset(10.0f32 * scale, 10.0f32 * scale)
+    let sb_w = 8.0f32 * scale
+    let (lines, lh) = ui.measure_styled_wrap(vfs, .Body, text, inner.w - sb_w - 6.0f32 * scale, scale)
+    let eff_lh = if lh > 8.0f32 { lh } else { 18.0f32 * scale }
+    let vis_f = inner.h / eff_lh
+    let visible: u64 = if vis_f >= 1.0f32 { vis_f.to_u64() } else { 1u64 }
+    let total = lines.len()
+
+    if r.contains(inp.mx, inp.my) {
+        if inp.wheel < -0.1f32 && scroll + visible < total {
+            scroll = scroll + 1u64
+        } else if inp.wheel > 0.1f32 && scroll > 0u64 {
+            scroll = scroll - 1u64
+        }
+    }
+    if total <= visible {
+        scroll = 0u64
+    } else if scroll > total - visible {
+        scroll = total - visible
+    }
+
+    let need_sb = total > visible
+    let content_r = UiRect {
+        x: inner.x,
+        y: inner.y,
+        w: inner.w - (if need_sb { sb_w + 6.0f32 * scale } else { 0.0f32 }),
+        h: inner.h,
+    }
+
+    for vi in 0u64..visible {
+        let idx = scroll + vi
+        if idx >= total { break }
+        let lr = UiRect { x: content_r.x, y: content_r.y + vi.to_f32() * eff_lh, w: content_r.w, h: eff_lh + 2.0f32 }
+        ui.draw_styled_text(vfs, .Body, lines[idx], lr, scale, pal.text_body, UI_ALIGN_LEFT | UI_ALIGN_TOP, false, .Some(content_r))
+    }
+
+    if need_sb {
+        let sb_r = UiRect { x: inner.x + inner.w - sb_w, y: inner.y, w: sb_w, h: inner.h }
+        ui.draw_slim_scrollbar(sb_r, scroll, total, visible, scale)
+    }
+}
+
+/// Draw a KotOR-styled single-line text input box (for Character Name or Inventory search).
+pub fn UiRenderer.text_input(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    id: str,
+    r: UiRect,
+    value: str,
+    placeholder: str,
+    focused: bool,
+    scale: f32,
+) -> UiWidgetResp needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let pal = ui.theme.palette
+    let hov = r.contains(inp.mx, inp.my)
+    if hov {
+        ui.note_hover(vfs, id)
+    }
+    ui.draw_rect(r.inset(2.0f32 * scale, 2.0f32 * scale), ui_rgba(0.01f32, 0.035f32, 0.038f32, 0.94f32), .None)
+    let brdr = if focused { ui.theme.button_active } else if hov { ui.theme.button_hover } else { ui.theme.card_frame }
+    ui.draw_gui_border(vfs, r, brdr, scale, 0.96f32, false, .None)
+
+    let inner = r.inset(10.0f32 * scale, 2.0f32 * scale)
+    if value == "" && !focused {
+        ui.draw_styled_text(vfs, .Label, placeholder, inner, scale, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(inner))
+    } else {
+        let blink = focused && (std.f64.sin(ui.pulse_time.to_f64() * 6.0) >= 0.0)
+        let shown = if blink { "${value}_" } else { value.clone() }
+        ui.draw_styled_text(vfs, .Label, shown, inner, scale, pal.text_primary, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(inner))
+    }
+
+    let clicked = hov && inp.left_pressed
+    if clicked {
+        ui.play_sfx(vfs, ui.theme.sfx_click)
+    }
+    UiWidgetResp { clicked, hovered: hov }
+}
+
+/// Draw a centered modal confirmation dialog with dimmed scrim and keyboard/mouse support.
+pub fn UiRenderer.modal_confirm(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    inp: UiInputFrame,
+    vw: f32,
+    vh: f32,
+    spec: UiConfirmSpec,
+    focus_cancel: bool,
+    scale: f32,
+) -> UiConfirmAction needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let pal = ui.theme.palette
+    let screen_r = UiRect { x: 0.0f32, y: 0.0f32, w: vw, h: vh }
+    ui.draw_rect(screen_r, pal.scrim, .None)
+
+    let mr = screen_r.center_box(460.0f32 * scale, 190.0f32 * scale)
+    let inner = ui.draw_panel(vfs, mr, spec.title, true, scale)
+    let (msg_r, btn_row) = inner.split_bottom(38.0f32 * scale, 12.0f32 * scale)
+    ui.draw_styled_text(vfs, .Body, spec.message, msg_r, scale, pal.text_body, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, true, .Some(msg_r))
+
+    let (ok_r, can_r) = btn_row.columns2(0.5f32, 12.0f32 * scale)
+    let ok_resp = ui.button(vfs, inp, "modal_ok", ok_r, spec.ok_label, UiButtonOpts { selected: !focus_cancel, disabled: false, primary: true, icon: "", hotkey: "" }, scale)
+    let can_resp = ui.button(vfs, inp, "modal_cancel", can_r, spec.cancel_label, UiButtonOpts { selected: focus_cancel, disabled: false, primary: false, icon: "", hotkey: "" }, scale)
+
+    if ok_resp.clicked || (inp.has_key(KL_KEY_RETURN) && !focus_cancel) {
+        return .Confirm
+    }
+    if can_resp.clicked || inp.has_key(KL_KEY_ESC) || (inp.has_key(KL_KEY_RETURN) && focus_cancel) {
+        return .Cancel
+    }
+    .None
+}
+
+/// Render any deferred tooltip queued during the frame, clamped neatly inside the viewport.
+pub fn UiRenderer.flush_tooltips(
+    mut ui: UiRenderer,
+    vfs: Vfs,
+    vw: f32,
+    vh: f32,
+    scale: f32,
+) needs { std.sys.Fs, GpuHostSys } {
+    let anchor = UiRect.zero()
+    let tip_title = ""
+    let tip_body = ""
+    if ui.pending_tooltip is .Some(tip) {
+        anchor = tip.anchor
+        tip_title = tip.title.clone()
+        tip_body = tip.body.clone()
+    } else {
+        return
+    }
+    ui.pending_tooltip = .None
+
+    let pal = ui.theme.palette
+    let pad = 10.0f32 * scale
+    let max_w = 300.0f32 * scale
+    let (body_lines, lh) = ui.measure_styled_wrap(vfs, .Small, tip_body, max_w - pad * 2.0f32, scale)
+    let title_h = if tip_title != "" { 22.0f32 * scale } else { 0.0f32 }
+    let body_h = body_lines.len().to_f32() * lh
+    let tw = max_w
+    let th = pad * 2.0f32 + title_h + body_h + (if tip_title != "" && !body_lines.is_empty() { 4.0f32 * scale } else { 0.0f32 })
+
+    let tx = anchor.x + anchor.w + 10.0f32 * scale
+    let ty = anchor.y
+    if anchor.y < vh * 0.20f32 {
+        // Place tooltips below top-bar controls so they never obscure neighboring HUD buttons.
+        tx = anchor.x + (anchor.w - tw) * 0.5f32
+        ty = anchor.y + anchor.h + 8.0f32 * scale
+    } else if tx + tw > vw - 8.0f32 {
+        tx = anchor.x - tw - 10.0f32 * scale
+    }
+    if tx + tw > vw - 8.0f32 { tx = vw - tw - 8.0f32 }
+    if tx < 8.0f32 { tx = 8.0f32 }
+    if ty + th > vh - 8.0f32 { ty = vh - th - 8.0f32 }
+    if ty < 8.0f32 { ty = 8.0f32 }
+
+    let tr = UiRect { x: tx, y: ty, w: tw, h: th }
+    ui.draw_rect(tr.inset(2.0f32 * scale, 2.0f32 * scale), ui_rgba(0.012f32, 0.036f32, 0.040f32, 0.96f32), .None)
+    ui.draw_gui_border(vfs, tr, ui.theme.tooltip_frame, scale, 1.0f32, false, .None)
+
+    let inner = tr.inset(pad, pad)
+    if tip_title != "" {
+        let (title_r, body_r) = inner.split_top(title_h, 4.0f32 * scale)
+        ui.draw_styled_text(vfs, .Label, tip_title, title_r, scale, pal.highlight, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(title_r))
+        ui.draw_styled_text(vfs, .Small, tip_body, body_r, scale, pal.text_body, UI_ALIGN_LEFT | UI_ALIGN_TOP, true, .Some(body_r))
+    } else {
+        ui.draw_styled_text(vfs, .Small, tip_body, inner, scale, pal.text_body, UI_ALIGN_LEFT | UI_ALIGN_TOP, true, .Some(inner))
+    }
+}

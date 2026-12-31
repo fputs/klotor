@@ -7,6 +7,7 @@ Package {
             common: Link {
                 c_sources: [
                     "c_host/kl_gpu.c",
+                    "c_host/kl_font.c",
                     "c_host/kl_audio.c",
                     "c_host/kl_video.c",
                 ]

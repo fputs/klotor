@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/klotor_banner.png" alt="KlotOR — A clean-room Odyssey engine written in Blood" width="100%" />
+</p>
+
 # KlotOR
 
 A clean-room, native 64-bit reimplementation of the Odyssey Engine for *Star Wars: Knights of the Old Republic II — The Sith Lords* (KotOR 2) targeting **Linux and Windows**, inspired by OpenMW and written in **[Blood](https://github.com/anomalyco/blood) (`0.0.23`)** with thin ISO C11 FFI hosts wrapping **SDL3 (`SDL_GPU`)**, **OpenAL Soft**, and **FFmpeg**.
@@ -78,7 +82,19 @@ By default, KlotOR auto-detects KotOR 2 installs on Linux (Steam) and Windows (S
 ./klotor inspect dialog.tlk
 ```
 
-### Explore a 3D Module (Animated Characters, Walkmesh, Doors, Triggers & 3D Audio)
+### Play KotOR 2 (Main Menu → Character Creation → Prologue / Peragus)
+
+```sh
+# Launch directly into the 3D animated Main Menu (also default when run with no arguments)
+./klotor
+./klotor play
+
+# Jump straight to Character Creation or capture deterministic headless UI renders
+./klotor play --screen chargen
+./klotor play --screenshot /tmp/klotor_menu.ppm --frames 5
+```
+
+### Explore a 3D Module Directly (HUD, Dialogue, Inventory, Journal & 3D Audio)
 
 ```sh
 # Interactive third-person walkmesh mode (defaults to 101per — Peragus Administration Level)
@@ -117,24 +133,24 @@ By default, KlotOR auto-detects KotOR 2 installs on Linux (Steam) and Windows (S
 ./klotor play-audio c_boma_atk --seconds 0
 ```
 
-#### Viewer Controls
+#### Controls
+- **Left-Click (3D World / HUD):** Click HUD buttons, party portraits, or 3D NPCs/doors/containers (click once to target with reticle, double-click or press `F` to interact)
 - **Right-Click + Drag:** Hold to orbit camera (third-person) or free-look (free-fly); release to free cursor
 - **Left + Right Click (held):** Walk forward while steering camera (KotOR-style)
 - **Mouse Wheel:** Zoom camera distance in third-person mode
 - **W / A / S / D:** Walk along walkmesh (third-person, smooth character turning) or fly horizontally (free-fly)
-- **Q / E:** Orbit camera left / right (third-person) or move down / up (free-fly, with `Space` / `C`)
+- **Q / E:** Orbit camera left / right (third-person) or move down / up (free-fly)
 - **Shift:** Run (third-person) or `3.5×` speed boost (free-fly)
-- **F / Shift+F:** Interact with nearest transition, door (`Locked` enforced authentically, firing `OnFailToOpen`), usable placeable (`OnUsed`), or NPC (`OnDialogue`); hold **Shift+F** to force-unlock & open a locked door/placeable
-- **Space (during inline Bink cutscene):** Skip script-queued movie without quitting the viewer
+- **Tab:** Switch active party leader (or click party portraits)
+- **Space:** Toggle Tactical Pause (or skip/continue inline Bink cutscenes & spoken dialogue lines)
+- **U / I / C / J / B / M:** Open Equipment (dual weapon sets + 3D gear), Inventory, Character Sheet, Journal, Messages, or Area Map
+- **1–9 (in Dialogue / Computer Terminal):** Select numbered conversation replies
+- **F / Shift+F:** Interact with targeted/nearest transition, door (`Locked` enforced authentically, firing `OnFailToOpen`), usable placeable / loot container, or NPC (`OnDialogue`); hold **Shift+F** to force-unlock
 - **T:** Play a `.lip` facial sync + voice demo on the Player Character head
-- **G:** Drop the Player Character + party onto the walkable floor under the camera (handy in intro cutscene spawns like `101per`'s sealed Kolto tank)
-- **F10 (`klotor-debug` only):** Save QA snapshot (`latest_frame.png` + `latest_state.json`) to `/tmp/klotor_debug` (`%TEMP%\klotor_debug` on Windows)
-- **F9 (`klotor-debug` only):** Toggle Live Mirror (`live.png` + `live_state.json` refreshed periodically)
-- **Tab:** Toggle between Third-Person Walkmesh Camera and Free-Fly Debug Camera
-- **Arrow Keys:** Keyboard camera look
-- **L:** Toggle baked lightmaps vs. hemisphere shading
-- **M:** Toggle room walkmesh (`.wok`) wireframe overlay (green = walkable, orange = non-walkable)
-- **Esc:** Quit (or release mouse capture if held)
+- **G:** Drop the Player Character + party onto the walkable floor under the camera
+- **F3 / F6 / F7:** Debug toggles — Free-Fly Debug Camera (`F3`), Walkmesh Wireframe (`F6`), Baked Lightmaps (`F7`)
+- **F10 / F9 (`klotor-debug` only):** Save QA snapshot (`F10`) or toggle Live Mirror (`F9`) to `/tmp/klotor_debug` (`%TEMP%\klotor_debug` on Windows)
+- **Esc:** Close open panel, abort skippable dialogue, or toggle Pause/Options menu
 
 ---
 
@@ -148,11 +164,11 @@ Every module is documented in [docs/README.md](docs/README.md) as a live context
 
 KlotOR follows a multi-track plan documented in [ROADMAP.md](ROADMAP.md):
 
-1. **Track A — Dual-Game Parity (Milestones 1–7):** Accurate KotOR 2 + TSLRCM recreation (Milestones 1–3 complete; Milestones 4–6 in progress) followed immediately by full KotOR 1 (`GameProfile.Kotor1`) parity and the adaptive in-game Engine Shell.
-2. **Track B — Core Experience (Milestones 8–10):** Widescreen/HiDPI UI, high-refresh-rate simulation, native controller/Steam Deck mode, and opt-in QoL + in-game save inspector across both games.
-3. **Track C — Offline In-Game Modding (Milestones 11–13):** Virtual TSLPatcher/HoloPatcher (`changes.ini`), lifted legacy limits, K1/K2-themed in-game Mod Manager (Workshop & local auto-detection), and native modding SDK.
-4. **Track D — Visual & Audio Enhancements (Milestones 14–16):** Dedicated fidelity, dynamic lighting/shadows/post-FX, optional PBR/shader hooks, and 3D spatial audio track.
-5. **Track E — Platform Expansion (Milestone 17):** macOS (Apple Silicon & Intel) Metal support.
+1. **Track A — Dual-Game Parity & Playable Foundation (Milestones 1–8):** Accurate KotOR 2 + TSLRCM recreation (Milestones 1–4 complete; Milestones 5–6 next), full KotOR 1 (`GameProfile.Kotor1`) parity + adaptive Engine Shell (Milestone 7), and a dedicated **UI/UX Polish & Flow Pass** across all screens once both games are playable (Milestone 8).
+2. **Track B — Core Experience (Milestones 9–11):** Widescreen/HiDPI display & media, high-refresh-rate simulation, native controller/Steam Deck mode, and opt-in QoL + in-game save inspector across both games.
+3. **Track C — Offline In-Game Modding (Milestones 12–14):** Virtual TSLPatcher/HoloPatcher (`changes.ini`), lifted legacy limits, K1/K2-themed in-game Mod Manager (Workshop & local auto-detection), and native modding SDK.
+4. **Track D — Visual & Audio Enhancements (Milestones 15–17):** Dedicated fidelity, dynamic lighting/shadows/post-FX, optional PBR/shader hooks, and 3D spatial audio track.
+5. **Track E — Platform Expansion (Milestone 18):** macOS (Apple Silicon & Intel) Metal support.
 
 See [ROADMAP.md](ROADMAP.md) for the full milestone checklist.
 

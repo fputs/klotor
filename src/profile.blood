@@ -36,8 +36,10 @@ pub const RES_FAC: u16 = 2038u16
 pub const RES_UTE: u16 = 2040u16
 pub const RES_UTD: u16 = 2042u16
 pub const RES_UTP: u16 = 2044u16
-pub const RES_GIC: u16 = 2047u16
-pub const RES_GUI: u16 = 2048u16
+/// Odyssey GUI layout (`GUI V3.2`, stored in `data/gui.bif` under ResType `2047` in KotOR 1/2).
+pub const RES_GUI: u16 = 2047u16
+/// Alternate Aurora GUI ResType (`2048`).
+pub const RES_GUI_ALT: u16 = 2048u16
 pub const RES_UTM: u16 = 2051u16
 pub const RES_DWK: u16 = 2052u16
 pub const RES_PWK: u16 = 2053u16
@@ -113,7 +115,7 @@ pub fn res_type_ext(res_type: u16) -> str {
         2040u16 => "ute"
         2042u16 => "utd"
         2044u16 => "utp"
-        2047u16 => "gic"
+        2047u16 => "gui"
         2048u16 => "gui"
         2051u16 => "utm"
         2052u16 => "dwk"
@@ -163,8 +165,8 @@ pub fn ext_to_res_type(ext: str) -> Option<u16> {
     if e == "ute" { return .Some(RES_UTE) }
     if e == "utd" { return .Some(RES_UTD) }
     if e == "utp" { return .Some(RES_UTP) }
-    if e == "gic" { return .Some(RES_GIC) }
     if e == "gui" { return .Some(RES_GUI) }
+    if e == "gic" { return .Some(RES_GUI) }
     if e == "utm" { return .Some(RES_UTM) }
     if e == "dwk" { return .Some(RES_DWK) }
     if e == "pwk" { return .Some(RES_PWK) }

@@ -1,0 +1,1188 @@
+namespace klotor
+
+/// State shared across KlotOR's Native-Styled Modern RPG panels (Equipment, Inventory, Character,
+/// Journal, Messages, Map) and Placeable Loot Container modal.
+@derive(Show)
+pub struct PanelUiState {
+    pub active_panel: PanelKind
+    pub inv_filter: ItemCategory
+    pub inv_selected: u64
+    pub inv_scroll: u64
+    pub inv_desc_scroll: u64
+    pub inv_search: str
+    pub inv_search_focused: bool
+    pub equip_slot_selected: i32
+    pub equip_selected_row: u64
+    pub equip_scroll: u64
+    pub jrl_completed_tab: bool
+    /// `0` = Time, `1` = Name, `2` = Priority, `3` = Planet.
+    pub jrl_sort: u8
+    pub jrl_selected: u64
+    pub jrl_scroll: u64
+    pub jrl_desc_scroll: u64
+    /// `0` = Dialog, `1` = Feedback, `2` = Combat, `3` = Effects.
+    pub msg_tab: u8
+    pub msg_scroll: u64
+    pub map_note_idx: u64
+    pub container_selected: u64
+    pub container_scroll: u64
+    pub container_give_mode: bool
+    pub char_yaw_offset: f32
+    pub char_dragging: bool
+    pub char_drag_last_x: f32
+    pub char_vp_rect: UiRect
+    /// `0` = Overview, `1` = Feats (Owned Only), `2` = Force Powers.
+    pub char_subtab: u8
+    pub char_feat_browser: FeatBrowserState
+    pub char_power_selected: u64
+    pub char_power_scroll: u64
+    pub char_power_desc_scroll: u64
+}
+
+pub fn PanelUiState.new(kind: PanelKind) -> PanelUiState {
+    PanelUiState {
+        active_panel: kind,
+        inv_filter: .All,
+        inv_selected: 0u64,
+        inv_scroll: 0u64,
+        inv_desc_scroll: 0u64,
+        inv_search: "",
+        inv_search_focused: false,
+        equip_slot_selected: EQUIP_SLOT_RWEAPON,
+        equip_selected_row: 0u64,
+        equip_scroll: 0u64,
+        jrl_completed_tab: false,
+        jrl_sort: 0u8,
+        jrl_selected: 0u64,
+        jrl_scroll: 0u64,
+        jrl_desc_scroll: 0u64,
+        msg_tab: 1u8,
+        msg_scroll: 0u64,
+        map_note_idx: 0u64,
+        container_selected: 0u64,
+        container_scroll: 0u64,
+        container_give_mode: false,
+        char_yaw_offset: 0.0f32,
+        char_dragging: false,
+        char_drag_last_x: 0.0f32,
+        char_vp_rect: UiRect.zero(),
+        char_subtab: 0u8,
+        char_feat_browser: FeatBrowserState.new(),
+        char_power_selected: 0u64,
+        char_power_scroll: 0u64,
+        char_power_desc_scroll: 0u64,
+    }
+}
+
+/// Cached `charrec_light.mdl` camera/emitter rig for the Character panel's live 3D alignment aura viewport.
+pub struct CharacterPanelRig {
+    pub rig_model: Option<MdlModel>
+    pub particles: ParticleSystem
+    pub active_alignment: i32
+    pub elapsed: f32
+}
+
+priv fn alignment_anim_name(alignment: i32) -> str {
+    if alignment <= 4i32 {
+        "evil"
+    } else if alignment >= 96i32 {
+        "good"
+    } else {
+        let step = (alignment + 2i32) / 5i32
+        let clamped = if step < 1i32 { 1i32 } else if step > 19i32 { 19i32 } else { step }
+        "align$clamped"
+    }
+}
+
+priv fn apply_rig_alignment_anim(mut rm: MdlModel, alignment: i32) {
+    let want = alignment_anim_name(alignment)
+    let anim_idx: i64 = -1i64
+    for ai in 0u64..rm.animations.len() {
+        if ascii_lower(rm.animations[ai].name) == want {
+            anim_idx = ai.to_i64()
+            break
+        }
+    }
+    if anim_idx < 0i64 { return }
+    let an_nodes = rm.animations[anim_idx.to_u64()].nodes
+    for ei in 0u64..rm.emitters.len() {
+        let ename = ascii_lower(rm.emitters[ei].node_name)
+        for an in an_nodes {
+            if ascii_lower(an.node_name) == ename {
+                if an.em_birthrate is .Some(v) { rm.emitters[ei].birthrate = v }
+                if an.em_rand_birthrate is .Some(v) { rm.emitters[ei].rand_birthrate = v }
+                if an.em_life_exp is .Some(v) { rm.emitters[ei].life_exp = v }
+                if an.em_alpha_mid is .Some(v) { rm.emitters[ei].alpha_mid = v }
+                if an.em_color_start is .Some(c) { rm.emitters[ei].color_start = c }
+                if an.em_color_mid is .Some(c) { rm.emitters[ei].color_mid = c }
+                if an.em_color_end is .Some(c) { rm.emitters[ei].color_end = c }
+                break
+            }
+        }
+    }
+}
+
+pub fn CharacterPanelRig.load(vfs: Vfs) -> CharacterPanelRig needs { std.sys.Fs, GpuHostSys } {
+    let rig_opt: Option<MdlModel> = {
+        let raw_opt: Option<Vec<u8>> = try {
+            vfs.read_resource("charrec_light.mdl")?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if raw_opt is .Some(bytes) {
+            try {
+                Option.Some(parse_mdl(bytes, [], vfs.profile)?)
+            } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+        } else {
+            Option.None
+        }
+    }
+    let init_align = 50i32
+    let ps = match move rig_opt {
+        .Some(rm) => {
+            apply_rig_alignment_anim(mut rm, init_align)
+            let p = ParticleSystem.from_model(vfs, rm)
+            let dummy_lib = AnimLibrary.new()
+            let pose = evaluate_model_pose(rm, dummy_lib, AnimPlayer.new("default", true), .None, false)
+            p.prewarm(rm, pose, 3.0f32)
+            rig_opt = .Some(move rm)
+            move p
+        }
+        .None => {
+            rig_opt = .None
+            ParticleSystem.empty()
+        }
+    }
+    CharacterPanelRig {
+        rig_model: rig_opt,
+        particles: ps,
+        active_alignment: init_align,
+        elapsed: 0.0f32,
+    }
+}
+
+/// Result emitted from an RPG panel frame.
+@derive(Copy, Eq, Show)
+pub enum PanelResult {
+    KeepOpen
+    Close
+    EquipmentChanged
+}
+
+priv fn panel_tlk(tlk: Option<TlkTable>, sr: u32, fallback: str) -> str {
+    if tlk is .Some(t) {
+        if t.get_text(sr) is .Some(s) {
+            let cleaned = strip_odyssey_brace_tags(s)
+            if cleaned != "" { return cleaned }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn fmt_signed_mod(m: i32) -> str {
+    if m >= 0i32 { "+$m" } else { "$m" }
+}
+
+priv fn resolve_force_mastery_text(tlk: Option<TlkTable>, sh: CharacterSheet) -> str {
+    if sh.alignment >= 75i32 {
+        let sr = if sh.class_id == CLASS_JEDI_GUARDIAN { 114161u32 } else if sh.class_id == CLASS_JEDI_CONSULAR { 114162u32 } else { 114163u32 }
+        panel_tlk(tlk, sr, "Light Side Mastery")
+    } else if sh.alignment <= 25i32 {
+        let sr = if sh.class_id == CLASS_JEDI_GUARDIAN { 114164u32 } else if sh.class_id == CLASS_JEDI_CONSULAR { 114165u32 } else { 114166u32 }
+        panel_tlk(tlk, sr, "Dark Side Mastery")
+    } else {
+        ""
+    }
+}
+
+priv fn area_display_title(world: WorldState, tlk: Option<TlkTable>) -> str {
+    if world.area_map.area_name_inline != "" {
+        return strip_odyssey_brace_tags(world.area_map.area_name_inline)
+    }
+    if world.area_map.area_name_strref != 0xFFFF_FFFFu32 {
+        if tlk is .Some(t) {
+            if t.get_text(world.area_map.area_name_strref) is .Some(s) {
+                let c = strip_odyssey_brace_tags(s)
+                if c != "" { return c }
+            }
+        }
+    }
+    world.module_name.clone()
+}
+
+priv fn north_axis_angle(north_axis: i32) -> f32 {
+    match north_axis {
+        1i32 => 3.14159265f32
+        2i32 => -1.57079633f32
+        3i32 => 1.57079633f32
+        _ => 0.0f32
+    }
+}
+
+priv fn panel_kind_idx(k: PanelKind) -> u64 {
+    match k {
+        .Equipment => 0u64
+        .Inventory => 1u64
+        .Character => 2u64
+        .Journal => 3u64
+        .Messages => 4u64
+        .Map => 5u64
+    }
+}
+
+priv fn item_matches_filter(it: ItemInstance, filter: ItemCategory, search_low: str) -> bool {
+    let cat_ok = match filter {
+        .All => true
+        _ => it.category == filter
+    }
+    if !cat_ok { return false }
+    if search_low == "" { return true }
+    ascii_lower(it.name).contains(search_low) || ascii_lower(it.tag).contains(search_low)
+}
+
+/// Step & draw KlotOR's Native-Styled Modern RPG panel suite (Equipment, Inventory, Character,
+/// Journal, Messages, Map) with shared responsive top navigation bar.
+pub fn step_and_draw_rpg_panel(
+    mut st: PanelUiState,
+    vfs: Vfs,
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    world: WorldState,
+    mut session: SessionState,
+    inp: UiInputFrame,
+    mut ui: UiRenderer,
+) -> PanelResult needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    // Enable text input only when Inventory or Character Feats search box is focused
+    let want_search_text = (st.active_panel == .Inventory && st.inv_search_focused)
+        || (st.active_panel == .Character && st.char_subtab == 1u8 && st.char_feat_browser.search_focused)
+    GpuHostSys.set_text_input(if want_search_text { 1u32 } else { 0u32 })
+
+    if inp.has_key(KL_KEY_ESC) {
+        if st.inv_search_focused {
+            st.inv_search_focused = false
+            return .KeepOpen
+        }
+        if st.char_feat_browser.search_focused {
+            st.char_feat_browser.search_focused = false
+            return .KeepOpen
+        }
+        GpuHostSys.set_text_input(0u32)
+        ui.play_sfx(vfs, ui.theme.sfx_click)
+        return .Close
+    }
+
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+    let pal = ui.theme.palette
+
+    ui.draw_rect(UiRect { x: 0.0f32, y: 0.0f32, w: m.vw, h: m.vh }, pal.scrim, .None)
+
+    let outer = UiRect.safe_modal_frame(m.vw, m.vh, 1340.0f32 * s, m.pad_lg)
+    let (top_bar_r, panel_r) = outer.split_top(m.header_h, m.gap)
+    let (tabs_r, top_right_r) = top_bar_r.split_right(260.0f32 * s, m.gap)
+
+    // Shared 6-tab navigation bar
+    let tab_labels: [str; 6] = [
+        ui.theme.tlk_label(tlk, "equ.lbl_title", "Equipment"),
+        ui.theme.tlk_label(tlk, "inv.lbl_inv", "Inventory"),
+        ui.theme.tlk_label(tlk, "char.lbl_title", "Character"),
+        ui.theme.tlk_label(tlk, "jrl.lbl_title", "Journal"),
+        ui.theme.tlk_label(tlk, "msg.lbl_messages", "Messages"),
+        ui.theme.tlk_label(tlk, "map.lbl_title", "Map"),
+    ]
+    let tab_done: [bool; 6] = [false, false, false, false, false, false]
+    let tab_dis: [bool; 6] = [false, false, false, false, false, false]
+    if ui.tab_bar(vfs, inp, "rpg_tab", tabs_r, tab_labels, tab_done, tab_dis, panel_kind_idx(st.active_panel), s) is .Some(ti) {
+        st.inv_search_focused = false
+        st.char_feat_browser.search_focused = false
+        match ti {
+            0u64 => st.active_panel = .Equipment
+            1u64 => st.active_panel = .Inventory
+            2u64 => st.active_panel = .Character
+            3u64 => st.active_panel = .Journal
+            4u64 => st.active_panel = .Messages
+            _ => st.active_panel = .Map
+        }
+    }
+
+    // Top-right Credits + Close button
+    let (cred_r, close_r) = top_right_r.split_right(96.0f32 * s, 8.0f32 * s)
+    let cred_in = ui.draw_panel(vfs, cred_r, "", false, s)
+    ui.draw_styled_text(vfs, .Small, "Credits: ${session.party_credits}", cred_in, s, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(cred_in))
+    let res_out: PanelResult = .KeepOpen
+    if ui.button(vfs, inp, "rpg_close", close_r, "Close", UiButtonOpts { selected: false, disabled: false, primary: false, icon: "", hotkey: "Esc" }, s).clicked {
+        GpuHostSys.set_text_input(0u32)
+        return .Close
+    }
+
+    st.char_vp_rect = UiRect.zero()
+
+    match st.active_panel {
+        .Inventory => {
+            let inner = ui.draw_panel(vfs, panel_r, ui.theme.tlk_label(tlk, "inv.lbl_inv", "Inventory"), true, s)
+            let (ctrl_bar, body) = inner.split_top(38.0f32 * s, 10.0f32 * s)
+            let (filt_r, search_r) = ctrl_bar.split_right(260.0f32 * s, 10.0f32 * s)
+
+            let cat_labels: [str; 7] = ["All", "Weapons", "Armor", "Usable", "Quest", "Datapads", "Misc"]
+            let cat_vals: [ItemCategory; 7] = [.All, .Weapons, .Armor, .Usable, .Quest, .Datapads, .Misc]
+            let active_ci: u64 = 0u64
+            for ci in 0u64..7u64 {
+                if cat_vals[ci] == st.inv_filter { active_ci = ci; break }
+            }
+            let fd: [bool; 7] = [false, false, false, false, false, false, false]
+            if ui.tab_bar(vfs, inp, "inv_cat", filt_r, cat_labels, fd, fd, active_ci, s) is .Some(ci) {
+                st.inv_filter = cat_vals[ci]
+                st.inv_selected = 0u64
+                st.inv_scroll = 0u64
+                st.inv_desc_scroll = 0u64
+            }
+
+            // Live search input
+            let sresp = ui.text_input(vfs, inp, "inv_search", search_r, st.inv_search, "Search items...", st.inv_search_focused, s)
+            if sresp.clicked {
+                st.inv_search_focused = true
+            } else if inp.left_pressed && !sresp.hovered {
+                st.inv_search_focused = false
+            }
+            if st.inv_search_focused {
+                if inp.has_key(KL_KEY_BACKSPACE) {
+                    let raw = std.bytes.of_str(st.inv_search)
+                    if raw.len() > 0u64 {
+                        st.inv_search = std.text.from_utf8_lossy(raw[0u64..(raw.len() - 1u64)])
+                        st.inv_selected = 0u64
+                    }
+                }
+                if inp.text != "" {
+                    st.inv_search = "${st.inv_search}${inp.text}"
+                    st.inv_selected = 0u64
+                }
+            }
+
+            let search_low = ascii_lower(st.inv_search)
+            let filtered = Vec.new<u64>()
+            let rows = Vec.new<UiListItem>()
+            for ii in 0u64..session.party_inventory.len() {
+                let it = session.party_inventory[ii]
+                if item_matches_filter(it, st.inv_filter, search_low) {
+                    filtered.push(ii)
+                    let sub = if it.stack_size > 1i32 { "x${it.stack_size}" } else if it.cost > 0u32 { "${it.cost} cr" } else { "" }
+                    rows.push(UiListItem {
+                        label: it.name.clone(),
+                        sublabel: sub,
+                        icon: it.icon_resref.clone(),
+                        accent_gold: it.plot,
+                        muted: false,
+                    })
+                }
+            }
+            if st.inv_selected >= filtered.len() && !filtered.is_empty() {
+                st.inv_selected = 0u64
+            }
+
+            let (list_col, insp_col) = body.columns2(0.56f32, m.gap)
+            if ui.scroll_list(vfs, inp, "inv_list", list_col, rows.view_of(), mut st.inv_scroll, st.inv_selected, 38.0f32 * s, s) is .Some(si) {
+                if si != st.inv_selected { st.inv_desc_scroll = 0u64 }
+                st.inv_selected = si
+            }
+
+            // Right Inspector Card (Icon + Header + Live Base/Dice Stats + Description + Action Button)
+            if !filtered.is_empty() && st.inv_selected < filtered.len() {
+                let real_idx = filtered[st.inv_selected]
+                let it = session.party_inventory[real_idx]
+                let insp_in = ui.draw_panel(vfs, insp_col, it.name, false, s)
+                let (top_meta, rest_insp) = insp_in.split_top(68.0f32 * s, 8.0f32 * s)
+                let (ic_r, meta_r) = top_meta.split_left(64.0f32 * s, 12.0f32 * s)
+                let _s = ui.slot_tile(vfs, inactive_input_frame(inp), "inv_ic_prev", ic_r, it.icon_resref, .Owned, if it.stack_size > 1i32 { "x${it.stack_size}" } else { "" }, s)
+                let mrh = 21.0f32 * s
+                let cat_lbl = match it.category {
+                    .Weapons => "Weapons"
+                    .Armor => "Armor"
+                    .Usable => "Usable"
+                    .Quest => "Quest"
+                    .Datapads => "Datapads"
+                    .Misc => "Misc"
+                    .All => "Item"
+                }
+                ui.stat_row(vfs, UiRect { x: meta_r.x, y: meta_r.y, w: meta_r.w, h: mrh }, "Category", cat_lbl, "", 0i32, s)
+                ui.stat_row(vfs, UiRect { x: meta_r.x, y: meta_r.y + mrh, w: meta_r.w, h: mrh }, "Value", "${it.cost} credits", "", 0i32, s)
+                let slot_lbl = if (it.equipable_slots & 48u32) != 0u32 {
+                    "Weapon Slot"
+                } else if (it.equipable_slots & 2u32) != 0u32 {
+                    "Body Armor"
+                } else if it.equipable_slots != 0u32 {
+                    "Equippable Gear"
+                } else {
+                    "Inventory Item"
+                }
+                ui.stat_row(vfs, UiRect { x: meta_r.x, y: meta_r.y + mrh * 2.0f32, w: meta_r.w, h: mrh }, "Slot", slot_lbl, "", 0i32, s)
+
+                let (body_top, act_r) = rest_insp.split_bottom(40.0f32 * s, 10.0f32 * s)
+                let stats = summarize_item_stats(tables, tlk, it)
+                let desc_r = if !stats.is_empty() {
+                    let max_rows: u64 = 7u64
+                    let show_rows = if stats.len() > max_rows { max_rows } else { stats.len() }
+                    let srow_h = 21.0f32 * s
+                    let card_h = 42.0f32 * s + show_rows.to_f32() * srow_h
+                    let (st_card_r, d_r) = body_top.split_top(card_h, 8.0f32 * s)
+                    let st_in = ui.draw_panel(vfs, st_card_r, "Item Stats", false, s)
+                    for si in 0u64..show_rows {
+                        let rr = UiRect { x: st_in.x, y: st_in.y + si.to_f32() * srow_h, w: st_in.w, h: srow_h }
+                        let is_roll = stats[si].0 == "Damage" || stats[si].0 == "Damage Bonus" || stats[si].0 == "Massive Criticals"
+                        if is_roll {
+                            ui.draw_styled_text(vfs, .Small, stats[si].0, rr, s, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(rr))
+                            ui.draw_styled_text(vfs, .Label, stats[si].1, rr, s, pal.highlight, UI_ALIGN_RIGHT | UI_ALIGN_VCENTER, false, .Some(rr))
+                        } else {
+                            ui.stat_row(vfs, rr, stats[si].0, stats[si].1, "", 0i32, s)
+                        }
+                    }
+                    d_r
+                } else {
+                    body_top
+                }
+
+                let dtxt = if it.description != "" { it.description.clone() } else { "No description available." }
+                ui.text_box(vfs, inp, desc_r, dtxt, mut st.inv_desc_scroll, s)
+
+                let can_use = it.equipable_slots != 0u32 || it.category == .Usable || it.category == .Datapads
+                let btn_lbl = if it.equipable_slots != 0u32 {
+                    "Equip Item"
+                } else if it.category == .Usable {
+                    "Use Item"
+                } else if it.category == .Datapads {
+                    "Read Datapad"
+                } else {
+                    "Cannot Use Directly"
+                }
+                if ui.button(vfs, inp, "inv_use", act_r, btn_lbl, UiButtonOpts { selected: false, disabled: !can_use, primary: can_use, icon: "", hotkey: "" }, s).clicked && can_use {
+                    let it_cat = session.party_inventory[real_idx].category
+                    let it_eq = session.party_inventory[real_idx].equipable_slots
+                    let it_name = session.party_inventory[real_idx].name.clone()
+                    let it_bi = session.party_inventory[real_idx].base_item
+                    if it_eq != 0u32 {
+                        let it_ref = session.party_inventory[real_idx]
+                        let target_slot: i32 = if it_ref.can_equip_slot(EQUIP_SLOT_RWEAPON) { EQUIP_SLOT_RWEAPON }
+                            else if it_ref.can_equip_slot(EQUIP_SLOT_BODY) { EQUIP_SLOT_BODY }
+                            else if it_ref.can_equip_slot(EQUIP_SLOT_HEAD) { EQUIP_SLOT_HEAD }
+                            else if it_ref.can_equip_slot(EQUIP_SLOT_HANDS) { EQUIP_SLOT_HANDS }
+                            else if it_ref.can_equip_slot(EQUIP_SLOT_BELT) { EQUIP_SLOT_BELT }
+                            else if it_ref.can_equip_slot(EQUIP_SLOT_IMPLANT) { EQUIP_SLOT_IMPLANT }
+                            else { EQUIP_SLOT_RARM }
+                        let removed_opt: Option<ItemInstance> = try { Option.Some(session.party_inventory.remove(real_idx)?) } catch { std.NotFound { .. } => Option.None }
+                        if removed_opt is .Some(rem_it) {
+                            if session.pc_sheet.equipment.replace_slot(target_slot, .Some(move rem_it)) is .Some(old) {
+                                session.add_party_item(move old)
+                            }
+                            res_out = .EquipmentChanged
+                        }
+                    } else if it_cat == .Usable {
+                        if it_bi == 53u32 || it_bi == 54u32 {
+                            let heal = 20i32 + session.pc_sheet.effective_skill(SKILL_TREAT_INJURY)
+                            session.pc_sheet.hp = session.pc_sheet.hp + heal
+                            if session.pc_sheet.hp > session.pc_sheet.max_hp { session.pc_sheet.hp = session.pc_sheet.max_hp }
+                            session.push_message("item", "Used $it_name (+$heal HP)", true)
+                        } else {
+                            session.push_message("item", "Used $it_name", true)
+                        }
+                        if session.party_inventory[real_idx].stack_size > 1i32 {
+                            session.party_inventory[real_idx].stack_size = session.party_inventory[real_idx].stack_size - 1i32
+                        } else {
+                            let _rm: Option<ItemInstance> = try { Option.Some(session.party_inventory.remove(real_idx)?) } catch { std.NotFound { .. } => Option.None }
+                        }
+                    } else if it_cat == .Datapads {
+                        session.push_message("item", "Read Datapad: $it_name", true)
+                    }
+                }
+            } else {
+                let empty_in = ui.draw_panel(vfs, insp_col, "Item Inspector", false, s)
+                ui.draw_styled_text(vfs, .Body, "No matching items in party inventory.", empty_in, s, pal.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, true, .Some(empty_in))
+            }
+        }
+
+        .Equipment => {
+            let inner = ui.draw_panel(vfs, panel_r, ui.theme.tlk_label(tlk, "equ.lbl_title", "Equipment"), true, s)
+            let (doll_col, list_col, stats_col) = inner.columns3(0.36f32, 0.34f32, m.gap)
+            let sh = session.pc_sheet.clone_sheet()
+
+            // Left: 11-Slot Paperdoll Grid + Weapon Set Swap
+            let doll_in = ui.draw_panel(vfs, doll_col, "Equipment Slots", false, s)
+            let (grid_r, swap_r) = doll_in.split_bottom(38.0f32 * s, 10.0f32 * s)
+            let slot_defs: [(i32, str, u64, u64); 11] = [
+                (EQUIP_SLOT_IMPLANT, "IMPLANT", 0u64, 0u64),
+                (EQUIP_SLOT_HEAD, "HEAD", 1u64, 0u64),
+                (EQUIP_SLOT_HANDS, "HANDS", 2u64, 0u64),
+                (EQUIP_SLOT_LARM, "L-ARM", 0u64, 1u64),
+                (EQUIP_SLOT_BODY, "BODY", 1u64, 1u64),
+                (EQUIP_SLOT_RARM, "R-ARM", 2u64, 1u64),
+                (EQUIP_SLOT_BELT, "BELT", 1u64, 2u64),
+                (EQUIP_SLOT_RWEAPON, "MAIN I", 0u64, 3u64),
+                (EQUIP_SLOT_LWEAPON, "OFF I", 1u64, 3u64),
+                (EQUIP_SLOT_RWEAPON2, "MAIN II", 0u64, 4u64),
+                (EQUIP_SLOT_LWEAPON2, "OFF II", 1u64, 4u64),
+            ]
+            for sd in slot_defs {
+                let cell = grid_r.grid_cell(3u64, 5u64, sd.2, sd.3, 8.0f32 * s)
+                let eq_opt = sh.equipment.get_slot(sd.0)
+                let icon = if eq_opt is .Some(it) { it.icon_resref.clone() } else { "" }
+                let st_tile = if st.equip_slot_selected == sd.0 {
+                    UiSlotState.Focused
+                } else if eq_opt.is_some() {
+                    UiSlotState.Owned
+                } else {
+                    UiSlotState.Available
+                }
+                let resp = ui.slot_tile(vfs, inp, "eq_slot_${sd.0}", cell, icon, st_tile, sd.1, s)
+                if resp.hovered {
+                    let tname = if eq_opt is .Some(it) { it.name.clone() } else { "(Empty)" }
+                    ui.push_tooltip(cell, equip_slot_label(sd.0), tname)
+                }
+                if resp.clicked {
+                    st.equip_slot_selected = sd.0
+                    st.equip_selected_row = 0u64
+                    st.equip_scroll = 0u64
+                }
+            }
+            let set_lbl = if sh.equipment.active_weapon_set == 0u8 { "Active Set: I  -  Swap to II" } else { "Active Set: II  -  Swap to I" }
+            if ui.button(vfs, inp, "eq_swap_wpn", swap_r, set_lbl, UiButtonOpts { selected: false, disabled: false, primary: true, icon: "", hotkey: "" }, s).clicked {
+                session.pc_sheet.equipment.swap_weapon_set()
+                res_out = .EquipmentChanged
+            }
+
+            // Center: Compatible items list for selected slot
+            let slot_title = equip_slot_label(st.equip_slot_selected)
+            let list_in = ui.draw_panel(vfs, list_col, slot_title, false, s)
+            let (lb_r, eq_btn_r) = list_in.split_bottom(38.0f32 * s, 10.0f32 * s)
+
+            let compat_indices = Vec.new<u64>()
+            let rows = Vec.new<UiListItem>()
+            let has_eq = sh.equipment.get_slot(st.equip_slot_selected).is_some()
+            if has_eq {
+                rows.push(UiListItem { label: "(Unequip Slot)", sublabel: "", icon: "", accent_gold: true, muted: false })
+            }
+            for ii in 0u64..session.party_inventory.len() {
+                if session.party_inventory[ii].can_equip_slot(st.equip_slot_selected) {
+                    compat_indices.push(ii)
+                    rows.push(UiListItem {
+                        label: session.party_inventory[ii].name.clone(),
+                        sublabel: "",
+                        icon: session.party_inventory[ii].icon_resref.clone(),
+                        accent_gold: false,
+                        muted: false,
+                    })
+                }
+            }
+            if st.equip_selected_row >= rows.len() && !rows.is_empty() {
+                st.equip_selected_row = 0u64
+            }
+            let clicked_row = ui.scroll_list(vfs, inp, "eq_compat", lb_r, rows.view_of(), mut st.equip_scroll, st.equip_selected_row, 36.0f32 * s, s)
+            let apply_row: Option<u64> = if clicked_row is .Some(ridx) {
+                st.equip_selected_row = ridx
+                .Some(ridx)
+            } else if ui.button(vfs, inp, "eq_apply", eq_btn_r, "Equip Selected", UiButtonOpts { selected: false, disabled: rows.is_empty(), primary: !rows.is_empty(), icon: "", hotkey: "" }, s).clicked && !rows.is_empty() {
+                .Some(st.equip_selected_row)
+            } else {
+                .None
+            }
+            if apply_row is .Some(ridx) {
+                if has_eq && ridx == 0u64 {
+                    if session.pc_sheet.equipment.replace_slot(st.equip_slot_selected, .None) is .Some(old) {
+                        session.add_party_item(move old)
+                    }
+                    res_out = .EquipmentChanged
+                } else {
+                    let cidx = if has_eq { ridx - 1u64 } else { ridx }
+                    if cidx < compat_indices.len() {
+                        let inv_i = compat_indices[cidx]
+                        let removed_opt: Option<ItemInstance> = try { Option.Some(session.party_inventory.remove(inv_i)?) } catch { std.NotFound { .. } => Option.None }
+                        if removed_opt is .Some(rem_it) {
+                            if session.pc_sheet.equipment.replace_slot(st.equip_slot_selected, .Some(move rem_it)) is .Some(old) {
+                                session.add_party_item(move old)
+                            }
+                            res_out = .EquipmentChanged
+                        }
+                    }
+                }
+            }
+
+            // Right: Live Combat Stats + Equipped Item Details
+            let st_in = ui.draw_panel(vfs, stats_col, "Combat Readiness", false, s)
+            let def_val = compute_defense(tables, sh)
+            let r_stats = compute_weapon_stats(tables, sh, false)
+            let l_stats = compute_weapon_stats(tables, sh, true)
+            let (stat_top, cur_desc_r) = st_in.split_top(156.0f32 * s, 12.0f32 * s)
+            let srh = 26.0f32 * s
+            let y = stat_top.y
+            ui.stat_row(vfs, UiRect { x: stat_top.x, y, w: stat_top.w, h: srh }, "Defense", "$def_val", "", 0i32, s); y = y + srh
+            ui.stat_row(vfs, UiRect { x: stat_top.x, y, w: stat_top.w, h: srh }, "Main-Hand Attack", r_stats.0, "", 0i32, s); y = y + srh
+            ui.stat_row(vfs, UiRect { x: stat_top.x, y, w: stat_top.w, h: srh }, "Main-Hand Damage", r_stats.1, "", 0i32, s); y = y + srh
+            ui.stat_row(vfs, UiRect { x: stat_top.x, y, w: stat_top.w, h: srh }, "Off-Hand Attack", l_stats.0, "", 0i32, s); y = y + srh
+            ui.stat_row(vfs, UiRect { x: stat_top.x, y, w: stat_top.w, h: srh }, "Off-Hand Damage", l_stats.1, "", 0i32, s)
+
+            let equipped_txt = if sh.equipment.get_slot(st.equip_slot_selected) is .Some(eq_it) {
+                let s_lines = summarize_item_stats(tables, tlk, eq_it)
+                let txt = eq_it.name.clone()
+                for sl in s_lines {
+                    txt = "$txt\n${sl.0}: ${sl.1}"
+                }
+                if eq_it.description != "" { "$txt\n\n${eq_it.description}" } else { txt }
+            } else {
+                "Slot currently empty. Select a compatible item to equip."
+            }
+            let tmp_sc: u64 = 0u64
+            ui.text_box(vfs, inp, cur_desc_r, equipped_txt, mut tmp_sc, s)
+        }
+
+        .Character => {
+            let inner = ui.draw_panel(vfs, panel_r, ui.theme.tlk_label(tlk, "char.lbl_title", "Character Record"), true, s)
+            let sh = session.pc_sheet.clone_sheet()
+
+            // Sub-tabs: Overview | Feats (owned only) | Force Powers
+            let (subtab_r, body_r) = inner.split_top(36.0f32 * s, 10.0f32 * s)
+            let sub_lbls: [str; 3] = [
+                "Overview",
+                "Feats (${sh.feats.len()})",
+                "Force Powers (${sh.powers.len()})",
+            ]
+            let sub_f: [bool; 3] = [false, false, false]
+            if ui.tab_bar(vfs, inp, "char_sub", subtab_r, sub_lbls, sub_f, sub_f, st.char_subtab.to_u64(), s) is .Some(si) {
+                st.char_subtab = si.to_u8()
+                st.char_feat_browser.search_focused = false
+            }
+
+            if st.char_subtab == 1u8 {
+                // Strictly owned feats only (no unowned/missing tiers) via shared FeatBrowser
+                let owned_tree = build_feat_tree_for_sheet(tables, tlk, sh, true)
+                let (flow_col, insp_col) = body_r.columns2(0.58f32, m.gap)
+                let _ign = draw_feat_browser(
+                    mut ui, vfs, inp, "char_ft", .OwnedOnly,
+                    owned_tree, 0xFFFF_FFFFu32, mut st.char_feat_browser,
+                    flow_col, insp_col, s,
+                )
+            } else if st.char_subtab == 2u8 {
+                let powers = list_known_powers(tables, tlk, sh)
+                let (list_col, insp_col) = body_r.columns2(0.50f32, m.gap)
+                let list_in = ui.draw_panel(vfs, list_col, "Known Force Powers (${powers.len()})", false, s)
+                if powers.is_empty() {
+                    ui.draw_styled_text(
+                        vfs, .Body,
+                        "No Force Powers learned yet.",
+                        list_in, s, pal.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, true, .Some(list_in),
+                    )
+                    let empty_in = ui.draw_panel(vfs, insp_col, "Force Power Inspector", false, s)
+                    ui.draw_styled_text(
+                        vfs, .Body,
+                        "Force Powers unlocked through leveling or story progression will appear here.",
+                        empty_in, s, pal.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, true, .Some(empty_in),
+                    )
+                } else {
+                    let prows = Vec.with_capacity<UiListItem>(powers.len())
+                    for p in powers {
+                        prows.push(UiListItem {
+                            label: p.name.clone(),
+                            sublabel: "",
+                            icon: p.icon.clone(),
+                            accent_gold: false,
+                            muted: false,
+                        })
+                    }
+                    if st.char_power_selected >= powers.len() { st.char_power_selected = 0u64 }
+                    if ui.scroll_list(vfs, inp, "char_pwr_list", list_in, prows.view_of(), mut st.char_power_scroll, st.char_power_selected, 42.0f32 * s, s) is .Some(pi) {
+                        if pi != st.char_power_selected { st.char_power_desc_scroll = 0u64 }
+                        st.char_power_selected = pi
+                    }
+                    let sel_p = powers[st.char_power_selected]
+                    let insp_in = ui.draw_panel(vfs, insp_col, sel_p.name, true, s)
+                    let pdesc = if sel_p.description != "" { sel_p.description.clone() } else { "No description available." }
+                    ui.text_box(vfs, inp, insp_in, pdesc, mut st.char_power_desc_scroll, s)
+                }
+            } else {
+                let (left_3d, right_stats) = body_r.columns2(0.40f32, m.gap)
+
+                // Left: Live 3D PC + `charrec_light.mdl` Alignment Aura + Alignment Bar
+                let stage_in = ui.draw_panel(vfs, left_3d, "${sh.name}  -  ${class_display_name(sh.class_id)} (Lv ${sh.level})", false, s)
+                let (vp_r, align_r) = stage_in.split_bottom(68.0f32 * s, 10.0f32 * s)
+                ui.draw_rect(vp_r, ui_rgba(0.010f32, 0.024f32, 0.034f32, 1.0f32), .None)
+                st.char_vp_rect = vp_r
+                if inp.left_pressed && vp_r.contains(inp.mx, inp.my) {
+                    st.char_dragging = true
+                    st.char_drag_last_x = inp.mx
+                } else if !inp.left_down {
+                    st.char_dragging = false
+                } else if st.char_dragging {
+                    let dx = inp.mx - st.char_drag_last_x
+                    st.char_drag_last_x = inp.mx
+                    st.char_yaw_offset = st.char_yaw_offset + dx * 0.012f32
+                }
+
+                // Alignment spectrum bar (`Dark` -> `Light`) + `uibit_fb_arrow` indicator + Mastery label
+                let (al_hdr, al_bar_area) = align_r.split_top(20.0f32 * s, 6.0f32 * s)
+                ui.draw_styled_text(vfs, .Badge, "Dark Side", al_hdr, s, pal.dark_side, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(al_hdr))
+                let mastery_txt = resolve_force_mastery_text(tlk, sh)
+                let mid_lbl = if mastery_txt != "" { mastery_txt } else { "Alignment: ${sh.alignment}" }
+                ui.draw_styled_text(vfs, .Badge, mid_lbl, al_hdr, s, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(al_hdr))
+                ui.draw_styled_text(vfs, .Badge, "Light Side", al_hdr, s, pal.light_side, UI_ALIGN_RIGHT | UI_ALIGN_VCENTER, false, .Some(al_hdr))
+
+                let bar_r = UiRect { x: al_bar_area.x, y: al_bar_area.y + 8.0f32 * s, w: al_bar_area.w, h: 12.0f32 * s }
+                let half_w = bar_r.w * 0.5f32
+                ui.draw_rect(UiRect { x: bar_r.x, y: bar_r.y, w: half_w, h: bar_r.h }, ui_rgba(0.45f32, 0.12f32, 0.12f32, 0.85f32), .None)
+                ui.draw_rect(UiRect { x: bar_r.x + half_w, y: bar_r.y, w: half_w, h: bar_r.h }, ui_rgba(0.14f32, 0.42f32, 0.62f32, 0.85f32), .None)
+                ui.draw_outline(bar_r, 1.0f32, pal.divider, .None)
+                let al_frac = sh.alignment.to_f32() / 100.0f32
+                let pin_x = bar_r.x + al_frac * bar_r.w
+                let pin_sz = 18.0f32 * s
+                let arr_tid = ui.load_tex(vfs, ui.theme.icon_arrow_align)
+                let pin_r = UiRect { x: pin_x - pin_sz * 0.5f32, y: bar_r.y - 3.0f32 * s, w: pin_sz, h: pin_sz }
+                if arr_tid != 0u32 {
+                    ui.draw_tex(pin_r, arr_tid, k2_white(1.0f32), 0u32, .None)
+                } else {
+                    ui.draw_rect(UiRect { x: pin_x - 3.0f32 * s, y: bar_r.y - 3.0f32 * s, w: 6.0f32 * s, h: bar_r.h + 6.0f32 * s }, pal.highlight, .None)
+                }
+
+                // Right: Two structured stat columns (Attributes + Vitals/Saves/XP)
+                let (col_a, col_b) = right_stats.columns2(0.48f32, m.gap)
+                let (attr_card, skills_card) = col_a.split_top(230.0f32 * s, m.gap)
+                let attr_in = ui.draw_panel(vfs, attr_card, "Attributes", false, s)
+                let arh = 27.0f32 * s
+                for ai in 0u64..6u64 {
+                    let sc = sh.abilities[ai]
+                    let md = fmt_signed_mod(ability_modifier(sc))
+                    ui.stat_row(vfs, UiRect { x: attr_in.x, y: attr_in.y + ai.to_f32() * arh, w: attr_in.w, h: arh }, ability_name(ai), "$sc  ($md)", "", 0i32, s)
+                }
+
+                let sk_in = ui.draw_panel(vfs, skills_card, "Effective Skills", false, s)
+                let srh = 23.0f32 * s
+                for si in 0u64..8u64 {
+                    let eff = sh.effective_skill(si)
+                    let rr = UiRect { x: sk_in.x, y: sk_in.y + si.to_f32() * srh, w: sk_in.w, h: srh }
+                    if rr.y + rr.h > sk_in.y + sk_in.h { break }
+                    ui.stat_row(vfs, rr, skill_name(si), fmt_signed_mod(eff), "", 0i32, s)
+                }
+
+                let (vit_card, xp_card) = col_b.split_top(250.0f32 * s, m.gap)
+                let vit_in = ui.draw_panel(vfs, vit_card, "Vitals & Saving Throws", false, s)
+                let saves = class_base_saves(tables, sh.class_id, sh.level)
+                let def_v = compute_defense(tables, sh)
+                let vrh = 27.0f32 * s
+                let vy = vit_in.y
+                ui.stat_row(vfs, UiRect { x: vit_in.x, y: vy, w: vit_in.w, h: vrh }, "Vitality", "${sh.hp} / ${sh.max_hp}", "", 0i32, s); vy = vy + vrh
+                ui.stat_row(vfs, UiRect { x: vit_in.x, y: vy, w: vit_in.w, h: vrh }, "Force Points", "${sh.fp} / ${sh.max_fp}", "", 0i32, s); vy = vy + vrh
+                ui.stat_row(vfs, UiRect { x: vit_in.x, y: vy, w: vit_in.w, h: vrh }, "Defense", "$def_v", "", 0i32, s); vy = vy + vrh + 6.0f32 * s
+                ui.stat_row(vfs, UiRect { x: vit_in.x, y: vy, w: vit_in.w, h: vrh }, "Fortitude", fmt_signed_mod(saves.0 + ability_modifier(sh.abilities[ABILITY_CON])), "", 0i32, s); vy = vy + vrh
+                ui.stat_row(vfs, UiRect { x: vit_in.x, y: vy, w: vit_in.w, h: vrh }, "Reflex", fmt_signed_mod(saves.1 + ability_modifier(sh.abilities[ABILITY_DEX])), "", 0i32, s); vy = vy + vrh
+                ui.stat_row(vfs, UiRect { x: vit_in.x, y: vy, w: vit_in.w, h: vrh }, "Will", fmt_signed_mod(saves.2 + ability_modifier(sh.abilities[ABILITY_WIS])), "", 0i32, s)
+
+                let xp_in = ui.draw_panel(vfs, xp_card, "Experience & Progression", false, s)
+                let needed_xp = xp_needed_for_level(tables, sh.level)
+                let xp_frac = if needed_xp > 0i32 { sh.xp.to_f32() / needed_xp.to_f32() } else { 0.0f32 }
+                let (xp_row1, xp_rest) = xp_in.split_top(26.0f32 * s, 8.0f32 * s)
+                ui.stat_row(vfs, xp_row1, "Experience", "${sh.xp} / $needed_xp XP", "", 0i32, s)
+                let (xp_bar_r, xp_note_r) = xp_rest.split_top(22.0f32 * s, 10.0f32 * s)
+                ui.progress_bar(vfs, xp_bar_r, xp_frac, pal.highlight, "${sh.xp} XP", s)
+                ui.draw_styled_text(vfs, .Small, "Feats Known: ${sh.feats.len()}   |   Powers Known: ${sh.powers.len()}", xp_note_r, s, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_TOP, true, .Some(xp_note_r))
+            }
+        }
+
+        .Journal => {
+            let inner = ui.draw_panel(vfs, panel_r, ui.theme.tlk_label(tlk, "jrl.lbl_title", "Journal"), true, s)
+            let (ctrl_r, body) = inner.split_top(38.0f32 * s, 10.0f32 * s)
+            let (mode_r, sort_r) = ctrl_r.columns2(0.42f32, m.gap)
+
+            let m_lbls: [str; 2] = [panel_tlk(tlk, 49145u32, "Active Quests"), panel_tlk(tlk, 49146u32, "Completed Quests")]
+            let fd2: [bool; 2] = [false, false]
+            if ui.tab_bar(vfs, inp, "jrl_mode", mode_r, m_lbls, fd2, fd2, if st.jrl_completed_tab { 1u64 } else { 0u64 }, s) is .Some(mi) {
+                st.jrl_completed_tab = mi == 1u64
+                st.jrl_selected = 0u64
+                st.jrl_desc_scroll = 0u64
+            }
+            let s_lbls: [str; 4] = ["Recent", "Name", "Priority", "Planet"]
+            let fd4: [bool; 4] = [false, false, false, false]
+            if ui.tab_bar(vfs, inp, "jrl_sort", sort_r, s_lbls, fd4, fd4, st.jrl_sort.to_u64(), s) is .Some(si) {
+                st.jrl_sort = si.to_u8()
+                st.jrl_selected = 0u64
+            }
+
+            let quests = Vec.new<(str, str, u32, i32, u64)>()
+            let seq: u64 = 0u64
+            for plot_key in session.journal.keys() {
+                let state = session.get_journal(plot_key)
+                let title = plot_key.clone()
+                let entry_txt = "Quest '$plot_key' - Stage $state"
+                let is_done = false
+                let prio: u32 = 0u32
+                let planet: i32 = -1i32
+                if tables.journal is .Some(jdata) {
+                    if jdata.find_category(plot_key) is .Some(ci) {
+                        let cat = jdata.categories[ci]
+                        prio = cat.priority
+                        planet = cat.planet_id
+                        if cat.inline_name != "" { title = cat.inline_name.clone() }
+                        else if tlk is .Some(t) { if t.get_text(cat.name_strref) is .Some(ts) { title = ts } }
+                        if cat.find_entry(state) is .Some(ei) {
+                            let ed = cat.entries[ei]
+                            is_done = ed.end
+                            if ed.inline_text != "" { entry_txt = ed.inline_text.clone() }
+                            else if tlk is .Some(t) { if t.get_text(ed.text_strref) is .Some(es) { entry_txt = es } }
+                        }
+                    }
+                }
+                if is_done == st.jrl_completed_tab {
+                    quests.push((expand_dlg_tokens(title, session), expand_dlg_tokens(entry_txt, session), prio, planet, seq))
+                    seq = seq + 1u64
+                }
+            }
+            let qn = quests.len()
+            for i in 0u64..qn {
+                let best = i
+                for j in (i + 1u64)..qn {
+                    let better = match st.jrl_sort {
+                        1u8 => ascii_lower(quests[j].0) < ascii_lower(quests[best].0)
+                        2u8 => quests[j].2 < quests[best].2
+                        3u8 => quests[j].3 < quests[best].3
+                        _ => quests[j].4 < quests[best].4
+                    }
+                    if better { best = j }
+                }
+                if best != i {
+                    let tmp = (quests[i].0.clone(), quests[i].1.clone(), quests[i].2, quests[i].3, quests[i].4)
+                    quests[i] = (quests[best].0.clone(), quests[best].1.clone(), quests[best].2, quests[best].3, quests[best].4)
+                    quests[best] = tmp
+                }
+            }
+
+            if st.jrl_selected >= quests.len() && !quests.is_empty() { st.jrl_selected = 0u64 }
+            let rows = Vec.new<UiListItem>()
+            for qi in 0u64..quests.len() {
+                rows.push(UiListItem { label: quests[qi].0.clone(), sublabel: "", icon: "", accent_gold: false, muted: false })
+            }
+            let (ql_col, qd_col) = body.columns2(0.42f32, m.gap)
+            if ui.scroll_list(vfs, inp, "jrl_list", ql_col, rows.view_of(), mut st.jrl_scroll, st.jrl_selected, 36.0f32 * s, s) is .Some(sq) {
+                if sq != st.jrl_selected { st.jrl_desc_scroll = 0u64 }
+                st.jrl_selected = sq
+            }
+            let detail_txt = if !quests.is_empty() && st.jrl_selected < quests.len() {
+                "${quests[st.jrl_selected].0}\n\n${quests[st.jrl_selected].1}"
+            } else {
+                "No journal entries recorded."
+            }
+            ui.text_box(vfs, inp, qd_col, detail_txt, mut st.jrl_desc_scroll, s)
+        }
+
+        .Messages => {
+            let inner = ui.draw_panel(vfs, panel_r, ui.theme.tlk_label(tlk, "msg.lbl_messages", "Messages"), true, s)
+            let (tabs_r2, list_r) = inner.split_top(38.0f32 * s, 10.0f32 * s)
+            let mlbls: [str; 4] = ["Dialog", "Feedback", "Combat", "Effects"]
+            let fd4: [bool; 4] = [false, false, false, false]
+            if ui.tab_bar(vfs, inp, "msg_tab", tabs_r2, mlbls, fd4, fd4, st.msg_tab.to_u64(), s) is .Some(mi) {
+                st.msg_tab = mi.to_u8()
+                st.msg_scroll = 0u64
+            }
+            let rows = Vec.new<UiListItem>()
+            for msg in session.messages_log {
+                let keep = match st.msg_tab {
+                    0u8 => msg.kind == "dialogue" || msg.kind == "bark"
+                    2u8 => msg.kind == "combat"
+                    3u8 => msg.kind == "effect"
+                    _ => msg.kind != "dialogue" && msg.kind != "combat"
+                }
+                if keep {
+                    rows.push(UiListItem {
+                        label: msg.text.clone(),
+                        sublabel: msg.kind.clone(),
+                        icon: "",
+                        accent_gold: msg.kind == "journal" || msg.kind == "influence",
+                        muted: false,
+                    })
+                }
+            }
+            if rows.is_empty() {
+                rows.push(UiListItem { label: "No log entries in this category yet.", sublabel: "", icon: "", accent_gold: false, muted: true })
+            }
+            let _c = ui.scroll_list(vfs, inp, "msg_list", list_r, rows.view_of(), mut st.msg_scroll, 0xFFFF_FFFFu64, 32.0f32 * s, s)
+        }
+
+        .Map => {
+            let area_name = area_display_title(world, tlk)
+            let inner = ui.draw_panel(vfs, panel_r, area_name, true, s)
+            let (map_col, side_col) = inner.columns2(0.68f32, m.gap)
+
+            // Left: Responsive aspect-correct Area Map canvas (`2:1`) with player arrow & interactive waypoint pins
+            let map_in = ui.draw_panel(vfs, map_col, "", false, s)
+            let target_w = map_in.w
+            let target_h = target_w * 0.5f32
+            let draw_r = if target_h <= map_in.h {
+                UiRect { x: map_in.x, y: map_in.y + (map_in.h - target_h) * 0.5f32, w: target_w, h: target_h }
+            } else {
+                let w2 = map_in.h * 2.0f32
+                UiRect { x: map_in.x + (map_in.w - w2) * 0.5f32, y: map_in.y, w: w2, h: map_in.h }
+            }
+            ui.draw_rect(draw_r, ui_rgba(0.01f32, 0.03f32, 0.035f32, 0.96f32), .None)
+            let map_tid = ui.load_tex(vfs, world.area_map.tex_name)
+            if map_tid != 0u32 {
+                ui.draw_tex(draw_r, map_tid, k2_white(1.0f32), 0u32, .Some(draw_r))
+            }
+            ui.draw_outline(draw_r, 1.0f32, pal.divider, .None)
+
+            // Collect enabled map notes
+            let note_indices = Vec.new<u64>()
+            let note_rows = Vec.new<UiListItem>()
+            for wi in 0u64..world.waypoints.len() {
+                let wp = world.waypoints[wi]
+                if wp.map_note != "" {
+                    let ni = note_indices.len()
+                    note_indices.push(wi)
+                    note_rows.push(UiListItem { label: wp.map_note.clone(), sublabel: "", icon: "", accent_gold: ni == st.map_note_idx, muted: false })
+                    let (nu, nv) = world.area_map.world_to_uv(wp.x, wp.y)
+                    let px = draw_r.x + nu * draw_r.w
+                    let py = draw_r.y + nv * draw_r.h
+                    let psz = if ni == st.map_note_idx { 14.0f32 * s } else { 10.0f32 * s }
+                    let pr = UiRect { x: px - psz * 0.5f32, y: py - psz * 0.5f32, w: psz, h: psz }
+                    ui.draw_rect(pr, if ni == st.map_note_idx { pal.highlight } else { pal.primary_bright }, .Some(draw_r))
+                    ui.draw_outline(pr, 1.5f32, k2_white(1.0f32), .Some(draw_r))
+                    if pr.contains(inp.mx, inp.my) {
+                        ui.push_tooltip(pr, wp.map_note, "Area Map Note")
+                        if inp.left_pressed {
+                            ui.play_sfx(vfs, ui.theme.sfx_click)
+                            st.map_note_idx = ni
+                        }
+                    }
+                }
+            }
+
+            // Live rotated player position arrow
+            if world.active_leader_idx < world.actors.len() {
+                let la = world.actors[world.active_leader_idx]
+                let (pu, pv) = world.area_map.world_to_uv(la.x, la.y)
+                let ax = draw_r.x + pu * draw_r.w
+                let ay = draw_r.y + pv * draw_r.h
+                let arr_sz = 22.0f32 * s
+                let arr_r = UiRect { x: ax - arr_sz * 0.5f32, y: ay - arr_sz * 0.5f32, w: arr_sz, h: arr_sz }
+                let arr_tid = ui.load_tex(vfs, ui.theme.icon_arrow_map)
+                let ang = -(la.yaw - north_axis_angle(world.area_map.north_axis))
+                if arr_tid != 0u32 {
+                    ui.draw_tex_rotated(arr_r, arr_tid, ang, k2_white(1.0f32), 0u32, .Some(draw_r))
+                } else {
+                    ui.draw_rect(UiRect { x: ax - 4.0f32 * s, y: ay - 4.0f32 * s, w: 8.0f32 * s, h: 8.0f32 * s }, pal.highlight, .Some(draw_r))
+                }
+            }
+
+            // Right: Map Notes legend + Transit / Return button
+            let side_in = ui.draw_panel(vfs, side_col, "Map Notes (${note_indices.len()})", false, s)
+            let (notes_r, transit_r) = side_in.split_bottom(40.0f32 * s, 10.0f32 * s)
+            if note_rows.is_empty() {
+                note_rows.push(UiListItem { label: "No map notes in this area.", sublabel: "", icon: "", accent_gold: false, muted: true })
+            }
+            let tmp_ms: u64 = 0u64
+            if ui.scroll_list(vfs, inp, "map_notes", notes_r, note_rows.view_of(), mut tmp_ms, st.map_note_idx, 32.0f32 * s, s) is .Some(ni) {
+                if ni < note_indices.len() { st.map_note_idx = ni }
+            }
+            let can_return = !world.area_map.unescapable && !world.area_map.disable_transit
+            let ret_lbl = if can_return { "Return to Ebon Hawk" } else { "Transit Disabled Here" }
+            let _tr = ui.button(vfs, inp, "map_return", transit_r, ret_lbl, UiButtonOpts { selected: false, disabled: !can_return, primary: false, icon: "", hotkey: "" }, s)
+        }
+    }
+
+    res_out
+}
+
+/// Flush background Character panel UI, render the live 3D PC + `charrec_light.mdl` alignment aura
+/// inside `st.char_vp_rect`, and draw foreground viewport bevels cleanly on top.
+pub fn draw_character_panel_3d_pass(
+    mut rig: CharacterPanelRig,
+    st: PanelUiState,
+    vfs: Vfs,
+    _tlk: Option<TlkTable>,
+    world: WorldState,
+    session: SessionState,
+    dt: f32,
+    inp: UiInputFrame,
+    mut ui: UiRenderer,
+    mut bone_scratch: Vec<f32>,
+) needs { std.sys.Fs, GpuHostSys } {
+    rig.elapsed = rig.elapsed + dt
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+
+    GpuHostSys.flush_ui()
+
+    let vp_r = st.char_vp_rect
+    if vp_r.w > 8.0f32 && vp_r.h > 8.0f32 {
+        if rig.active_alignment != session.pc_sheet.alignment {
+            rig.active_alignment = session.pc_sheet.alignment
+            match move rig.rig_model {
+                .Some(rm) => {
+                    apply_rig_alignment_anim(mut rm, rig.active_alignment)
+                    let p = ParticleSystem.from_model(vfs, rm)
+                    let pose = evaluate_model_pose(rm, world.anim_lib, AnimPlayer.new("default", true), .None, false)
+                    p.prewarm(rm, pose, 3.0f32)
+                    rig.particles = move p
+                    rig.rig_model = .Some(move rm)
+                }
+                .None => { rig.rig_model = .None }
+            }
+        }
+        let rig_pose_opt: Option<EvaluatedPose> = if rig.rig_model is .Some(rm) {
+            .Some(evaluate_model_pose(rm, world.anim_lib, AnimPlayer.new("default", true), .None, false))
+        } else {
+            .None
+        }
+        let (view, cam_r, cam_u) = if rig.rig_model is .Some(rm) {
+            if rig_pose_opt is .Some(rp) {
+                if rp.find_node_mat(rm, "camerahook") is .Some(cm) {
+                    view_from_camerahook(cm)
+                } else {
+                    (mat4_look_at_zup(4.873f32, 0.0f32, -0.732f32, -1.0f32, 0.0f32, 0.0f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+                }
+            } else {
+                (mat4_look_at_zup(4.873f32, 0.0f32, -0.732f32, -1.0f32, 0.0f32, 0.0f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+            }
+        } else {
+            (mat4_look_at_zup(4.873f32, 0.0f32, -0.732f32, -1.0f32, 0.0f32, 0.0f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+        }
+
+        GpuHostSys.set_viewport(vp_r.x, vp_r.y, vp_r.w, vp_r.h)
+        let proj = mat4_perspective_zo(0.43f32, vp_r.w / vp_r.h, 0.1f32, 100.0f32)
+        let vp = mat4_mul(proj, view)
+
+        if rig.rig_model is .Some(rm) {
+            if rig_pose_opt is .Some(rp) {
+                rig.particles.step_and_draw(dt, rm, rp, vp, cam_r, cam_u)
+            }
+        }
+        GpuHostSys.flush_ui()
+
+        GpuHostSys.set_viewport(vp_r.x, vp_r.y, vp_r.w, vp_r.h)
+        let leader_idx = if world.active_leader_idx < world.actors.len() { world.active_leader_idx } else { 0u64 }
+        if leader_idx < world.actors.len() {
+            let actor = world.actors[leader_idx]
+            let bpose = evaluate_model_pose(actor.body.model, world.anim_lib, actor.anim, .None, false)
+            let yaw = -1.5707963f32 + st.char_yaw_offset
+            let wmat = entity_world_mat4(0.0f32, 0.0f32, -1.80f32, yaw)
+            draw_dynamic_model(actor.body, bpose, vp, wmat, 0u32, mut bone_scratch)
+
+            if actor.right_weapon is .Some(rw) {
+                let rmat = bpose.find_node_mat(actor.body.model, "rhand") ?? mat4_identity()
+                let rpose = evaluate_model_pose(rw.model, world.anim_lib, AnimPlayer.new("default", true), .None, false)
+                draw_dynamic_model(rw, rpose, vp, mat4_mul(wmat, rmat), 0u32, mut bone_scratch)
+            }
+            if actor.left_weapon is .Some(lw) {
+                let lmat = bpose.find_node_mat(actor.body.model, "lhand") ?? mat4_identity()
+                let lpose = evaluate_model_pose(lw.model, world.anim_lib, AnimPlayer.new("default", true), .None, false)
+                draw_dynamic_model(lw, lpose, vp, mat4_mul(wmat, lmat), 0u32, mut bone_scratch)
+            }
+            if actor.head is .Some(head_mdl) {
+                let hook_mat = bpose.find_node_mat(actor.body.model, "headhook") ?? mat4_identity()
+                let head_world = mat4_mul(wmat, hook_mat)
+                let hpose = evaluate_model_pose(head_mdl.model, world.anim_lib, actor.head_anim, .None, true)
+                draw_dynamic_model(head_mdl, hpose, vp, head_world, 0u32, mut bone_scratch)
+                if actor.headgear is .Some(hg) {
+                    let gmat = hpose.find_node_mat(head_mdl.model, "gogglehook") ?? mat4_identity()
+                    let gpose = evaluate_model_pose(hg.model, world.anim_lib, AnimPlayer.new("default", true), .None, false)
+                    draw_dynamic_model(hg, gpose, vp, mat4_mul(head_world, gmat), 0u32, mut bone_scratch)
+                }
+            }
+        }
+        GpuHostSys.reset_viewport()
+
+        ui.draw_gui_border(vfs, vp_r, ui.theme.card_frame, s, 0.92f32, false, .None)
+        let hint_r = UiRect { x: vp_r.x + 8.0f32 * s, y: vp_r.y + vp_r.h - 22.0f32 * s, w: vp_r.w - 16.0f32 * s, h: 18.0f32 * s }
+        ui.draw_styled_text_shadow(vfs, .Badge, "Drag to Rotate", hint_r, s, ui.theme.palette.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(hint_r))
+    }
+}
+
+/// Step & draw KlotOR's Native-Styled Modern Placeable Loot Container modal (Get/Give toggle, Take All).
+pub fn step_and_draw_container_modal(
+    mut st: PanelUiState,
+    placeable_idx: u64,
+    vfs: Vfs,
+    _tlk: Option<TlkTable>,
+    mut world: WorldState,
+    mut session: SessionState,
+    inp: UiInputFrame,
+    mut ui: UiRenderer,
+) -> bool needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    if placeable_idx >= world.placeables.len() || inp.has_key(KL_KEY_ESC) {
+        return false
+    }
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+    let pal = ui.theme.palette
+
+    ui.draw_rect(UiRect { x: 0.0f32, y: 0.0f32, w: m.vw, h: m.vh }, pal.scrim, .None)
+
+    let modal_w = if m.vw * 0.64f32 > 760.0f32 * s { 760.0f32 * s } else { m.vw * 0.64f32 }
+    let modal_h = m.vh * 0.68f32
+    let mr = UiRect { x: (m.vw - modal_w) * 0.5f32, y: (m.vh - modal_h) * 0.5f32, w: modal_w, h: modal_h }
+
+    let pl_name = world.placeables[placeable_idx].tag.clone()
+    let inner = ui.draw_panel(vfs, mr, pl_name, true, s)
+    let (mode_r, rest) = inner.split_top(36.0f32 * s, 10.0f32 * s)
+    let (list_r, footer_r) = rest.split_bottom(40.0f32 * s, 10.0f32 * s)
+
+    let mlbls: [str; 2] = ["Get Items (Container)", "Give Items (Party Inventory)"]
+    let fd2: [bool; 2] = [false, false]
+    if ui.tab_bar(vfs, inp, "cnt_mode", mode_r, mlbls, fd2, fd2, if st.container_give_mode { 1u64 } else { 0u64 }, s) is .Some(mi) {
+        st.container_give_mode = mi == 1u64
+        st.container_selected = 0u64
+        st.container_scroll = 0u64
+    }
+
+    let rows = Vec.new<UiListItem>()
+    if !st.container_give_mode {
+        for it in world.placeables[placeable_idx].loot_items {
+            rows.push(UiListItem {
+                label: it.name.clone(),
+                sublabel: if it.stack_size > 1i32 { "x${it.stack_size}" } else { "" },
+                icon: it.icon_resref.clone(),
+                accent_gold: false,
+                muted: false,
+            })
+        }
+    } else {
+        for it in session.party_inventory {
+            rows.push(UiListItem {
+                label: it.name.clone(),
+                sublabel: if it.stack_size > 1i32 { "x${it.stack_size}" } else { "" },
+                icon: it.icon_resref.clone(),
+                accent_gold: false,
+                muted: false,
+            })
+        }
+    }
+
+    if ui.scroll_list(vfs, inp, "cnt_list", list_r, rows.view_of(), mut st.container_scroll, st.container_selected, 36.0f32 * s, s) is .Some(idx) {
+        if !st.container_give_mode {
+            let rm_opt: Option<ItemInstance> = try { Option.Some(world.placeables[placeable_idx].loot_items.remove(idx)?) } catch { std.NotFound { .. } => Option.None }
+            if rm_opt is .Some(it) {
+                session.push_message("item", "Acquired ${it.name}", true)
+                session.add_party_item(move it)
+            }
+        } else {
+            let rm_opt: Option<ItemInstance> = try { Option.Some(session.party_inventory.remove(idx)?) } catch { std.NotFound { .. } => Option.None }
+            if rm_opt is .Some(it) {
+                world.placeables[placeable_idx].loot_items.push(move it)
+            }
+        }
+    }
+
+    let (all_r, close_r) = footer_r.columns2(0.5f32, 12.0f32 * s)
+    let all_lbl = if !st.container_give_mode { "Take All" } else { "Give All" }
+    if ui.button(vfs, inp, "cnt_all", all_r, all_lbl, UiButtonOpts { selected: false, disabled: rows.is_empty(), primary: !rows.is_empty(), icon: "", hotkey: "" }, s).clicked {
+        if !st.container_give_mode {
+            while !world.placeables[placeable_idx].loot_items.is_empty() {
+                let it_opt: Option<ItemInstance> = try { Option.Some(world.placeables[placeable_idx].loot_items.pop()?) } catch { std.NotFound { .. } => Option.None }
+                if it_opt is .Some(it) { session.add_party_item(move it) } else { break }
+            }
+            return false
+        } else {
+            while !session.party_inventory.is_empty() {
+                let it_opt: Option<ItemInstance> = try { Option.Some(session.party_inventory.pop()?) } catch { std.NotFound { .. } => Option.None }
+                if it_opt is .Some(it) { world.placeables[placeable_idx].loot_items.push(move it) } else { break }
+            }
+        }
+    }
+    if ui.button(vfs, inp, "cnt_close", close_r, "Close", UiButtonOpts { selected: false, disabled: false, primary: false, icon: "", hotkey: "Esc" }, s).clicked {
+        return false
+    }
+    true
+}

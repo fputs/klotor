@@ -25,7 +25,9 @@ void main() {
 
     vec4 skinned_pos = skin * vec4(in_pos, 1.0);
     gl_Position = u_mvp * skinned_pos;
-    v_normal = normalize(mat3(skin) * in_normal);
+    vec3 sn = mat3(skin) * in_normal;
+    float sl = length(sn);
+    v_normal = sl > 0.0001 ? (sn / sl) : vec3(0.0, 0.0, 1.0);
     v_uv0 = in_uv0;
     v_uv1 = in_uv1;
 }

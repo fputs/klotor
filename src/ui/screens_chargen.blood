@@ -1,0 +1,1565 @@
+namespace klotor
+
+/// Active step inside KlotOR's non-destructive 6-step Character Creation wizard.
+@derive(Copy, Eq, Show)
+pub enum ChargenStage {
+    ClassSelect
+    Appearance
+    Abilities
+    Skills
+    Feats
+    Name
+}
+
+/// Action returned from Character Creation each frame.
+pub enum ChargenAction {
+    None
+    BackToMainMenu
+    LaunchModule { module_name: str, sheet: CharacterSheet }
+}
+
+/// One of the 6 full-body 3D character previews rendered in `ClassSelect`.
+pub struct ClassPreviewSlot {
+    pub body: Option<UploadedDynamicModel>
+    pub head: Option<UploadedDynamicModel>
+    pub anim: AnimPlayer
+    pub app_row: u64
+    pub portrait: str
+    pub gender: i32
+    pub class_id: i32
+}
+
+/// Live state for KlotOR's Native-Styled Modern Character Creation backed by KotOR 2's
+/// `cgbody_light.mdl` / `cghead_light.mdl` 3D rigs, `appearance.2da`, `heads.2da`,
+/// `classes.2da`, `skills.2da`, `feat.2da`, `portraits.2da`, `.ltr`, and `dialog.tlk`.
+pub struct ChargenState {
+    pub stage: ChargenStage
+    pub cancel_confirm_open: bool
+    pub cancel_confirm_focus_cancel: bool
+    pub sheet: CharacterSheet
+    pub portraits: Vec<ChargenOption>
+    pub portrait_idx: u64
+    pub portrait_scroll: u64
+    pub feat_tree: Vec<FeatTreeRow>
+    pub feat_browser: FeatBrowserState
+    pub picked_feat_id: u32
+    pub attr_cursor: u64
+    pub attr_hover_delta: i32
+    pub skill_cursor: u64
+    pub desc_scroll: u64
+    pub class_slots: Vec<ClassPreviewSlot>
+    pub class_hovered: i32
+    pub cg_rig_model: Option<MdlModel>
+    pub cg_particles: ParticleSystem
+    pub cg_head_rig: Option<MdlModel>
+    pub preview_body: Option<UploadedDynamicModel>
+    pub preview_head: Option<UploadedDynamicModel>
+    pub preview_anim_lib: AnimLibrary
+    pub preview_anim: AnimPlayer
+    pub preview_yaw: f32
+    pub preview_dragging: bool
+    pub preview_drag_x: f32
+    pub preview_app_loaded: u64
+    pub preview_tex_var_loaded: u8
+    pub preview_rect: UiRect
+    pub class_vp_rects: Vec<UiRect>
+    pub appearance_closeup: bool
+    pub elapsed: f32
+    pub rng_seed: u32
+    pub white_tex: u32
+    pub grey_tex: u32
+    pub text_input_on: bool
+}
+
+priv fn cg_tlk(tlk: Option<TlkTable>, strref: u32, fallback: str) -> str {
+    if tlk is .Some(t) {
+        if t.get_text(strref) is .Some(s) {
+            let cleaned = strip_odyssey_brace_tags(s)
+            if cleaned != "" {
+                return cleaned
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn cg_class_name_tlk(tables: RpgTables, tlk: Option<TlkTable>, class_id: i32) -> str {
+    if tables.classes is .Some(ct) {
+        if ct.cell(class_id.to_u64(), "name") is .Some(ns) {
+            let sr: u64 = try { std.num.parse_u64(ns)? } catch {
+                std.Malformed { .. } => 0xFFFF_FFFFu64
+                std.Overflow { .. } => 0xFFFF_FFFFu64
+            }
+            if sr < 0xFFFF_FFFFu64 {
+                return cg_tlk(tlk, sr.to_u32(), class_display_name(class_id))
+            }
+        }
+    }
+    class_display_name(class_id)
+}
+
+priv fn cg_class_desc_tlk(tlk: Option<TlkTable>, class_id: i32) -> str {
+    if class_id == CLASS_JEDI_GUARDIAN {
+        cg_tlk(tlk, 48033u32, "Combat specialist focused on lightsaber prowess and Vitality.")
+    } else if class_id == CLASS_JEDI_CONSULAR {
+        cg_tlk(tlk, 48031u32, "Master of the Force with maximum Force Points and Force Focus.")
+    } else {
+        cg_tlk(tlk, 48032u32, "Balanced Jedi combining skills, Force immunities, and versatility.")
+    }
+}
+
+priv fn cg_skill_desc_tlk(tables: RpgTables, tlk: Option<TlkTable>, skill_idx: u64) -> str {
+    if tables.skills is .Some(st) {
+        if st.cell(skill_idx, "description") is .Some(ds) {
+            let sr: u64 = try { std.num.parse_u64(ds)? } catch {
+                std.Malformed { .. } => 0xFFFF_FFFFu64
+                std.Overflow { .. } => 0xFFFF_FFFFu64
+            }
+            if sr < 0xFFFF_FFFFu64 {
+                return cg_tlk(tlk, sr.to_u32(), skill_name(skill_idx))
+            }
+        }
+    }
+    skill_name(skill_idx)
+}
+
+priv fn cg_ability_desc_tlk(tlk: Option<TlkTable>, attr_idx: u64) -> str {
+    let sr = match attr_idx {
+        0u64 => 222u32
+        1u64 => 223u32
+        2u64 => 224u32
+        3u64 => 226u32
+        4u64 => 225u32
+        _ => 227u32
+    }
+    cg_tlk(tlk, sr, ability_name(attr_idx))
+}
+
+priv fn cg_fmt_signed(v: i32) -> str {
+    if v >= 0i32 { "+$v" } else { "$v" }
+}
+
+priv fn cg_skill_points_spent(sheet: CharacterSheet, tables: RpgTables) -> i32 {
+    let total: i32 = 0i32
+    for si in 0u64..8u64 {
+        let cost = if is_class_skill_2da(tables, sheet.class_id, si) { 1i32 } else { 2i32 }
+        total = total + sheet.skills[si] * cost
+    }
+    total
+}
+
+priv fn cg_inc_attr(mut sheet: CharacterSheet, ai: u64) -> bool {
+    if ai >= 6u64 { return false }
+    let sc = sheet.abilities[ai]
+    let rem = 30i32 - sheet.attribute_points_spent()
+    let cost = attribute_step_cost(sc)
+    if sc >= 18i32 || rem < cost { return false }
+    sheet.abilities[ai] = sc + 1i32
+    sheet.recompute_vitals()
+    true
+}
+
+priv fn cg_dec_attr(mut sheet: CharacterSheet, ai: u64) -> bool {
+    if ai >= 6u64 { return false }
+    let sc = sheet.abilities[ai]
+    if sc <= 8i32 { return false }
+    sheet.abilities[ai] = sc - 1i32
+    sheet.recompute_vitals()
+    true
+}
+
+priv fn cg_inc_skill(mut sheet: CharacterSheet, tables: RpgTables, si: u64) -> bool {
+    if si >= 8u64 { return false }
+    let is_cls = is_class_skill_2da(tables, sheet.class_id, si)
+    let cap = if is_cls { 4i32 } else { 2i32 }
+    let cost = if is_cls { 1i32 } else { 2i32 }
+    let budget = starting_skill_points(sheet.class_id, sheet.abilities[ABILITY_INT])
+    let rem = budget - cg_skill_points_spent(sheet, tables)
+    if sheet.skills[si] >= cap || rem < cost { return false }
+    sheet.skills[si] = sheet.skills[si] + 1i32
+    true
+}
+
+priv fn cg_dec_skill(mut sheet: CharacterSheet, si: u64) -> bool {
+    if si >= 8u64 || sheet.skills[si] <= 0i32 { return false }
+    sheet.skills[si] = sheet.skills[si] - 1i32
+    true
+}
+
+priv fn load_chargen_rig_mdl(vfs: Vfs, stem: str) -> Option<MdlModel> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try {
+        vfs.read_resource("${stem}.mdl")?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(bytes) = raw_opt else { return .None }
+    try {
+        Option.Some(parse_mdl(bytes, [], vfs.profile)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+}
+
+priv fn class_starter_tex_var(class_id: i32) -> u8 {
+    if class_id == CLASS_JEDI_GUARDIAN {
+        1u8
+    } else if class_id == CLASS_JEDI_SENTINEL {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+priv fn load_class_preview_slots(
+    vfs: Vfs,
+    white_tex: u32,
+    grey_tex: u32,
+    mut anim_lib: AnimLibrary,
+) -> Vec<ClassPreviewSlot> needs { std.sys.Fs, GpuHostSys } {
+    let specs: [(i32, i32, u64, str); 6] = [
+        (0i32, CLASS_JEDI_CONSULAR, 142u64, "po_pmha07"),
+        (0i32, CLASS_JEDI_SENTINEL, 140u64, "po_pmha05"),
+        (0i32, CLASS_JEDI_GUARDIAN, 138u64, "po_pmha01"),
+        (1i32, CLASS_JEDI_GUARDIAN, 93u64, "po_pfha01"),
+        (1i32, CLASS_JEDI_SENTINEL, 98u64, "po_pfha03"),
+        (1i32, CLASS_JEDI_CONSULAR, 100u64, "po_pfha04"),
+    ]
+    let out = Vec.with_capacity<ClassPreviewSlot>(6u64)
+    for si in 0u64..6u64 {
+        let sp = specs[si]
+        let prev = upload_preview_character(vfs, sp.2, class_starter_tex_var(sp.1), white_tex, grey_tex, mut anim_lib)
+        let body: Option<UploadedDynamicModel> = .None
+        let head: Option<UploadedDynamicModel> = .None
+        if prev is .Some(pair) {
+            body = .Some(pair.0)
+            head = pair.1
+        }
+        let idle = if body is .Some(b) {
+            resolve_first_anim(anim_lib, b.model.name, ["pause1", "cpause1"], "pause1")
+        } else {
+            "pause1"
+        }
+        let ap = AnimPlayer.new(idle, true)
+        let _adv = ap.advance(si.to_f32() * 1.15f32, 10.0f32)
+        out.push(ClassPreviewSlot {
+            body,
+            head,
+            anim: ap,
+            app_row: sp.2,
+            portrait: sp.3.clone(),
+            gender: sp.0,
+            class_id: sp.1,
+        })
+    }
+    out
+}
+
+priv fn build_chargen_base_feat_tree(
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    sheet: CharacterSheet,
+) -> Vec<FeatTreeRow> {
+    let base = sheet.clone_sheet()
+    base.feats = class_l1_auto_feats(tables, sheet.class_id)
+    build_feat_tree_for_sheet(tables, tlk, base, false)
+}
+
+priv fn rebuild_sheet_feats(mut sheet: CharacterSheet, tables: RpgTables, picked_feat_id: u32) {
+    let feats = class_l1_auto_feats(tables, sheet.class_id)
+    if picked_feat_id != 0xFFFF_FFFFu32 {
+        let exists = for f in feats {
+            if f == picked_feat_id { break true }
+        } else {
+            false
+        }
+        if !exists {
+            feats.push(picked_feat_id)
+        }
+    }
+    sheet.feats = feats
+}
+
+priv fn reload_chargen_preview(mut cg: ChargenState, vfs: Vfs) needs { std.sys.Fs, GpuHostSys } {
+    let want_tv = class_starter_tex_var(cg.sheet.class_id)
+    if cg.preview_app_loaded == cg.sheet.appearance_row && cg.preview_tex_var_loaded == want_tv {
+        return
+    }
+    cg.preview_app_loaded = cg.sheet.appearance_row
+    cg.preview_tex_var_loaded = want_tv
+    let prev = upload_preview_character(vfs, cg.sheet.appearance_row, want_tv, cg.white_tex, cg.grey_tex, mut cg.preview_anim_lib)
+    if prev is .Some(pair) {
+        cg.preview_body = .Some(pair.0)
+        cg.preview_head = pair.1
+        if cg.preview_body is .Some(b) {
+            let idle = resolve_first_anim(cg.preview_anim_lib, b.model.name, ["pause1", "cpause1"], "pause1")
+            cg.preview_anim.play(idle, true, 0.1f32)
+        }
+    }
+}
+
+priv fn sync_class_selection(
+    mut cg: ChargenState,
+    vfs: Vfs,
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    gender: i32,
+    class_id: i32,
+    portrait: str,
+    app_row: u64,
+) needs { std.sys.Fs, GpuHostSys } {
+    cg.sheet.gender = gender
+    cg.sheet.class_id = class_id
+    cg.sheet.apply_recommended_abilities(tables)
+    cg.sheet.apply_recommended_skills(tables)
+    cg.feat_tree = build_chargen_base_feat_tree(tables, tlk, cg.sheet)
+    cg.picked_feat_id = find_best_recommended_feat_id(cg.feat_tree)
+    cg.feat_browser = FeatBrowserState.new()
+    cg.feat_browser.inspected_id = cg.picked_feat_id
+    rebuild_sheet_feats(mut cg.sheet, tables, cg.picked_feat_id)
+    cg.sheet.powers = Vec.new<u32>()
+    cg.sheet.recompute_vitals()
+
+    cg.portraits = list_pc_portraits(tables, gender, class_id)
+    cg.portrait_idx = 0u64
+    cg.portrait_scroll = 0u64
+    cg.sheet.portrait = portrait.clone()
+    cg.sheet.appearance_row = app_row
+    for pi in 0u64..cg.portraits.len() {
+        if ascii_lower(cg.portraits[pi].icon) == ascii_lower(portrait) {
+            cg.portrait_idx = pi
+            cg.sheet.appearance_row = cg.portraits[pi].extra_row
+            break
+        }
+    }
+    if cg.sheet.name == "" {
+        let gen = generate_k2_random_name(tables, gender, cg.rng_seed)
+        cg.sheet.name = gen.0
+        cg.rng_seed = gen.1
+    }
+    reload_chargen_preview(mut cg, vfs)
+}
+
+/// Initialize Character Creation state with class-recommended defaults so the user can either
+/// customize every step freely or jump straight to Launch.
+pub fn ChargenState.init(
+    vfs: Vfs,
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    white_tex: u32,
+    grey_tex: u32,
+) -> ChargenState needs { std.sys.Fs, GpuHostSys } {
+    let sheet = CharacterSheet.default_exile(1i32, CLASS_JEDI_SENTINEL)
+    sheet.apply_recommended_abilities(tables)
+    sheet.apply_recommended_skills(tables)
+    let portraits = list_pc_portraits(tables, sheet.gender, sheet.class_id)
+    if !portraits.is_empty() {
+        sheet.portrait = portraits[0].icon.clone()
+        sheet.appearance_row = portraits[0].extra_row
+    }
+    let gen0 = generate_k2_random_name(tables, sheet.gender, 0x51A7F31Du32)
+    sheet.name = gen0.0
+    let rng_seed = gen0.1
+
+    let feat_tree = build_chargen_base_feat_tree(tables, tlk, sheet)
+    let picked_feat_id = find_best_recommended_feat_id(feat_tree)
+    let feat_browser = FeatBrowserState.new()
+    feat_browser.inspected_id = picked_feat_id
+    rebuild_sheet_feats(mut sheet, tables, picked_feat_id)
+    sheet.recompute_vitals()
+
+    let anim_lib = AnimLibrary.new()
+    let class_slots = load_class_preview_slots(vfs, white_tex, grey_tex, mut anim_lib)
+
+    let cg_rig_model = load_chargen_rig_mdl(vfs, "cgbody_light")
+    let cg_particles = if cg_rig_model is .Some(rig) {
+        let ps = ParticleSystem.from_model(vfs, rig)
+        let pose = evaluate_model_pose(rig, anim_lib, AnimPlayer.new("default", true), .None, false)
+        ps.prewarm(rig, pose, 5.5f32)
+        ps
+    } else {
+        ParticleSystem.empty()
+    }
+    let cg_head_rig = load_chargen_rig_mdl(vfs, "cghead_light")
+
+    let prev = upload_preview_character(vfs, sheet.appearance_row, class_starter_tex_var(sheet.class_id), white_tex, grey_tex, mut anim_lib)
+    let pbody: Option<UploadedDynamicModel> = .None
+    let phead: Option<UploadedDynamicModel> = .None
+    if prev is .Some(pair) {
+        pbody = .Some(pair.0)
+        phead = pair.1
+    }
+    let init_anim = if pbody is .Some(b) {
+        resolve_first_anim(anim_lib, b.model.name, ["pause1", "cpause1"], "pause1")
+    } else {
+        "pause1"
+    }
+    let init_app_row = sheet.appearance_row
+    let init_tex_var = class_starter_tex_var(sheet.class_id)
+    let class_vp_rects = Vec.with_capacity<UiRect>(6u64)
+    for _i in 0u64..6u64 { class_vp_rects.push(UiRect.zero()) }
+
+    ChargenState {
+        stage: .ClassSelect,
+        cancel_confirm_open: false,
+        cancel_confirm_focus_cancel: false,
+        sheet,
+        portraits,
+        portrait_idx: 0u64,
+        portrait_scroll: 0u64,
+        feat_tree,
+        feat_browser,
+        picked_feat_id,
+        attr_cursor: 0u64,
+        attr_hover_delta: 0i32,
+        skill_cursor: 0u64,
+        desc_scroll: 0u64,
+        class_slots,
+        class_hovered: -1i32,
+        cg_rig_model,
+        cg_particles,
+        cg_head_rig,
+        preview_body: pbody,
+        preview_head: phead,
+        preview_anim_lib: anim_lib,
+        preview_anim: AnimPlayer.new(init_anim, true),
+        preview_yaw: -1.5707963f32,
+        preview_dragging: false,
+        preview_drag_x: 0.0f32,
+        preview_app_loaded: init_app_row,
+        preview_tex_var_loaded: init_tex_var,
+        preview_rect: UiRect.zero(),
+        class_vp_rects,
+        appearance_closeup: true,
+        elapsed: 0.0f32,
+        rng_seed,
+        white_tex,
+        grey_tex,
+        text_input_on: false,
+    }
+}
+
+/// Set the active Character Creation stage by name (used by `--screen chargen:<stage>` QA renders).
+pub fn ChargenState.set_stage_by_name(mut cg: ChargenState, name: str) {
+    let n = ascii_lower(name)
+    if n == "appearance" || n == "portrait" { cg.stage = .Appearance }
+    else if n == "abilities" || n == "attributes" { cg.stage = .Abilities }
+    else if n == "skills" { cg.stage = .Skills }
+    else if n == "feats" { cg.stage = .Feats }
+    else if n == "name" || n == "summary" { cg.stage = .Name }
+    else { cg.stage = .ClassSelect }
+}
+
+priv fn find_selected_class_slot(cg: ChargenState) -> u64 {
+    for ci in 0u64..cg.class_slots.len() {
+        let sl = cg.class_slots[ci]
+        if cg.sheet.gender == sl.gender && cg.sheet.class_id == sl.class_id {
+            return ci
+        }
+    }
+    0u64
+}
+
+priv fn stage_to_idx(st: ChargenStage) -> u64 {
+    match st {
+        .ClassSelect => 0u64
+        .Appearance => 1u64
+        .Abilities => 2u64
+        .Skills => 3u64
+        .Feats => 4u64
+        .Name => 5u64
+    }
+}
+
+priv fn idx_to_stage(idx: u64) -> ChargenStage {
+    match idx {
+        0u64 => .ClassSelect
+        1u64 => .Appearance
+        2u64 => .Abilities
+        3u64 => .Skills
+        4u64 => .Feats
+        _ => .Name
+    }
+}
+
+/// Build an exact view matrix and camera basis `(view, right, up)` from an Odyssey `camerahook` node matrix.
+pub fn view_from_camerahook(cm: [f32; 16]) -> ([f32; 16], [f32; 3], [f32; 3]) {
+    let rx = cm[0]; let ry = cm[1]; let rz = cm[2]
+    let ux = cm[4]; let uy = cm[5]; let uz = cm[6]
+    let zx = cm[8]; let zy = cm[9]; let zz = cm[10]
+    let ex = cm[12]; let ey = cm[13]; let ez = cm[14]
+    let view: [f32; 16] = [
+        rx, ux, zx, 0.0f32,
+        ry, uy, zy, 0.0f32,
+        rz, uz, zz, 0.0f32,
+        -(rx * ex + ry * ey + rz * ez),
+        -(ux * ex + uy * ey + uz * ez),
+        -(zx * ex + zy * ey + zz * ez),
+        1.0f32,
+    ]
+    (view, [rx, ry, rz], [ux, uy, uz])
+}
+
+/// Render one animated character (`body` + `headhook` `head`) inside the bound 3D sub-viewport.
+priv fn draw_character_in_viewport(
+    body: UploadedDynamicModel,
+    head_opt: Option<UploadedDynamicModel>,
+    anim_lib: AnimLibrary,
+    anim: AnimPlayer,
+    wx: f32,
+    wy: f32,
+    wz: f32,
+    yaw: f32,
+    vp_mat: [f32; 16],
+    mut bone_scratch: Vec<f32>,
+) needs { GpuHostSys } {
+    let bpose = evaluate_model_pose(body.model, anim_lib, anim, .None, false)
+    let wmat = entity_world_mat4(wx, wy, wz, yaw)
+    let vp_world = mat4_mul(vp_mat, wmat)
+
+    for gm in body.gpu_meshes {
+        let nidx = gm.owner_node_idx.to_u64()
+        if nidx < bpose.node_alpha.len() && bpose.node_alpha[nidx] <= 0.001f32 { continue }
+        if gm.is_skinned {
+            let bcnt = build_skin_palette(body.model, bpose, gm.sub_idx, mut bone_scratch)
+            GpuHostSys.draw_skinned_mesh(gm.mesh_id, vp_world, bone_scratch.view_of(), bcnt, gm.diffuse_tex, gm.lightmap_tex, gm.flags)
+        } else {
+            let nmat = if nidx < bpose.node_world.len() { bpose.node_world[nidx] } else { mat4_identity() }
+            GpuHostSys.draw_mesh(gm.mesh_id, mat4_mul(vp_world, nmat), gm.diffuse_tex, gm.lightmap_tex, gm.flags)
+        }
+    }
+
+    if head_opt is .Some(head) {
+        let hook_mat = bpose.find_node_mat(body.model, "headhook") ?? mat4_identity()
+        let hworld = mat4_mul(wmat, hook_mat)
+        let hvp = mat4_mul(vp_mat, hworld)
+        let hap = AnimPlayer.new("pause1", true)
+        let hpose = evaluate_model_pose(head.model, anim_lib, hap, .None, true)
+        for gm in head.gpu_meshes {
+            let nidx = gm.owner_node_idx.to_u64()
+            if nidx < hpose.node_alpha.len() && hpose.node_alpha[nidx] <= 0.001f32 { continue }
+            if gm.is_skinned {
+                let bcnt = build_skin_palette(head.model, hpose, gm.sub_idx, mut bone_scratch)
+                GpuHostSys.draw_skinned_mesh(gm.mesh_id, hvp, bone_scratch.view_of(), bcnt, gm.diffuse_tex, gm.lightmap_tex, gm.flags)
+            } else {
+                let nmat = if nidx < hpose.node_world.len() { hpose.node_world[nidx] } else { mat4_identity() }
+                GpuHostSys.draw_mesh(gm.mesh_id, mat4_mul(hvp, nmat), gm.diffuse_tex, gm.lightmap_tex, gm.flags)
+            }
+        }
+    }
+}
+
+/// Flush background 2D UI quads, render live 3D character viewports driven by `cgbody_light.mdl`
+/// and `cghead_light.mdl`, and draw foreground selection borders and confirmation modals.
+pub fn ChargenState.draw_3d_and_overlay(
+    mut cg: ChargenState,
+    vfs: Vfs,
+    tlk: Option<TlkTable>,
+    dt: f32,
+    inp: UiInputFrame,
+    mut ui: UiRenderer,
+    mut bone_scratch: Vec<f32>,
+) needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    cg.elapsed = cg.elapsed + dt
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+
+    GpuHostSys.flush_ui()
+
+    match cg.stage {
+        .ClassSelect => {
+            let sel_ci = find_selected_class_slot(cg)
+            let rig_pose_opt: Option<EvaluatedPose> = if cg.cg_rig_model is .Some(rig) {
+                .Some(evaluate_model_pose(rig, cg.preview_anim_lib, AnimPlayer.new("default", true), .None, false))
+            } else {
+                .None
+            }
+            let (view, cam_r, cam_u) = if cg.cg_rig_model is .Some(rig) {
+                if rig_pose_opt is .Some(rp) {
+                    if rp.find_node_mat(rig, "camerahook") is .Some(cm) {
+                        view_from_camerahook(cm)
+                    } else {
+                        (mat4_look_at_zup(4.873f32, -0.088f32, 1.068f32, -1.0f32, 0.0f32, -0.04f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+                    }
+                } else {
+                    (mat4_look_at_zup(4.873f32, -0.088f32, 1.068f32, -1.0f32, 0.0f32, -0.04f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+                }
+            } else {
+                (mat4_look_at_zup(4.873f32, -0.088f32, 1.068f32, -1.0f32, 0.0f32, -0.04f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+            }
+
+            for ci in 0u64..cg.class_slots.len() {
+                if ci >= cg.class_vp_rects.len() { break }
+                let mr = cg.class_vp_rects[ci]
+                if mr.w <= 4.0f32 || mr.h <= 4.0f32 { continue }
+                let is_sel = ci == sel_ci
+
+                if cg.class_slots[ci].body is .Some(b) {
+                    let blen = if cg.preview_anim_lib.find_clip(b.model.name, cg.class_slots[ci].anim.current_anim) is .Some(c) { c.2 } else { 10.0f32 }
+                    let _done = cg.class_slots[ci].anim.advance(dt, blen)
+                }
+
+                GpuHostSys.set_viewport(mr.x, mr.y, mr.w, mr.h)
+                let proj = mat4_perspective_zo(0.3966f32, mr.w / mr.h, 0.1f32, 100.0f32)
+                let vp = mat4_mul(proj, view)
+
+                let base_yaw = -1.5707963f32
+                let yaw = if is_sel {
+                    base_yaw + std.f64.sin(cg.elapsed.to_f64() * 0.75).to_f32() * 0.24f32
+                } else {
+                    base_yaw
+                }
+                if cg.class_slots[ci].body is .Some(body) {
+                    draw_character_in_viewport(
+                        body,
+                        cg.class_slots[ci].head,
+                        cg.preview_anim_lib,
+                        cg.class_slots[ci].anim,
+                        0.0f32, 0.0f32, 0.0f32,
+                        yaw,
+                        vp,
+                        mut bone_scratch,
+                    )
+                }
+                if cg.cg_rig_model is .Some(rig) {
+                    if rig_pose_opt is .Some(rp) {
+                        let step_dt = if ci == 0u64 { dt } else { 0.0f32 }
+                        cg.cg_particles.step_and_draw(step_dt, rig, rp, vp, cam_r, cam_u)
+                    }
+                }
+            }
+            GpuHostSys.reset_viewport()
+
+            // Crisp foreground 9-slice frame over each class viewport
+            for ci in 0u64..cg.class_slots.len() {
+                if ci >= cg.class_vp_rects.len() { break }
+                let mr = cg.class_vp_rects[ci]
+                if mr.w <= 4.0f32 { continue }
+                let is_sel = ci == sel_ci
+                let is_hov = cg.class_hovered == ci.to_i32()
+                let brdr = if is_sel { ui.theme.button_hover } else if is_hov { ui.theme.button_active } else { ui.theme.card_frame }
+                ui.draw_gui_border(vfs, mr, brdr, s, if is_sel || is_hov { 1.0f32 } else { 0.75f32 }, false, .None)
+            }
+        }
+
+        _ => {
+            // Drag-to-rotate inside `preview_rect`; gentle turntable idle in Full Body, steady facing in Head Close-Up.
+            let use_head_cam = cg.stage == .Appearance && cg.appearance_closeup
+            if inp.left_pressed && cg.preview_rect.contains(inp.mx, inp.my) {
+                cg.preview_dragging = true
+                cg.preview_drag_x = inp.mx
+            }
+            if !inp.left_down {
+                cg.preview_dragging = false
+            }
+            if cg.preview_dragging {
+                let dx = inp.mx - cg.preview_drag_x
+                cg.preview_drag_x = inp.mx
+                cg.preview_yaw = cg.preview_yaw + dx * 0.012f32
+            } else if !use_head_cam {
+                cg.preview_yaw = cg.preview_yaw + dt * 0.35f32
+            }
+
+            let mr = cg.preview_rect
+            if mr.w > 8.0f32 && mr.h > 8.0f32 {
+                if cg.preview_body is .Some(body) {
+                    let blen = if cg.preview_anim_lib.find_clip(body.model.name, cg.preview_anim.current_anim) is .Some(c) { c.2 } else { 2.0f32 }
+                    let _done = cg.preview_anim.advance(dt, blen)
+
+                    let rig_pose_opt: Option<EvaluatedPose> = if cg.cg_rig_model is .Some(rig) {
+                        .Some(evaluate_model_pose(rig, cg.preview_anim_lib, AnimPlayer.new("default", true), .None, false))
+                    } else {
+                        .None
+                    }
+                    let (body_view, body_cam_r, body_cam_u) = if cg.cg_rig_model is .Some(rig) {
+                        if rig_pose_opt is .Some(rp) {
+                            if rp.find_node_mat(rig, "camerahook") is .Some(cm) {
+                                view_from_camerahook(cm)
+                            } else {
+                                (mat4_look_at_zup(4.873f32, -0.088f32, 1.068f32, -1.0f32, 0.0f32, -0.04f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+                            }
+                        } else {
+                            (mat4_look_at_zup(4.873f32, -0.088f32, 1.068f32, -1.0f32, 0.0f32, -0.04f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+                        }
+                    } else {
+                        (mat4_look_at_zup(4.873f32, -0.088f32, 1.068f32, -1.0f32, 0.0f32, -0.04f32), [0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32])
+                    }
+
+                    if use_head_cam {
+                        // `cghead_light.mdl` authors `camerahookm`/`camerahookf` in head-local coordinates (`z ~ 0` at `headhook`),
+                        // so derive exact radial distance from the rig hook and center the aim on the character's live `headhook` Z.
+                        let hook_name = if cg.sheet.gender == 1i32 { "camerahookf" } else { "camerahookm" }
+                        let cam_dist: f32 = if cg.cg_head_rig is .Some(hrig) {
+                            let hp = evaluate_model_pose(hrig, cg.preview_anim_lib, AnimPlayer.new("default", true), .None, false)
+                            if hp.find_node_mat(hrig, hook_name) is .Some(cm) {
+                                let d2 = (cm[12] * cm[12] + cm[13] * cm[13]).to_f64()
+                                let d = std.f64.sqrt(d2).to_f32()
+                                if d > 0.4f32 { d } else { 1.10f32 }
+                            } else {
+                                1.10f32
+                            }
+                        } else {
+                            1.10f32
+                        }
+                        let draw_yaw = if cg.preview_dragging {
+                            cg.preview_yaw
+                        } else {
+                            cg.preview_yaw + std.f64.sin(cg.elapsed.to_f64() * 0.55).to_f32() * 0.08f32
+                        }
+                        let bpose_now = evaluate_model_pose(body.model, cg.preview_anim_lib, cg.preview_anim, .None, false)
+                        let wmat_now = entity_world_mat4(0.0f32, 0.0f32, 0.0f32, draw_yaw)
+                        let (hx, hy, hz) = if bpose_now.find_node_mat(body.model, "headhook") is .Some(hm) {
+                            let wx = wmat_now[0] * hm[12] + wmat_now[4] * hm[13] + wmat_now[8] * hm[14]
+                            let wy = wmat_now[1] * hm[12] + wmat_now[5] * hm[13] + wmat_now[9] * hm[14]
+                            (wx, wy, hm[14])
+                        } else if cg.sheet.gender == 1i32 {
+                            (0.0f32, 0.0f32, 1.50f32)
+                        } else {
+                            (0.0f32, 0.0f32, 1.57f32)
+                        }
+                        // Center the close-up directly on the animated `headhook` world `(hx, hy, hz + 0.06m)` so the head & shoulders stay centered.
+                        let dist = cam_dist * 1.18f32
+                        let eye_z = hz + 0.11f32
+                        let tgt_z = hz + 0.05f32
+                        let dz = tgt_z - eye_z
+                        let inv_len = 1.0f32 / std.f64.sqrt((dist * dist + dz * dz).to_f64()).to_f32()
+                        let view = mat4_look_at_zup(hx + dist, hy, eye_z, -dist * inv_len, 0.0f32, dz * inv_len)
+
+                        GpuHostSys.set_viewport(mr.x, mr.y, mr.w, mr.h)
+                        let proj = mat4_perspective_zo(0.3966f32, mr.w / mr.h, 0.05f32, 50.0f32)
+                        let vp = mat4_mul(proj, view)
+                        draw_character_in_viewport(
+                            body, cg.preview_head, cg.preview_anim_lib, cg.preview_anim,
+                            0.0f32, 0.0f32, 0.0f32,
+                            draw_yaw,
+                            vp, mut bone_scratch,
+                        )
+                        // Draw `cgbody_light` atmospheric mist at full-stage depth behind the head so the backdrop stays dark & moody.
+                        if cg.cg_rig_model is .Some(rig) {
+                            if rig_pose_opt is .Some(rp) {
+                                let vp_mist = mat4_mul(proj, body_view)
+                                cg.cg_particles.step_and_draw(dt, rig, rp, vp_mist, body_cam_r, body_cam_u)
+                            }
+                        }
+                        GpuHostSys.reset_viewport()
+                    } else {
+                        GpuHostSys.set_viewport(mr.x, mr.y, mr.w, mr.h)
+                        let proj = mat4_perspective_zo(0.3966f32, mr.w / mr.h, 0.1f32, 100.0f32)
+                        let vp = mat4_mul(proj, body_view)
+                        draw_character_in_viewport(
+                            body, cg.preview_head, cg.preview_anim_lib, cg.preview_anim,
+                            0.0f32, 0.0f32, 0.0f32,
+                            cg.preview_yaw,
+                            vp, mut bone_scratch,
+                        )
+                        if cg.cg_rig_model is .Some(rig) {
+                            if rig_pose_opt is .Some(rp) {
+                                cg.cg_particles.step_and_draw(dt, rig, rp, vp, body_cam_r, body_cam_u)
+                            }
+                        }
+                        GpuHostSys.reset_viewport()
+                    }
+                }
+                ui.draw_gui_border(vfs, mr, ui.theme.card_frame, s, 0.92f32, false, .None)
+                let hint_r = UiRect { x: mr.x + 8.0f32 * s, y: mr.y + mr.h - 22.0f32 * s, w: mr.w - 16.0f32 * s, h: 18.0f32 * s }
+                ui.draw_styled_text_shadow(vfs, .Badge, "Drag to Rotate", hint_r, s, ui.theme.palette.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(hint_r))
+            }
+        }
+    }
+
+    if cg.cancel_confirm_open {
+        let msg = cg_tlk(tlk, 109863u32, "All settings for this character will be lost. Return to Main Menu?")
+        let ok_lbl = ui.theme.tlk_label(tlk, "confirm.btn_ok", "OK")
+        let can_lbl = ui.theme.tlk_label(tlk, "confirm.btn_cancel", "Cancel")
+        let _r = ui.modal_confirm(
+            vfs, inactive_input_frame(inp), m.vw, m.vh,
+            UiConfirmSpec { title: "Leave Character Creation", message: msg, ok_label: ok_lbl, cancel_label: can_lbl },
+            cg.cancel_confirm_focus_cancel, s,
+        )
+    }
+}
+
+/// Draw the shared left column (3D character stage + live derived stats with optional hover delta preview).
+priv fn draw_chargen_left_column(
+    mut cg: ChargenState,
+    vfs: Vfs,
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    col_r: UiRect,
+    preview_attr_idx: i32,
+    preview_attr_delta: i32,
+    scale: f32,
+    mut ui: UiRenderer,
+) needs { std.sys.Fs, GpuHostSys } {
+    let pal = ui.theme.palette
+    let sh = cg.sheet
+    let stats_h = 228.0f32 * scale
+    let (stage_card, stats_card) = col_r.split_bottom(stats_h, 10.0f32 * scale)
+
+    // 3D Stage card backing (3D viewport itself draws post-flush inside `cg.preview_rect`)
+    let stage_in = ui.draw_panel(vfs, stage_card, "", false, scale)
+    let (vp_r, cap_r) = stage_in.split_bottom(24.0f32 * scale, 4.0f32 * scale)
+    ui.draw_rect(vp_r, ui_rgba(0.012f32, 0.032f32, 0.045f32, 1.0f32), .None)
+    cg.preview_rect = vp_r
+    let gword = cg_tlk(tlk, if sh.gender == 1i32 { 359u32 } else { 358u32 }, if sh.gender == 1i32 { "Female" } else { "Male" })
+    let cword = cg_class_name_tlk(tables, tlk, sh.class_id)
+    ui.draw_styled_text(vfs, .Small, "$gword $cword", cap_r, scale, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(cap_r))
+
+    // Live Derived Stats card
+    let st_in = ui.draw_panel(vfs, stats_card, "Derived Stats", false, scale)
+    let jedi_sense = if sh.has_feat(107u32) { 2i32 } else { 0i32 }
+    let base_st = class_base_saves(tables, sh.class_id, sh.level)
+    let cur_str = sh.abilities[ABILITY_STR]
+    let cur_dex = sh.abilities[ABILITY_DEX]
+    let cur_con = sh.abilities[ABILITY_CON]
+    let cur_int = sh.abilities[ABILITY_INT]
+    let cur_wis = sh.abilities[ABILITY_WIS]
+
+    let cur_hp = sh.max_hp
+    let cur_fp = sh.max_fp
+    let cur_def = 10i32 + ability_modifier(cur_dex) + jedi_sense
+    let cur_sk_lvl = starting_skill_points(sh.class_id, cur_int) / 4i32
+    let cur_fort = base_st.0 + ability_modifier(cur_con)
+    let cur_refl = base_st.1 + ability_modifier(cur_dex)
+    let cur_will = base_st.2 + ability_modifier(cur_wis)
+    let cur_atk = 1i32 + ability_modifier(cur_str)
+
+    // Compute hypothetical +1/-1 preview sheet when hovering an attribute stepper
+    let d_hp: i32 = 0i32
+    let d_fp: i32 = 0i32
+    let d_def: i32 = 0i32
+    let d_sk: i32 = 0i32
+    let d_fort: i32 = 0i32
+    let d_refl: i32 = 0i32
+    let d_will: i32 = 0i32
+    let d_atk: i32 = 0i32
+    if preview_attr_idx >= 0i32 && preview_attr_delta != 0i32 {
+        let ai = preview_attr_idx.to_u64()
+        let next_score = sh.abilities[ai] + preview_attr_delta
+        if next_score >= 8i32 && next_score <= 18i32 {
+            let old_mod = ability_modifier(sh.abilities[ai])
+            let new_mod = ability_modifier(next_score)
+            let dm = new_mod - old_mod
+            if ai == ABILITY_STR { d_atk = dm }
+            else if ai == ABILITY_DEX { d_def = dm; d_refl = dm }
+            else if ai == ABILITY_CON { d_hp = dm; d_fort = dm }
+            else if ai == ABILITY_INT {
+                let next_sk = starting_skill_points(sh.class_id, next_score) / 4i32
+                d_sk = next_sk - cur_sk_lvl
+            } else if ai == ABILITY_WIS { d_fp = dm; d_will = dm }
+            else if ai == ABILITY_CHA { d_fp = dm }
+        }
+    }
+
+    let rh = 21.0f32 * scale
+    let y = st_in.y
+    ui.stat_row(vfs, UiRect { x: st_in.x, y, w: st_in.w, h: rh }, "Vitality", "$cur_hp", if d_hp != 0i32 { "${cur_hp + d_hp}" } else { "" }, d_hp, scale); y = y + rh
+    ui.stat_row(vfs, UiRect { x: st_in.x, y, w: st_in.w, h: rh }, "Force Points", "$cur_fp", if d_fp != 0i32 { "${cur_fp + d_fp}" } else { "" }, d_fp, scale); y = y + rh
+    ui.stat_row(vfs, UiRect { x: st_in.x, y, w: st_in.w, h: rh }, "Defense", "$cur_def", if d_def != 0i32 { "${cur_def + d_def}" } else { "" }, d_def, scale); y = y + rh
+    ui.stat_row(vfs, UiRect { x: st_in.x, y, w: st_in.w, h: rh }, "Melee Atk Bonus", cg_fmt_signed(cur_atk), if d_atk != 0i32 { cg_fmt_signed(cur_atk + d_atk) } else { "" }, d_atk, scale); y = y + rh
+    ui.stat_row(vfs, UiRect { x: st_in.x, y, w: st_in.w, h: rh }, "Skill Pts / Level", "$cur_sk_lvl", if d_sk != 0i32 { "${cur_sk_lvl + d_sk}" } else { "" }, d_sk, scale); y = y + rh
+    ui.stat_row(vfs, UiRect { x: st_in.x, y, w: st_in.w, h: rh }, "Fortitude Save", cg_fmt_signed(cur_fort), if d_fort != 0i32 { cg_fmt_signed(cur_fort + d_fort) } else { "" }, d_fort, scale); y = y + rh
+    ui.stat_row(vfs, UiRect { x: st_in.x, y, w: st_in.w, h: rh }, "Reflex Save", cg_fmt_signed(cur_refl), if d_refl != 0i32 { cg_fmt_signed(cur_refl + d_refl) } else { "" }, d_refl, scale); y = y + rh
+    ui.stat_row(vfs, UiRect { x: st_in.x, y, w: st_in.w, h: rh }, "Will Save", cg_fmt_signed(cur_will), if d_will != 0i32 { cg_fmt_signed(cur_will + d_will) } else { "" }, d_will, scale)
+}
+
+/// Format live mechanical impact text for the focused attribute in the Attributes inspector.
+priv fn format_attr_impact(sheet: CharacterSheet, attr_idx: u64) -> str {
+    let score = sheet.abilities[attr_idx]
+    let amod = ability_modifier(score)
+    let sm = cg_fmt_signed(amod)
+    match attr_idx {
+        0u64 => "Current: $score ($sm)\nMelee Attack & Damage: $sm\nKey for Guardian lightsaber builds."
+        1u64 => "Current: $score ($sm)\nDefense Bonus: $sm\nReflex Save: $sm\nRanged Attack: $sm  (also Lightsaber with Finesse)."
+        2u64 => {
+            let tier = if score >= 18i32 {
+                "Tier 4 (All Implants, incl. D-Packages)"
+            } else if score >= 16i32 {
+                "Tier 3 (Level 3 Implants)"
+            } else if score >= 14i32 {
+                "Tier 2 (Level 2 Implants)"
+            } else if score >= 12i32 {
+                "Tier 1 (Level 1 Implants)"
+            } else {
+                "None (requires 12+ CON)"
+            }
+            "Current: $score ($sm)\nVitality / Level: $sm   |   Fortitude: $sm\nKotOR 2 Implants: $tier"
+        }
+        3u64 => {
+            let sp = starting_skill_points(sheet.class_id, score)
+            let per_lvl = sp / 4i32
+            "Current: $score ($sm)\nStarting Skill Points: $sp  ($per_lvl / level)\nBoosts Computer Use, Demolitions, Repair, Security."
+        }
+        4u64 => "Current: $score ($sm)\nForce Points / Level: $sm   |   Will Save: $sm\nForce Power Difficulty Class: $sm\nBoosts Awareness & Treat Injury."
+        _ => "Current: $score ($sm)\nForce Points / Level: $sm   |   Force DC: $sm\nBoosts Persuade & lowers opposite-alignment Force costs."
+    }
+}
+
+/// Check if an attribute is class-recommended (`>= 14` in `classes.2da` defaults).
+priv fn is_attr_recommended(tables: RpgTables, class_id: i32, attr_idx: u64) -> bool {
+    let tmp = CharacterSheet.default_exile(0i32, class_id)
+    tmp.apply_recommended_abilities(tables)
+    tmp.abilities[attr_idx] >= 14i32
+}
+
+/// Step & draw KlotOR's Native-Styled Modern 6-step Character Creation UI.
+pub fn ChargenState.step_and_draw_ui(
+    mut cg: ChargenState,
+    vfs: Vfs,
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    inp: UiInputFrame,
+    mut ui: UiRenderer,
+) -> ChargenAction needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let want_text = (cg.stage == .Name || (cg.stage == .Feats && cg.feat_browser.search_focused)) && !cg.cancel_confirm_open
+    if want_text != cg.text_input_on {
+        GpuHostSys.set_text_input(if want_text { 1u32 } else { 0u32 })
+        cg.text_input_on = want_text
+    }
+
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+    let pal = ui.theme.palette
+
+    // Subtle deep slate-teal backdrop so 3D stages and KotOR frames look rich edge-to-edge on any aspect ratio.
+    ui.draw_rect(UiRect { x: 0.0f32, y: 0.0f32, w: m.vw, h: m.vh }, ui_rgba(0.008f32, 0.022f32, 0.028f32, 1.0f32), .None)
+
+    // Handle active leave confirmation modal input cleanly before background controls.
+    if cg.cancel_confirm_open {
+        if inp.has_key(KL_KEY_LEFT) || inp.has_key(KL_KEY_RIGHT) || inp.has_key(KL_KEY_UP) || inp.has_key(KL_KEY_DOWN) {
+            cg.cancel_confirm_focus_cancel = !cg.cancel_confirm_focus_cancel
+            ui.play_sfx(vfs, ui.theme.sfx_hover)
+        }
+        let mw = 460.0f32 * s
+        let mh = 190.0f32 * s
+        let mr = UiRect { x: (m.vw - mw) * 0.5f32, y: (m.vh - mh) * 0.5f32, w: mw, h: mh }
+        let inner = mr.inset(12.0f32 * s, 12.0f32 * s)
+        let (_hdr, body) = inner.split_top(28.0f32 * s, 8.0f32 * s)
+        let (_msg_r, btn_row) = body.split_bottom(38.0f32 * s, 12.0f32 * s)
+        let (ok_r, can_r) = btn_row.columns2(0.5f32, 12.0f32 * s)
+        let hit_ok = (inp.left_pressed && ok_r.contains(inp.mx, inp.my)) || (inp.has_key(KL_KEY_RETURN) && !cg.cancel_confirm_focus_cancel)
+        let hit_can = (inp.left_pressed && can_r.contains(inp.mx, inp.my)) || inp.has_key(KL_KEY_ESC) || (inp.has_key(KL_KEY_RETURN) && cg.cancel_confirm_focus_cancel)
+        if hit_ok {
+            ui.play_sfx(vfs, ui.theme.sfx_click)
+            cg.cancel_confirm_open = false
+            return .BackToMainMenu
+        } else if hit_can {
+            ui.play_sfx(vfs, ui.theme.sfx_click)
+            cg.cancel_confirm_open = false
+        }
+    }
+
+    let eff_inp = if cg.cancel_confirm_open { inactive_input_frame(inp) } else { inp }
+    let outer = UiRect.safe_modal_frame(m.vw, m.vh, 1340.0f32 * s, m.pad_lg)
+    let (stepper_r, body_and_foot) = outer.split_top(m.header_h, m.gap)
+    let (body_r, footer_r) = body_and_foot.split_bottom(m.btn_h + 6.0f32 * s, m.gap)
+
+    // Non-destructive 6-step top wizard stepper bar
+    let rem_attr = 30i32 - cg.sheet.attribute_points_spent()
+    let rem_skill = starting_skill_points(cg.sheet.class_id, cg.sheet.abilities[ABILITY_INT]) - cg_skill_points_spent(cg.sheet, tables)
+    let cur_idx = stage_to_idx(cg.stage)
+    let step_labels: [str; 6] = [
+        "1. Class",
+        "2. Appearance",
+        "3. Attributes",
+        "4. Skills",
+        "5. Feats",
+        "6. Name & Play",
+    ]
+    let step_done: [bool; 6] = [
+        true,
+        cg.sheet.portrait != "",
+        rem_attr == 0i32,
+        rem_skill == 0i32,
+        cg.picked_feat_id != 0xFFFF_FFFFu32,
+        cg.sheet.name != "",
+    ]
+    let step_dis: [bool; 6] = [false, false, false, false, false, false]
+    if ui.tab_bar(vfs, eff_inp, "cg_step", stepper_r, step_labels, step_done, step_dis, cur_idx, s) is .Some(ti) {
+        cg.stage = idx_to_stage(ti)
+        cg.desc_scroll = 0u64
+        cg.feat_browser.search_focused = false
+        if cg.stage == .Feats {
+            cg.feat_tree = build_chargen_base_feat_tree(tables, tlk, cg.sheet)
+        }
+    }
+
+    cg.preview_rect = UiRect.zero()
+    cg.attr_hover_delta = 0i32
+
+    let launch_now = false
+    let go_back_menu = false
+
+    match cg.stage {
+        .ClassSelect => {
+            let sel_ci = find_selected_class_slot(cg)
+            let (gallery_r, info_r) = body_r.split_bottom(150.0f32 * s, m.gap)
+
+            // 6 full-height responsive 3D character cards across the widescreen gallery
+            cg.class_hovered = -1i32
+            let clicked_ci: i32 = -1i32
+            let card_gap = 10.0f32 * s
+            for ci in 0u64..6u64 {
+                let cr = gallery_r.grid_cell(6u64, 1u64, ci, 0u64, card_gap)
+                let is_sel = ci == sel_ci
+                let hov = cr.contains(eff_inp.mx, eff_inp.my)
+                if hov {
+                    cg.class_hovered = ci.to_i32()
+                    ui.note_hover(vfs, "cg_cls_$ci")
+                    if eff_inp.left_pressed {
+                        clicked_ci = ci.to_i32()
+                    }
+                }
+                let bg = if is_sel {
+                    ui_rgba(0.032f32, 0.088f32, 0.112f32, 1.0f32)
+                } else if hov {
+                    ui_rgba(0.025f32, 0.068f32, 0.090f32, 1.0f32)
+                } else {
+                    ui_rgba(0.014f32, 0.038f32, 0.052f32, 1.0f32)
+                }
+                let (vp_r, tag_r) = cr.split_bottom(42.0f32 * s, 0.0f32)
+                ui.draw_rect(vp_r, bg, .None)
+                if ci < cg.class_vp_rects.len() {
+                    cg.class_vp_rects[ci] = vp_r
+                }
+                ui.draw_rect(tag_r, if is_sel { pal.surface_hover } else { pal.surface_card }, .None)
+                if ci < cg.class_slots.len() {
+                    let sl = cg.class_slots[ci]
+                    let gw = cg_tlk(tlk, if sl.gender == 1i32 { 359u32 } else { 358u32 }, if sl.gender == 1i32 { "Female" } else { "Male" })
+                    let cw = cg_class_name_tlk(tables, tlk, sl.class_id)
+                    let (t1, t2) = tag_r.inset(4.0f32 * s, 3.0f32 * s).split_top(17.0f32 * s, 2.0f32 * s)
+                    ui.draw_styled_text(vfs, .Badge, gw, t1, s, pal.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(t1))
+                    ui.draw_styled_text(vfs, .Small, cw, t2, s, if is_sel { pal.highlight } else { pal.text_primary }, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(t2))
+                }
+            }
+
+            if clicked_ci >= 0i32 {
+                let ci = clicked_ci.to_u64()
+                if ci < cg.class_slots.len() {
+                    ui.play_sfx(vfs, ui.theme.sfx_click)
+                    let sl_g = cg.class_slots[ci].gender
+                    let sl_c = cg.class_slots[ci].class_id
+                    let sl_p = cg.class_slots[ci].portrait.clone()
+                    let sl_a = cg.class_slots[ci].app_row
+                    if ci != sel_ci {
+                        sync_class_selection(mut cg, vfs, tables, tlk, sl_g, sl_c, sl_p, sl_a)
+                    } else {
+                        cg.stage = .Appearance
+                    }
+                }
+            }
+            if eff_inp.has_key(KL_KEY_LEFT) && !cg.class_slots.is_empty() {
+                let nci = if sel_ci == 0u64 { cg.class_slots.len() - 1u64 } else { sel_ci - 1u64 }
+                ui.play_sfx(vfs, ui.theme.sfx_hover)
+                let sl_g = cg.class_slots[nci].gender
+                let sl_c = cg.class_slots[nci].class_id
+                let sl_p = cg.class_slots[nci].portrait.clone()
+                let sl_a = cg.class_slots[nci].app_row
+                sync_class_selection(mut cg, vfs, tables, tlk, sl_g, sl_c, sl_p, sl_a)
+            } else if eff_inp.has_key(KL_KEY_RIGHT) && !cg.class_slots.is_empty() {
+                let nci = (sel_ci + 1u64) % cg.class_slots.len()
+                ui.play_sfx(vfs, ui.theme.sfx_hover)
+                let sl_g = cg.class_slots[nci].gender
+                let sl_c = cg.class_slots[nci].class_id
+                let sl_p = cg.class_slots[nci].portrait.clone()
+                let sl_a = cg.class_slots[nci].app_row
+                sync_class_selection(mut cg, vfs, tables, tlk, sl_g, sl_c, sl_p, sl_a)
+            }
+
+            // Bottom Class Summary card
+            let cur_title = "${cg_tlk(tlk, if cg.sheet.gender == 1i32 { 359u32 } else { 358u32 }, if cg.sheet.gender == 1i32 { "Female" } else { "Male" })} ${cg_class_name_tlk(tables, tlk, cg.sheet.class_id)}"
+            let info_in = ui.draw_panel(vfs, info_r, cur_title, true, s)
+            let (desc_col, trait_col) = info_in.columns2(0.68f32, m.gap)
+            ui.draw_styled_text(vfs, .Body, cg_class_desc_tlk(tlk, cg.sheet.class_id), desc_col, s, pal.text_body, UI_ALIGN_LEFT | UI_ALIGN_TOP, true, .Some(desc_col))
+
+            let vit_die = if cg.sheet.class_id == CLASS_JEDI_GUARDIAN { "10 / lvl" } else if cg.sheet.class_id == CLASS_JEDI_SENTINEL { "8 / lvl" } else { "6 / lvl" }
+            let fp_die = if cg.sheet.class_id == CLASS_JEDI_CONSULAR { "8 / lvl" } else if cg.sheet.class_id == CLASS_JEDI_SENTINEL { "6 / lvl" } else { "4 / lvl" }
+            let sk_base = if cg.sheet.class_id == CLASS_JEDI_SENTINEL { "3 + INT" } else if cg.sheet.class_id == CLASS_JEDI_CONSULAR { "2 + INT" } else { "1 + INT" }
+            let rh = 24.0f32 * s
+            ui.stat_row(vfs, UiRect { x: trait_col.x, y: trait_col.y, w: trait_col.w, h: rh }, "Vitality Gain", vit_die, "", 0i32, s)
+            ui.stat_row(vfs, UiRect { x: trait_col.x, y: trait_col.y + rh, w: trait_col.w, h: rh }, "Force Gain", fp_die, "", 0i32, s)
+            ui.stat_row(vfs, UiRect { x: trait_col.x, y: trait_col.y + rh * 2.0f32, w: trait_col.w, h: rh }, "Skills / Level", sk_base, "", 0i32, s)
+
+            // Footer
+            let (f_left, f_right) = footer_r.columns2(0.5f32, m.gap)
+            let back_r = UiRect { x: f_left.x, y: f_left.y, w: 170.0f32 * s, h: f_left.h }
+            let next_r = UiRect { x: f_right.x + f_right.w - 200.0f32 * s, y: f_right.y, w: 200.0f32 * s, h: f_right.h }
+            let quick_r = UiRect { x: next_r.x - 190.0f32 * s - 10.0f32 * s, y: f_right.y, w: 190.0f32 * s, h: f_right.h }
+            if ui.button(vfs, eff_inp, "cg_cls_back", back_r, "Main Menu", UiButtonOpts { selected: false, disabled: false, primary: false, icon: "", hotkey: "Esc" }, s).clicked || eff_inp.has_key(KL_KEY_ESC) {
+                go_back_menu = true
+            }
+            if ui.button(vfs, eff_inp, "cg_cls_quick", quick_r, "Quick Build -> Play", UiButtonOpts.normal(), s).clicked {
+                cg.stage = .Name
+            }
+            if ui.button(vfs, eff_inp, "cg_cls_next", next_r, "Next: Appearance", UiButtonOpts { selected: false, disabled: false, primary: true, icon: "", hotkey: "Enter" }, s).clicked || eff_inp.has_key(KL_KEY_RETURN) {
+                cg.stage = .Appearance
+            }
+        }
+
+        .Appearance => {
+            let (left_r, right_r) = body_r.columns2(0.42f32, m.gap)
+            // Left: Large 3D stage with Close-Up / Full-Body camera toggle
+            let st_in = ui.draw_panel(vfs, left_r, "Appearance Preview", true, s)
+            let (cam_row, vp_r) = st_in.split_top(32.0f32 * s, 8.0f32 * s)
+            let (cam_head_r, cam_body_r) = cam_row.columns2(0.5f32, 8.0f32 * s)
+            if ui.button(vfs, eff_inp, "cg_cam_head", cam_head_r, "Head Close-Up", UiButtonOpts { selected: cg.appearance_closeup, disabled: false, primary: false, icon: "", hotkey: "" }, s).clicked {
+                cg.appearance_closeup = true
+            }
+            if ui.button(vfs, eff_inp, "cg_cam_body", cam_body_r, "Full Body", UiButtonOpts { selected: !cg.appearance_closeup, disabled: false, primary: false, icon: "", hotkey: "" }, s).clicked {
+                cg.appearance_closeup = false
+            }
+            ui.draw_rect(vp_r, ui_rgba(0.012f32, 0.032f32, 0.045f32, 1.0f32), .None)
+            cg.preview_rect = vp_r
+
+            // Right: Resolution-adaptive 1:1 square Portrait Grid (KotOR portraits are native 128x128 squares)
+            let right_in = ui.draw_panel(vfs, right_r, "Select Portrait & Head", true, s)
+            let (meta_r, grid_area) = right_in.split_top(26.0f32 * s, 10.0f32 * s)
+            ui.draw_styled_text(
+                vfs, .Small,
+                "Portrait ${cg.portrait_idx + 1u64} of ${cg.portraits.len()}   -   Click any portrait or use Arrow keys",
+                meta_r, s, pal.text_muted, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(meta_r),
+            )
+
+            let total_p = cg.portraits.len()
+            let gap = 10.0f32 * s
+            let sb_w = 8.0f32 * s
+            let sb_gap = 6.0f32 * s
+            let avail_w = if grid_area.w > sb_w + sb_gap + 64.0f32 { grid_area.w - sb_w - sb_gap } else { grid_area.w }
+            let avail_h = grid_area.h
+
+            // Pick the column count that maximizes square 1:1 tile size while fitting comfortably at the current resolution.
+            let target_sz = 112.0f32 * s
+            let raw_cols = std.f32.floor((avail_w + gap) / (target_sz + gap)).to_i32()
+            let cols: u64 = if raw_cols < 3i32 { 3u64 } else if raw_cols > 7i32 { 7u64 } else { raw_cols.to_u64() }
+            let tile_w = (avail_w - (cols.to_f32() - 1.0f32) * gap) / cols.to_f32()
+            let rows_fit_i = std.f32.floor((avail_h + gap) / (tile_w + gap)).to_i32()
+            let rows_vis: u64 = if rows_fit_i < 1i32 { 1u64 } else { rows_fit_i.to_u64() }
+            // If adding one column lets all portraits fit with >= 84px*s squares, prefer zero-scroll view.
+            let total_rows = if total_p > 0u64 { (total_p + cols - 1u64) / cols } else { 1u64 }
+            if total_rows > rows_vis && cols < 7u64 {
+                let next_cols = cols + 1u64
+                let next_tile = (avail_w - (next_cols.to_f32() - 1.0f32) * gap) / next_cols.to_f32()
+                let next_rows_fit = std.f32.floor((avail_h + gap) / (next_tile + gap)).to_i32()
+                let next_total_rows = (total_p + next_cols - 1u64) / next_cols
+                if next_tile >= 84.0f32 * s && next_rows_fit.to_u64() >= next_total_rows {
+                    cols = next_cols
+                    tile_w = next_tile
+                    rows_vis = next_rows_fit.to_u64()
+                    total_rows = next_total_rows
+                }
+            }
+            let eff_rows = if total_rows < rows_vis { total_rows } else { rows_vis }
+            let tile_h_cap = (avail_h - (eff_rows.to_f32() - 1.0f32) * gap) / eff_rows.to_f32()
+            let tile_sz = if tile_w < tile_h_cap { tile_w } else { tile_h_cap }
+
+            if grid_area.contains(eff_inp.mx, eff_inp.my) {
+                if eff_inp.wheel < -0.1f32 && cg.portrait_scroll + rows_vis < total_rows { cg.portrait_scroll = cg.portrait_scroll + 1u64 }
+                else if eff_inp.wheel > 0.1f32 && cg.portrait_scroll > 0u64 { cg.portrait_scroll = cg.portrait_scroll - 1u64 }
+            }
+            if total_rows <= rows_vis { cg.portrait_scroll = 0u64 }
+            else if cg.portrait_scroll > total_rows - rows_vis { cg.portrait_scroll = total_rows - rows_vis }
+
+            let needs_sb = total_rows > rows_vis
+            let draw_w = if needs_sb { avail_w } else { grid_area.w }
+            let grid_w = cols.to_f32() * tile_sz + (cols.to_f32() - 1.0f32) * gap
+            let grid_h = eff_rows.to_f32() * tile_sz + (eff_rows.to_f32() - 1.0f32) * gap
+            let gx0 = grid_area.x + (draw_w - grid_w) * 0.5f32
+            let gy0 = grid_area.y + (avail_h - grid_h) * 0.5f32
+
+            let changed_p = false
+            for vr in 0u64..eff_rows {
+                let gr = cg.portrait_scroll + vr
+                for gc in 0u64..cols {
+                    let pi = gr * cols + gc
+                    if pi >= total_p { break }
+                    let cell = UiRect {
+                        x: gx0 + gc.to_f32() * (tile_sz + gap),
+                        y: gy0 + vr.to_f32() * (tile_sz + gap),
+                        w: tile_sz,
+                        h: tile_sz,
+                    }
+                    let state = if pi == cg.portrait_idx { UiSlotState.Focused } else { UiSlotState.Available }
+                    let resp = ui.slot_tile(vfs, eff_inp, "cg_port_$pi", cell, cg.portraits[pi].icon, state, "", s)
+                    if resp.clicked {
+                        cg.portrait_idx = pi
+                        changed_p = true
+                    }
+                }
+            }
+            if needs_sb {
+                ui.draw_slim_scrollbar(
+                    UiRect { x: grid_area.x + grid_area.w - sb_w, y: grid_area.y, w: sb_w, h: grid_area.h },
+                    cg.portrait_scroll,
+                    total_rows,
+                    rows_vis,
+                    s,
+                )
+            }
+            if total_p > 0u64 {
+                if eff_inp.has_key(KL_KEY_LEFT) {
+                    cg.portrait_idx = if cg.portrait_idx == 0u64 { total_p - 1u64 } else { cg.portrait_idx - 1u64 }
+                    changed_p = true
+                } else if eff_inp.has_key(KL_KEY_RIGHT) {
+                    cg.portrait_idx = (cg.portrait_idx + 1u64) % total_p
+                    changed_p = true
+                } else if eff_inp.has_key(KL_KEY_UP) && cg.portrait_idx >= cols {
+                    cg.portrait_idx = cg.portrait_idx - cols
+                    changed_p = true
+                } else if eff_inp.has_key(KL_KEY_DOWN) && cg.portrait_idx + cols < total_p {
+                    cg.portrait_idx = cg.portrait_idx + cols
+                    changed_p = true
+                }
+            }
+            if changed_p && cg.portrait_idx < total_p {
+                let sel_row = cg.portrait_idx / cols
+                if sel_row < cg.portrait_scroll {
+                    cg.portrait_scroll = sel_row
+                } else if sel_row >= cg.portrait_scroll + rows_vis {
+                    cg.portrait_scroll = sel_row - rows_vis + 1u64
+                }
+                cg.sheet.portrait = cg.portraits[cg.portrait_idx].icon.clone()
+                cg.sheet.appearance_row = cg.portraits[cg.portrait_idx].extra_row
+                reload_chargen_preview(mut cg, vfs)
+            }
+
+            let (f_left, f_right) = footer_r.columns2(0.5f32, m.gap)
+            if ui.button(vfs, eff_inp, "cg_app_back", UiRect { x: f_left.x, y: f_left.y, w: 170.0f32 * s, h: f_left.h }, "Back: Class", UiButtonOpts.normal(), s).clicked {
+                cg.stage = .ClassSelect
+            }
+            if ui.button(vfs, eff_inp, "cg_app_next", UiRect { x: f_right.x + f_right.w - 200.0f32 * s, y: f_right.y, w: 200.0f32 * s, h: f_right.h }, "Next: Attributes", UiButtonOpts { selected: false, disabled: false, primary: true, icon: "", hotkey: "Enter" }, s).clicked || eff_inp.has_key(KL_KEY_RETURN) {
+                cg.stage = .Abilities
+            }
+            if eff_inp.has_key(KL_KEY_ESC) { cg.cancel_confirm_open = true }
+        }
+
+        .Abilities => {
+            let (left_r, center_r, right_r) = body_r.columns3(0.26f32, 0.45f32, m.gap)
+
+            // Center: 30-Point-Buy Attribute Allocator
+            let attr_title = ui.theme.tlk_label(tlk, "ab.lbl_title", "Attributes")
+            let ctr_in = ui.draw_panel(vfs, center_r, attr_title, true, s)
+            let (pts_bar, rows_area) = ctr_in.split_top(30.0f32 * s, 10.0f32 * s)
+            let rem_col = if rem_attr == 0i32 { pal.primary_bright } else { pal.highlight }
+            ui.draw_styled_text(vfs, .Label, "Points Remaining:  $rem_attr / 30", pts_bar, s, rem_col, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(pts_bar))
+            ui.draw_styled_text(vfs, .Badge, "Wheel / Arrows / Click", pts_bar, s, pal.text_muted, UI_ALIGN_RIGHT | UI_ALIGN_VCENTER, false, .Some(pts_bar))
+
+            if eff_inp.has_key(KL_KEY_UP) {
+                cg.attr_cursor = if cg.attr_cursor == 0u64 { 5u64 } else { cg.attr_cursor - 1u64 }
+                ui.play_sfx(vfs, ui.theme.sfx_hover)
+            } else if eff_inp.has_key(KL_KEY_DOWN) {
+                cg.attr_cursor = (cg.attr_cursor + 1u64) % 6u64
+                ui.play_sfx(vfs, ui.theme.sfx_hover)
+            }
+
+            let row_gap = 8.0f32 * s
+            let row_h = (rows_area.h - row_gap * 5.0f32) / 6.0f32
+            let hovered_attr_idx: i32 = -1i32
+            let hovered_delta: i32 = 0i32
+
+            for ai in 0u64..6u64 {
+                let rr = UiRect { x: rows_area.x, y: rows_area.y + ai.to_f32() * (row_h + row_gap), w: rows_area.w, h: row_h }
+                let score = cg.sheet.abilities[ai]
+                let amod = ability_modifier(score)
+                let step_cost = attribute_step_cost(score)
+                let can_dec = score > 8i32
+                let can_inc = score < 18i32 && rem_attr >= step_cost
+                let cost_s = if score >= 18i32 { "MAX" } else { "cost $step_cost" }
+
+                if rr.contains(eff_inp.mx, eff_inp.my) {
+                    cg.attr_cursor = ai
+                    hovered_attr_idx = ai.to_i32()
+                    hovered_delta = if can_inc { 1i32 } else { 0i32 }
+                }
+
+                let act = ui.stepper_row(
+                    vfs, eff_inp, "cg_attr_$ai", rr,
+                    UiStepperSpec {
+                        label: ability_name(ai),
+                        value_str: "$score",
+                        mod_str: cg_fmt_signed(amod),
+                        cost_str: cost_s,
+                        fill_frac: (score - 8i32).to_f32() / 10.0f32,
+                        can_dec,
+                        can_inc,
+                        recommended: is_attr_recommended(tables, cg.sheet.class_id, ai),
+                        selected: ai == cg.attr_cursor,
+                    },
+                    s,
+                )
+                match act {
+                    .Inc => { let _ok = cg_inc_attr(mut cg.sheet, ai) }
+                    .Dec => { let _ok = cg_dec_attr(mut cg.sheet, ai) }
+                    .Focus => { cg.attr_cursor = ai }
+                    .None => {}
+                }
+            }
+            if eff_inp.has_key(KL_KEY_RIGHT) {
+                if cg_inc_attr(mut cg.sheet, cg.attr_cursor) {
+                    ui.play_sfx(vfs, ui.theme.sfx_click)
+                }
+            } else if eff_inp.has_key(KL_KEY_LEFT) {
+                if cg_dec_attr(mut cg.sheet, cg.attr_cursor) {
+                    ui.play_sfx(vfs, ui.theme.sfx_click)
+                }
+            }
+
+            // Left: Live 3D Exile + Derived Stats with live gold delta preview!
+            let pv_idx = if hovered_attr_idx >= 0i32 { hovered_attr_idx } else { cg.attr_cursor.to_i32() }
+            let pv_del = if hovered_attr_idx >= 0i32 {
+                hovered_delta
+            } else if cg.sheet.abilities[cg.attr_cursor] < 18i32 && rem_attr >= attribute_step_cost(cg.sheet.abilities[cg.attr_cursor]) {
+                1i32
+            } else {
+                0i32
+            }
+            draw_chargen_left_column(mut cg, vfs, tables, tlk, left_r, pv_idx, pv_del, s, mut ui)
+
+            // Right: Attribute Inspector (TLK lore + live mechanical breakdown + point-buy scale)
+            let r_in = ui.draw_panel(vfs, right_r, ability_name(cg.attr_cursor), true, s)
+            let (impact_r, rest_r) = r_in.split_top(112.0f32 * s, 10.0f32 * s)
+            let (lore_r, scale_r) = rest_r.split_bottom(114.0f32 * s, 10.0f32 * s)
+
+            let imp_in = ui.draw_panel(vfs, impact_r, "Live Impact", false, s)
+            ui.draw_styled_text(vfs, .Small, format_attr_impact(cg.sheet, cg.attr_cursor), imp_in, s, pal.highlight, UI_ALIGN_LEFT | UI_ALIGN_TOP, true, .Some(imp_in))
+
+            ui.text_box(vfs, eff_inp, lore_r, cg_ability_desc_tlk(tlk, cg.attr_cursor), mut cg.desc_scroll, s)
+
+            let sc_in = ui.draw_panel(vfs, scale_r, "Point-Buy Scale", false, s)
+            let srh = 18.0f32 * s
+            ui.stat_row(vfs, UiRect { x: sc_in.x, y: sc_in.y, w: sc_in.w, h: srh }, "Scores 8 - 14", "1 pt / step", "", 0i32, s)
+            ui.stat_row(vfs, UiRect { x: sc_in.x, y: sc_in.y + srh, w: sc_in.w, h: srh }, "Scores 15 - 16", "2 pts / step", "", 0i32, s)
+            ui.stat_row(vfs, UiRect { x: sc_in.x, y: sc_in.y + srh * 2.0f32, w: sc_in.w, h: srh }, "Scores 17 - 18", "3 pts / step", "", 0i32, s)
+
+            // Footer: Back | Reset | Recommended | Next: Skills
+            let (f_left, f_right) = footer_r.columns2(0.5f32, m.gap)
+            if ui.button(vfs, eff_inp, "cg_ab_back", UiRect { x: f_left.x, y: f_left.y, w: 170.0f32 * s, h: f_left.h }, "Back: Appearance", UiButtonOpts.normal(), s).clicked {
+                cg.stage = .Appearance
+            }
+            if ui.button(vfs, eff_inp, "cg_ab_reset", UiRect { x: f_left.x + 180.0f32 * s, y: f_left.y, w: 110.0f32 * s, h: f_left.h }, "Reset", UiButtonOpts.normal(), s).clicked {
+                cg.sheet.abilities = [8i32, 8i32, 8i32, 8i32, 8i32, 8i32]
+                cg.sheet.recompute_vitals()
+            }
+            let next_r = UiRect { x: f_right.x + f_right.w - 190.0f32 * s, y: f_right.y, w: 190.0f32 * s, h: f_right.h }
+            let rec_r = UiRect { x: next_r.x - 160.0f32 * s - 10.0f32 * s, y: f_right.y, w: 160.0f32 * s, h: f_right.h }
+            if ui.button(vfs, eff_inp, "cg_ab_rec", rec_r, ui.theme.tlk_label(tlk, "ab.btn_recommended", "Recommended"), UiButtonOpts.normal(), s).clicked {
+                cg.sheet.apply_recommended_abilities(tables)
+                cg.sheet.recompute_vitals()
+            }
+            if ui.button(vfs, eff_inp, "cg_ab_next", next_r, "Next: Skills", UiButtonOpts { selected: false, disabled: rem_attr > 0i32, primary: true, icon: "", hotkey: "Enter" }, s).clicked || (eff_inp.has_key(KL_KEY_RETURN) && rem_attr == 0i32) {
+                cg.stage = .Skills
+                cg.desc_scroll = 0u64
+            }
+            if eff_inp.has_key(KL_KEY_ESC) { cg.cancel_confirm_open = true }
+        }
+
+        .Skills => {
+            let (left_r, center_r, right_r) = body_r.columns3(0.26f32, 0.45f32, m.gap)
+            draw_chargen_left_column(mut cg, vfs, tables, tlk, left_r, -1i32, 0i32, s, mut ui)
+
+            let budget = starting_skill_points(cg.sheet.class_id, cg.sheet.abilities[ABILITY_INT])
+            let spent = cg_skill_points_spent(cg.sheet, tables)
+            let rem_sk = budget - spent
+            let ctr_in = ui.draw_panel(vfs, center_r, "Skills", true, s)
+            let (pts_bar, rows_area) = ctr_in.split_top(28.0f32 * s, 8.0f32 * s)
+            let rem_col = if rem_sk == 0i32 { pal.primary_bright } else { pal.highlight }
+            ui.draw_styled_text(vfs, .Label, "Skill Points Remaining:  $rem_sk / $budget", pts_bar, s, rem_col, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(pts_bar))
+
+            if eff_inp.has_key(KL_KEY_UP) {
+                cg.skill_cursor = if cg.skill_cursor == 0u64 { 7u64 } else { cg.skill_cursor - 1u64 }
+                ui.play_sfx(vfs, ui.theme.sfx_hover)
+            } else if eff_inp.has_key(KL_KEY_DOWN) {
+                cg.skill_cursor = (cg.skill_cursor + 1u64) % 8u64
+                ui.play_sfx(vfs, ui.theme.sfx_hover)
+            }
+
+            let row_gap = 6.0f32 * s
+            let row_h = (rows_area.h - row_gap * 7.0f32) / 8.0f32
+            for si in 0u64..8u64 {
+                let rr = UiRect { x: rows_area.x, y: rows_area.y + si.to_f32() * (row_h + row_gap), w: rows_area.w, h: row_h }
+                let ranks = cg.sheet.skills[si]
+                let is_cls = is_class_skill_2da(tables, cg.sheet.class_id, si)
+                let cap = if is_cls { 4i32 } else { 2i32 }
+                let cost = if is_cls { 1i32 } else { 2i32 }
+                let gov_ab = match si {
+                    0u64 | 1u64 | 4u64 | 5u64 => ABILITY_INT
+                    2u64 | 7u64 => ABILITY_WIS
+                    3u64 => ABILITY_DEX
+                    _ => ABILITY_CHA
+                }
+                let total_mod = ranks + ability_modifier(cg.sheet.abilities[gov_ab])
+                if rr.contains(eff_inp.mx, eff_inp.my) {
+                    cg.skill_cursor = si
+                }
+                let act = ui.stepper_row(
+                    vfs, eff_inp, "cg_sk_$si", rr,
+                    UiStepperSpec {
+                        label: skill_name(si),
+                        value_str: "$ranks",
+                        mod_str: cg_fmt_signed(total_mod),
+                        cost_str: if is_cls { "Class 1pt" } else { "Cross 2pt" },
+                        fill_frac: ranks.to_f32() / cap.to_f32(),
+                        can_dec: ranks > 0i32,
+                        can_inc: ranks < cap && rem_sk >= cost,
+                        recommended: is_cls,
+                        selected: si == cg.skill_cursor,
+                    },
+                    s,
+                )
+                match act {
+                    .Inc => { let _ok = cg_inc_skill(mut cg.sheet, tables, si) }
+                    .Dec => { let _ok = cg_dec_skill(mut cg.sheet, si) }
+                    .Focus => { cg.skill_cursor = si }
+                    .None => {}
+                }
+            }
+            if eff_inp.has_key(KL_KEY_RIGHT) {
+                if cg_inc_skill(mut cg.sheet, tables, cg.skill_cursor) { ui.play_sfx(vfs, ui.theme.sfx_click) }
+            } else if eff_inp.has_key(KL_KEY_LEFT) {
+                if cg_dec_skill(mut cg.sheet, cg.skill_cursor) { ui.play_sfx(vfs, ui.theme.sfx_click) }
+            }
+
+            // Right: Skill Inspector
+            let r_in = ui.draw_panel(vfs, right_r, skill_name(cg.skill_cursor), true, s)
+            let is_cls_sel = is_class_skill_2da(tables, cg.sheet.class_id, cg.skill_cursor)
+            let (meta_r, lore_r) = r_in.split_top(52.0f32 * s, 10.0f32 * s)
+            let meta_in = ui.draw_panel(vfs, meta_r, "", false, s)
+            let cls_tag = if is_cls_sel { "Class Skill  (1 pt / rank, max 4)" } else { "Cross-Class Skill  (2 pts / rank, max 2)" }
+            ui.draw_styled_text(vfs, .Small, cls_tag, meta_in, s, if is_cls_sel { pal.primary_bright } else { pal.text_muted }, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(meta_in))
+            ui.text_box(vfs, eff_inp, lore_r, cg_skill_desc_tlk(tables, tlk, cg.skill_cursor), mut cg.desc_scroll, s)
+
+            let (f_left, f_right) = footer_r.columns2(0.5f32, m.gap)
+            if ui.button(vfs, eff_inp, "cg_sk_back", UiRect { x: f_left.x, y: f_left.y, w: 170.0f32 * s, h: f_left.h }, "Back: Attributes", UiButtonOpts.normal(), s).clicked {
+                cg.stage = .Abilities
+            }
+            if ui.button(vfs, eff_inp, "cg_sk_reset", UiRect { x: f_left.x + 180.0f32 * s, y: f_left.y, w: 110.0f32 * s, h: f_left.h }, "Reset", UiButtonOpts.normal(), s).clicked {
+                cg.sheet.skills = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]
+            }
+            let next_r = UiRect { x: f_right.x + f_right.w - 190.0f32 * s, y: f_right.y, w: 190.0f32 * s, h: f_right.h }
+            let rec_r = UiRect { x: next_r.x - 160.0f32 * s - 10.0f32 * s, y: f_right.y, w: 160.0f32 * s, h: f_right.h }
+            if ui.button(vfs, eff_inp, "cg_sk_rec", rec_r, "Recommended", UiButtonOpts.normal(), s).clicked {
+                cg.sheet.apply_recommended_skills(tables)
+            }
+            if ui.button(vfs, eff_inp, "cg_sk_next", next_r, "Next: Feats", UiButtonOpts { selected: false, disabled: false, primary: true, icon: "", hotkey: "Enter" }, s).clicked || eff_inp.has_key(KL_KEY_RETURN) {
+                cg.stage = .Feats
+                cg.feat_tree = build_chargen_base_feat_tree(tables, tlk, cg.sheet)
+                cg.feat_browser.desc_scroll = 0u64
+            }
+            if eff_inp.has_key(KL_KEY_ESC) { cg.cancel_confirm_open = true }
+        }
+
+        .Feats => {
+            let (left_r, center_r, right_r) = body_r.columns3(0.24f32, 0.45f32, m.gap)
+            draw_chargen_left_column(mut cg, vfs, tables, tlk, left_r, -1i32, 0i32, s, mut ui)
+
+            // Shared labeled horizontal flow browser + live prerequisite inspector
+            if draw_feat_browser(
+                mut ui, vfs, eff_inp, "cg_ft", .PickSingle,
+                cg.feat_tree, cg.picked_feat_id, mut cg.feat_browser,
+                center_r, right_r, s,
+            ) is .Some(new_id) {
+                cg.picked_feat_id = new_id
+                rebuild_sheet_feats(mut cg.sheet, tables, cg.picked_feat_id)
+            }
+
+            let (f_left, f_right) = footer_r.columns2(0.5f32, m.gap)
+            if ui.button(vfs, eff_inp, "cg_ft_back", UiRect { x: f_left.x, y: f_left.y, w: 170.0f32 * s, h: f_left.h }, "Back: Skills", UiButtonOpts.normal(), s).clicked {
+                cg.feat_browser.search_focused = false
+                cg.stage = .Skills
+            }
+            let next_r = UiRect { x: f_right.x + f_right.w - 190.0f32 * s, y: f_right.y, w: 190.0f32 * s, h: f_right.h }
+            let rec_r = UiRect { x: next_r.x - 160.0f32 * s - 10.0f32 * s, y: f_right.y, w: 160.0f32 * s, h: f_right.h }
+            if ui.button(vfs, eff_inp, "cg_ft_rec", rec_r, "Recommended", UiButtonOpts.normal(), s).clicked {
+                let best_id = find_best_recommended_feat_id(cg.feat_tree)
+                if best_id != 0xFFFF_FFFFu32 {
+                    cg.picked_feat_id = best_id
+                    cg.feat_browser.inspected_id = best_id
+                    cg.feat_browser.desc_scroll = 0u64
+                    rebuild_sheet_feats(mut cg.sheet, tables, cg.picked_feat_id)
+                }
+            }
+            if ui.button(vfs, eff_inp, "cg_ft_next", next_r, "Next: Name & Play", UiButtonOpts { selected: false, disabled: false, primary: true, icon: "", hotkey: "Enter" }, s).clicked || (!cg.feat_browser.search_focused && eff_inp.has_key(KL_KEY_RETURN)) {
+                cg.feat_browser.search_focused = false
+                cg.stage = .Name
+            }
+            if eff_inp.has_key(KL_KEY_ESC) {
+                if cg.feat_browser.search_focused {
+                    cg.feat_browser.search_focused = false
+                } else {
+                    cg.cancel_confirm_open = true
+                }
+            }
+        }
+
+        .Name => {
+            let (left_r, right_r) = body_r.columns2(0.32f32, m.gap)
+            draw_chargen_left_column(mut cg, vfs, tables, tlk, left_r, -1i32, 0i32, s, mut ui)
+
+            // Right: Name input + Randomizer + Complete Character Summary Card
+            let r_in = ui.draw_panel(vfs, right_r, "Character Name & Final Review", true, s)
+            let (name_bar, summary_area) = r_in.split_top(52.0f32 * s, 14.0f32 * s)
+            let (input_r, rand_r) = name_bar.split_right(190.0f32 * s, 10.0f32 * s)
+
+            // Process UTF-8 typing + Backspace
+            if eff_inp.has_key(KL_KEY_BACKSPACE) {
+                let raw = std.bytes.of_str(cg.sheet.name)
+                if raw.len() > 0u64 {
+                    cg.sheet.name = std.text.from_utf8_lossy(raw[0u64..(raw.len() - 1u64)])
+                }
+            }
+            if eff_inp.text != "" {
+                let cur_raw = std.bytes.of_str(cg.sheet.name)
+                if cur_raw.len() < 28u64 {
+                    cg.sheet.name = "${cg.sheet.name}${eff_inp.text}"
+                }
+            }
+            let _tinp = ui.text_input(vfs, eff_inp, "cg_name_inp", input_r, cg.sheet.name, "Enter Character Name...", true, s)
+            if ui.button(vfs, eff_inp, "cg_name_rand", rand_r, "Random Name", UiButtonOpts.normal(), s).clicked {
+                let gen = generate_k2_random_name(tables, cg.sheet.gender, cg.rng_seed)
+                cg.sheet.name = gen.0
+                cg.rng_seed = gen.1
+            }
+
+            // Two-column Build Summary Card (Attributes + Skills & Feats)
+            let (sum_l, sum_r) = summary_area.columns2(0.48f32, m.gap)
+            let ab_in = ui.draw_panel(vfs, sum_l, "Attributes", false, s)
+            let arh = 28.0f32 * s
+            for ai in 0u64..6u64 {
+                let sc = cg.sheet.abilities[ai]
+                let md = cg_fmt_signed(ability_modifier(sc))
+                ui.stat_row(vfs, UiRect { x: ab_in.x, y: ab_in.y + ai.to_f32() * arh, w: ab_in.w, h: arh }, ability_name(ai), "$sc  ($md)", "", 0i32, s)
+            }
+
+            let sk_in = ui.draw_panel(vfs, sum_r, "Allocated Skills & Feat", false, s)
+            let srh = 24.0f32 * s
+            let sy = sk_in.y
+            for si in 0u64..8u64 {
+                if cg.sheet.skills[si] > 0i32 {
+                    ui.stat_row(vfs, UiRect { x: sk_in.x, y: sy, w: sk_in.w, h: srh }, skill_name(si), "Rank ${cg.sheet.skills[si]}", "", 0i32, s)
+                    sy = sy + srh
+                }
+            }
+            let found_pick = find_feat_name_in_tree(cg.feat_tree, cg.picked_feat_id)
+            let picked_name = if found_pick != "" { found_pick } else { "Default Class Feat" }
+            sy = sy + 10.0f32 * s
+            ui.stat_row(vfs, UiRect { x: sk_in.x, y: sy, w: sk_in.w, h: srh }, "Bonus Feat", picked_name, "", 0i32, s)
+
+            let (f_left, f_right) = footer_r.columns2(0.5f32, m.gap)
+            if ui.button(vfs, eff_inp, "cg_nm_back", UiRect { x: f_left.x, y: f_left.y, w: 170.0f32 * s, h: f_left.h }, "Back: Feats", UiButtonOpts.normal(), s).clicked {
+                cg.stage = .Feats
+            }
+            let can_launch = cg.sheet.name != ""
+            let play_r = UiRect { x: f_right.x + f_right.w - 220.0f32 * s, y: f_right.y, w: 220.0f32 * s, h: f_right.h }
+            if ui.button(vfs, eff_inp, "cg_nm_play", play_r, "Launch Game", UiButtonOpts { selected: false, disabled: !can_launch, primary: true, icon: "", hotkey: "Enter" }, s).clicked || (eff_inp.has_key(KL_KEY_RETURN) && can_launch) {
+                launch_now = true
+            }
+            if eff_inp.has_key(KL_KEY_ESC) { cg.cancel_confirm_open = true }
+        }
+    }
+
+    if launch_now {
+        return .LaunchModule { module_name: "001ebo", sheet: cg.sheet.clone_sheet() }
+    }
+    if go_back_menu {
+        return .BackToMainMenu
+    }
+    .None
+}

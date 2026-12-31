@@ -31,20 +31,23 @@ void main() {
         discard;
     }
 
-    vec3 n = normalize(v_normal);
-    float hemi = 0.55 + 0.45 * clamp(dot(n, normalize(vec3(0.3, 0.4, 0.85))), -1.0, 1.0);
+    float nl = length(v_normal);
+    vec3 n = nl > 0.0001 ? (v_normal / nl) : vec3(0.0, 0.0, 1.0);
+    float hemi = 0.50 + 0.50 * clamp(dot(n, normalize(vec3(0.25, -0.45, 0.85))), -1.0, 1.0);
 
     vec3 lit;
-    // Bit 0: mesh has lightmap, and bit 16: lightmaps not disabled by user toggle
+    // Bit 0: mesh has lightmap, and bit 16: lightmaps not disabled by user toggle; bit 128: opaque self-illuminated
     bool use_lm = ((u_flags & 1u) != 0u) && ((u_flags & 16u) == 0u);
+    bool is_transparent = ((u_flags & 96u) != 0u);
+    bool self_illum = ((u_flags & 128u) != 0u) && !is_transparent;
     if (use_lm) {
         vec3 lm = texture(u_lightmap, v_uv1).rgb;
-        // Odyssey lightmaps are slightly dark in raw linear space; lift gently without clipping highlights.
-        lit = diff.rgb * (lm * 1.22 + vec3(0.03));
+        lit = diff.rgb * lm;
+    } else if (self_illum) {
+        lit = diff.rgb;
     } else {
         lit = diff.rgb * hemi;
     }
 
-    bool is_transparent = ((u_flags & 96u) != 0u);
     out_color = vec4(lit, is_transparent ? diff.a : 1.0);
 }

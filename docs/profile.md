@@ -7,7 +7,7 @@ Defines engine-wide game-profile discrimination and canonical Odyssey resource i
 ## Types & Constants
 
 - `GameProfile`: `Kotor1 | Kotor2`. Passed into format parsers whose binary layouts differ between games (such as MDL trimesh header offsets).
-- `RES_*` (`u16` constants): Canonical Aurora/Odyssey numeric resource type IDs (`RES_MDL = 2002`, `RES_MDX = 3008`, `RES_TPC = 3007`, `RES_TGA = 3`, `RES_ARE = 2012`, `RES_GIT = 2023`, `RES_IFO = 2014`, `RES_WOK = 2016`, `RES_2DA = 2017`, `RES_LYT = 3000`, `RES_VIS = 3001`, `RES_UTP = 2044`, `RES_UTD = 2042`, `RES_DLG = 2029`, `RES_NCS = 2010`, etc.).
+- `RES_*` (`u16` constants): Canonical Aurora/Odyssey numeric resource type IDs (`RES_MDL = 2002`, `RES_MDX = 3008`, `RES_TPC = 3007`, `RES_TGA = 3`, `RES_ARE = 2012`, `RES_GIT = 2023`, `RES_IFO = 2014`, `RES_WOK = 2016`, `RES_2DA = 2017`, `RES_LYT = 3000`, `RES_VIS = 3001`, `RES_UTP = 2044`, `RES_UTD = 2042`, `RES_DLG = 2029`, `RES_UTI = 2025`, `RES_LTR = 2036`, `RES_GUI = 2047` [Odyssey `gui.bif` ID, with `RES_GUI_ALT = 2048` fallback], `RES_JRL = 2056`, `RES_NCS = 2010`, etc.).
 
 ## Normalization Functions
 

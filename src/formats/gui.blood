@@ -1,0 +1,310 @@
+namespace klotor
+
+/// Odyssey `.gui` (`GUI V3.2`) control type IDs observed in KotOR 2 `data/gui.bif`.
+pub const GUI_CTRL_PANEL: i32 = 2i32
+pub const GUI_CTRL_LABEL: i32 = 4i32
+pub const GUI_CTRL_PROTOITEM: i32 = 5i32
+pub const GUI_CTRL_BUTTON: i32 = 6i32
+pub const GUI_CTRL_CHECKBOX: i32 = 7i32
+pub const GUI_CTRL_SLIDER: i32 = 8i32
+pub const GUI_CTRL_SCROLLBAR: i32 = 9i32
+pub const GUI_CTRL_PROGRESSBAR: i32 = 10i32
+pub const GUI_CTRL_LISTBOX: i32 = 11i32
+
+/// Axis-aligned rectangle in virtual `.gui` coordinates (`LEFT`, `TOP`, `WIDTH`, `HEIGHT`).
+@derive(Copy, Eq, Show)
+pub struct GuiExtent {
+    pub left: i32
+    pub top: i32
+    pub width: i32
+    pub height: i32
+}
+
+/// RGB color triple (`0.0..1.0`).
+@derive(Copy, Show)
+pub struct GuiColor {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+}
+
+/// 9-slice border & fill description (`BORDER` / `HILIGHT` / `PROGRESS` / `THUMB` structs).
+pub struct GuiBorder {
+    pub corner: str
+    pub edge: str
+    pub fill: str
+    pub fill_style: i32
+    pub dimension: i32
+    pub inner_offset: i32
+    pub inner_offset_y: i32
+    pub color: GuiColor
+    pub pulsing: bool
+}
+
+/// Text styling & localized content (`TEXT` struct inside a `.gui` control).
+pub struct GuiText {
+    pub font: str
+    pub strref: u32
+    pub text: str
+    pub color: GuiColor
+    pub alignment: i32
+    pub pulsing: bool
+}
+
+/// Parsed Odyssey `.gui` control node.
+pub struct GuiControl {
+    pub control_type: i32
+    pub id: i32
+    pub parent_id: i32
+    pub tag: str
+    pub extent: GuiExtent
+    pub alpha: f32
+    pub color: GuiColor
+    pub border: Option<GuiBorder>
+    pub hilight: Option<GuiBorder>
+    pub selected: Option<GuiBorder>
+    pub hilight_selected: Option<GuiBorder>
+    pub is_selected: bool
+    pub text: Option<GuiText>
+    pub progress: Option<GuiBorder>
+    pub thumb_img: str
+    pub cur_value: i32
+    pub max_value: i32
+    pub start_from_left: bool
+    pub padding: i32
+    pub left_scrollbar: bool
+    pub moveto_up: i32
+    pub moveto_down: i32
+    pub moveto_left: i32
+    pub moveto_right: i32
+    pub proto_extent: Option<GuiExtent>
+    pub proto_border: Option<GuiBorder>
+    pub proto_hilight: Option<GuiBorder>
+    pub proto_selected: Option<GuiBorder>
+    pub proto_hilight_selected: Option<GuiBorder>
+    pub proto_text: Option<GuiText>
+    pub scrollbar_extent: Option<GuiExtent>
+    pub scrollbar_border: Option<GuiBorder>
+    pub scrollbar_thumb: Option<GuiBorder>
+    pub scrollbar_thumb_img: str
+    pub scrollbar_dir_img: str
+}
+
+/// Parsed Odyssey `.gui` document (`GUI V3.2`).
+pub struct GuiLayout {
+    pub root_tag: str
+    pub extent: GuiExtent
+    pub alpha: f32
+    pub border: Option<GuiBorder>
+    pub controls: Vec<GuiControl>
+}
+
+priv fn parse_gui_extent(doc: GffDoc, struct_idx: u32) -> GuiExtent {
+    let .Some(ext_idx) = doc.get_struct(struct_idx, "EXTENT") else {
+        return GuiExtent { left: 0i32, top: 0i32, width: 0i32, height: 0i32 }
+    }
+    GuiExtent {
+        left: doc.get_i32(ext_idx, "LEFT") ?? 0i32,
+        top: doc.get_i32(ext_idx, "TOP") ?? 0i32,
+        width: doc.get_i32(ext_idx, "WIDTH") ?? 0i32,
+        height: doc.get_i32(ext_idx, "HEIGHT") ?? 0i32,
+    }
+}
+
+priv fn parse_gui_color(doc: GffDoc, struct_idx: u32, default_r: f32, default_g: f32, default_b: f32) -> GuiColor {
+    if doc.get_vec3(struct_idx, "COLOR") is .Some(v) {
+        GuiColor { r: v.0, g: v.1, b: v.2 }
+    } else {
+        GuiColor { r: default_r, g: default_g, b: default_b }
+    }
+}
+
+priv fn parse_gui_border(doc: GffDoc, struct_idx: u32, field_label: str) -> Option<GuiBorder> {
+    let .Some(bi) = doc.get_struct(struct_idx, field_label) else {
+        return .None
+    }
+    let corner = ascii_lower(doc.get_str(bi, "CORNER") ?? "")
+    let edge = ascii_lower(doc.get_str(bi, "EDGE") ?? "")
+    let fill = ascii_lower(doc.get_str(bi, "FILL") ?? "")
+    if corner == "" && edge == "" && fill == "" {
+        return .None
+    }
+    .Some(GuiBorder {
+        corner,
+        edge,
+        fill,
+        fill_style: doc.get_i32(bi, "FILLSTYLE") ?? 0i32,
+        dimension: doc.get_i32(bi, "DIMENSION") ?? 0i32,
+        inner_offset: doc.get_i32(bi, "INNEROFFSET") ?? 0i32,
+        inner_offset_y: doc.get_i32(bi, "INNEROFFSETY") ?? 0i32,
+        color: parse_gui_color(doc, bi, 1.0f32, 1.0f32, 1.0f32),
+        pulsing: (doc.get_i32(bi, "PULSING") ?? 0i32) != 0i32,
+    })
+}
+
+priv fn parse_gui_text(doc: GffDoc, struct_idx: u32) -> Option<GuiText> {
+    let .Some(ti) = doc.get_struct(struct_idx, "TEXT") else {
+        return .None
+    }
+    let font = ascii_lower(doc.get_str(ti, "FONT") ?? "")
+    let strref = doc.get_u32(ti, "STRREF") ?? 0xFFFF_FFFFu32
+    let text = doc.get_str(ti, "TEXT") ?? ""
+    .Some(GuiText {
+        font,
+        strref,
+        text,
+        color: parse_gui_color(doc, ti, 0.25f32, 0.85f32, 0.65f32),
+        alignment: doc.get_i32(ti, "ALIGNMENT") ?? 18i32,
+        pulsing: (doc.get_i32(ti, "PULSING") ?? 0i32) != 0i32,
+    })
+}
+
+priv fn parse_gui_control(doc: GffDoc, idx: u32) -> GuiControl {
+    let ctype = doc.get_i32(idx, "CONTROLTYPE") ?? GUI_CTRL_LABEL
+    let id = doc.get_i32(idx, "ID") ?? -1i32
+    let parent_id = doc.get_i32(idx, "Obj_ParentID") ?? -1i32
+    let tag = doc.get_str(idx, "TAG") ?? ""
+    let extent = parse_gui_extent(doc, idx)
+    let alpha = doc.get_f32(idx, "ALPHA") ?? 1.0f32
+    let color = parse_gui_color(doc, idx, 1.0f32, 1.0f32, 1.0f32)
+    let border = parse_gui_border(doc, idx, "BORDER")
+    let hilight = parse_gui_border(doc, idx, "HILIGHT")
+    let selected = parse_gui_border(doc, idx, "SELECTED")
+    let hilight_selected = parse_gui_border(doc, idx, "HILIGHTSELECTED")
+    let is_selected = (doc.get_i32(idx, "ISSELECTED") ?? 0i32) != 0i32
+    let text = parse_gui_text(doc, idx)
+    let progress = parse_gui_border(doc, idx, "PROGRESS")
+    let thumb_img = if doc.get_struct(idx, "THUMB") is .Some(ti) {
+        ascii_lower(doc.get_str(ti, "IMAGE") ?? "")
+    } else {
+        ""
+    }
+    let cur_value = doc.get_i32(idx, "CURVALUE") ?? 0i32
+    let max_value = doc.get_i32(idx, "MAXVALUE") ?? 100i32
+    let start_from_left = (doc.get_i32(idx, "STARTFROMLEFT") ?? 1i32) != 0i32
+    let padding = doc.get_i32(idx, "PADDING") ?? 0i32
+    let left_scrollbar = (doc.get_i32(idx, "LEFTSCROLLBAR") ?? 0i32) != 0i32
+
+    let moveto_up = -1i32
+    let moveto_down = -1i32
+    let moveto_left = -1i32
+    let moveto_right = -1i32
+    if doc.get_struct(idx, "MOVETO") is .Some(mi) {
+        moveto_up = doc.get_i32(mi, "UP") ?? -1i32
+        moveto_down = doc.get_i32(mi, "DOWN") ?? -1i32
+        moveto_left = doc.get_i32(mi, "LEFT") ?? -1i32
+        moveto_right = doc.get_i32(mi, "RIGHT") ?? -1i32
+    }
+
+    let proto_extent: Option<GuiExtent> = .None
+    let proto_border: Option<GuiBorder> = .None
+    let proto_hilight: Option<GuiBorder> = .None
+    let proto_selected: Option<GuiBorder> = .None
+    let proto_hilight_selected: Option<GuiBorder> = .None
+    let proto_text: Option<GuiText> = .None
+    if doc.get_struct(idx, "PROTOITEM") is .Some(pi) {
+        proto_extent = .Some(parse_gui_extent(doc, pi))
+        proto_border = parse_gui_border(doc, pi, "BORDER")
+        proto_hilight = parse_gui_border(doc, pi, "HILIGHT")
+        proto_selected = parse_gui_border(doc, pi, "SELECTED")
+        proto_hilight_selected = parse_gui_border(doc, pi, "HILIGHTSELECTED")
+        proto_text = parse_gui_text(doc, pi)
+    }
+
+    let scrollbar_extent: Option<GuiExtent> = .None
+    let scrollbar_border: Option<GuiBorder> = .None
+    let scrollbar_thumb: Option<GuiBorder> = .None
+    let scrollbar_thumb_img = ""
+    let scrollbar_dir_img = ""
+    if doc.get_struct(idx, "SCROLLBAR") is .Some(si) {
+        scrollbar_extent = .Some(parse_gui_extent(doc, si))
+        scrollbar_border = parse_gui_border(doc, si, "BORDER")
+        scrollbar_thumb = parse_gui_border(doc, si, "THUMB")
+        if doc.get_struct(si, "THUMB") is .Some(ti) {
+            scrollbar_thumb_img = ascii_lower(doc.get_str(ti, "IMAGE") ?? "")
+        }
+        if doc.get_struct(si, "DIR") is .Some(di) {
+            scrollbar_dir_img = ascii_lower(doc.get_str(di, "IMAGE") ?? "")
+        }
+    }
+
+    GuiControl {
+        control_type: ctype,
+        id,
+        parent_id,
+        tag,
+        extent,
+        alpha,
+        color,
+        border,
+        hilight,
+        selected,
+        hilight_selected,
+        is_selected,
+        text,
+        progress,
+        thumb_img,
+        cur_value,
+        max_value,
+        start_from_left,
+        padding,
+        left_scrollbar,
+        moveto_up,
+        moveto_down,
+        moveto_left,
+        moveto_right,
+        proto_extent,
+        proto_border,
+        proto_hilight,
+        proto_selected,
+        proto_hilight_selected,
+        proto_text,
+        scrollbar_extent,
+        scrollbar_border,
+        scrollbar_thumb,
+        scrollbar_thumb_img,
+        scrollbar_dir_img,
+    }
+}
+
+/// Parse an Odyssey `.gui` (`GUI V3.2`) GFF document into a structured `GuiLayout`.
+pub fn parse_gui(data: [u8]) -> GuiLayout fails { FormatError } {
+    let doc = parse_gff(data)?
+    if doc.structs.is_empty() {
+        fail .Truncated
+    }
+    let root_tag = doc.get_str(0u32, "TAG") ?? ""
+    let extent = parse_gui_extent(doc, 0u32)
+    let alpha = doc.get_f32(0u32, "ALPHA") ?? 1.0f32
+    let border = parse_gui_border(doc, 0u32, "BORDER")
+
+    let controls = Vec.new<GuiControl>()
+    let list = doc.get_list(0u32, "CONTROLS")
+    for ci in list {
+        controls.push(parse_gui_control(doc, ci))
+        // Flatten any nested child CONTROLS while preserving parent_id links.
+        let sub = doc.get_list(ci, "CONTROLS")
+        for sci in sub {
+            controls.push(parse_gui_control(doc, sci))
+        }
+    }
+
+    GuiLayout {
+        root_tag,
+        extent,
+        alpha,
+        border,
+        controls,
+    }
+}
+
+/// Find the index of a control by case-insensitive `TAG`.
+pub fn GuiLayout.find_control(layout: GuiLayout, tag: str) -> Option<u64> {
+    let needle = ascii_lower(tag)
+    for i in 0u64..layout.controls.len() {
+        if ascii_lower(layout.controls[i].tag) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}

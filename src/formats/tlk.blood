@@ -66,3 +66,25 @@ pub fn TlkTable.get_text(t: TlkTable, strref: u32) -> Option<str> {
     }
     .Some(t.entries[idx].text.clone())
 }
+
+/// Strip Odyssey internal `{...}` developer annotations (e.g. `{01}Short Sword` or `{VO direction}Line`).
+pub fn strip_odyssey_brace_tags(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let depth: u32 = 0u32
+    for b in raw {
+        if b == 123u8 { // '{'
+            depth = depth + 1u32
+        } else if b == 125u8 { // '}'
+            if depth > 0u32 {
+                depth = depth - 1u32
+            }
+        } else if depth == 0u32 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}

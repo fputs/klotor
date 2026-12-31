@@ -8,8 +8,18 @@ pub extern service GpuHostSys {
     fn load_shaders(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_shaders"
     fn load_skinned_shader(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_skinned_shader"
     fn load_video_shaders(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_video_shaders"
+    fn load_ui_shaders(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_ui_shaders"
+    fn load_particle_shaders(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_particle_shaders"
     fn upload_texture_rgba8(w: u32, h: u32, pixels: [u8]) -> u32 = "kl_gpu_upload_texture_rgba8"
     fn update_texture_rgba8(tex_id: u32, w: u32, h: u32, pixels: [u8]) -> u32 = "kl_gpu_update_texture_rgba8"
+    fn rasterize_ttf_atlas(
+        ttf_data: [u8],
+        pixel_height: f32,
+        atlas_w: u32,
+        atlas_h: u32,
+        mut out_rgba: [u8],
+        mut out_metrics: [f32],
+    ) -> u32 = "kl_gpu_rasterize_ttf_atlas"
     fn upload_mesh(verts: [f32], vert_count: u32, indices: [u32], idx_count: u32) -> u32 = "kl_gpu_upload_mesh"
     fn upload_skinned_mesh(verts: [f32], vert_count: u32, indices: [u32], idx_count: u32) -> u32 = "kl_gpu_upload_skinned_mesh"
     fn begin_frame(r: f32, g: f32, b: f32, a: f32) -> u32 = "kl_gpu_begin_frame"
@@ -30,9 +40,32 @@ pub extern service GpuHostSys {
         flags: u32,
     ) = "kl_gpu_draw_skinned_mesh"
     fn draw_fullscreen_tex(tex_id: u32, video_aspect: f32, view_aspect: f32) = "kl_gpu_draw_fullscreen_tex"
+    fn set_viewport(x: f32, y: f32, w: f32, h: f32) = "kl_gpu_set_viewport"
+    fn reset_viewport() = "kl_gpu_reset_viewport"
+    fn ui_clear() = "kl_gpu_ui_clear"
+    fn flush_ui() = "kl_gpu_flush_ui"
+    fn push_particles(
+        vp: [f32],
+        verts: [f32],
+        quad_count: u32,
+        tex_id: u32,
+        flags: u32,
+    ) = "kl_gpu_push_particles"
+    fn ui_push_quads(
+        verts: [f32],
+        quad_count: u32,
+        tex_id: u32,
+        flags: u32,
+        clip_x: i32,
+        clip_y: i32,
+        clip_w: i32,
+        clip_h: i32,
+    ) = "kl_gpu_ui_push_quads"
     fn set_debug_hud(text: [u8]) = "kl_gpu_set_debug_hud"
     fn end_frame() = "kl_gpu_end_frame"
     fn poll_input(mut state: [f32]) -> u32 = "kl_gpu_poll_input"
+    fn poll_ui_input(mut out_floats: [f32], mut out_keys: [u32], mut out_text: [u8]) -> u32 = "kl_gpu_poll_ui_input"
+    fn set_text_input(enabled: u32) = "kl_gpu_set_text_input"
     fn save_screenshot_ppm(path: [u8]) -> u32 = "kl_gpu_save_screenshot_ppm"
     fn save_screenshot_png(path: [u8]) -> u32 = "kl_gpu_save_screenshot_png"
     fn mkdir(path: [u8]) -> u32 = "kl_gpu_mkdir"

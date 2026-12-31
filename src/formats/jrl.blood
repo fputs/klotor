@@ -1,0 +1,83 @@
+namespace klotor
+
+/// One state entry within a quest category in `global.jrl`.
+@derive(Show)
+pub struct JournalEntryDef {
+    pub id: i32
+    pub end: bool
+    pub text_strref: u32
+    pub inline_text: str
+    pub xp_pct: f32
+}
+
+/// One quest category in `global.jrl` (keyed by lowercased `tag` = `plot_id`).
+pub struct JournalCategory {
+    pub tag: str
+    pub name_strref: u32
+    pub inline_name: str
+    pub priority: u32
+    pub planet_id: i32
+    pub entries: Vec<JournalEntryDef>
+}
+
+/// Parsed Odyssey `global.jrl` (`JRL V3.2`) quest database.
+pub struct JournalData {
+    pub categories: Vec<JournalCategory>
+}
+
+/// Parse an Odyssey `.jrl` (`JRL V3.2`) GFF document into `JournalData`.
+pub fn parse_jrl(data: [u8]) -> JournalData fails { FormatError } {
+    let doc = parse_gff(data)?
+    if doc.structs.is_empty() {
+        fail .Truncated
+    }
+
+    let categories = Vec.new<JournalCategory>()
+    for ci in doc.get_list(0u32, "Categories") {
+        let tag = ascii_lower(doc.get_str(ci, "Tag") ?? "")
+        let (name_strref, inline_name) = doc.get_loc_string(ci, "Name") ?? (0xFFFF_FFFFu32, "")
+        let priority = doc.get_u32(ci, "Priority") ?? 0u32
+        let planet_id = doc.get_i32(ci, "PlanetID") ?? -1i32
+
+        let entries = Vec.new<JournalEntryDef>()
+        for ei in doc.get_list(ci, "EntryList") {
+            let id = doc.get_i32(ei, "ID") ?? 0i32
+            let end = (doc.get_i32(ei, "End") ?? 0i32) != 0i32
+            let (text_strref, inline_text) = doc.get_loc_string(ei, "Text") ?? (0xFFFF_FFFFu32, "")
+            let xp_pct = doc.get_f32(ei, "XP_Percentage") ?? 0.0f32
+            entries.push(JournalEntryDef { id, end, text_strref, inline_text, xp_pct })
+        }
+
+        categories.push(JournalCategory {
+            tag,
+            name_strref,
+            inline_name,
+            priority,
+            planet_id,
+            entries,
+        })
+    }
+
+    JournalData { categories }
+}
+
+/// Look up a quest category by `plot_id` (case-insensitive).
+pub fn JournalData.find_category(jrl: JournalData, plot_id: str) -> Option<u64> {
+    let key = ascii_lower(plot_id)
+    for i in 0u64..jrl.categories.len() {
+        if jrl.categories[i].tag == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Look up a specific quest state entry within a category.
+pub fn JournalCategory.find_entry(cat: JournalCategory, state: i32) -> Option<u64> {
+    for i in 0u64..cat.entries.len() {
+        if cat.entries[i].id == state {
+            return .Some(i)
+        }
+    }
+    .None
+}

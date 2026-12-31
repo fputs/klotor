@@ -121,6 +121,78 @@ pub fn GffDoc.get_list(doc: GffDoc, struct_idx: u32, label: str) -> Vec<u32> {
     }
 }
 
+/// Helper: read a signed integer field (`Byte`/`Char`/`Word`/`Short`/`DWord`/`Int`) as `i32`.
+pub fn GffDoc.get_i32(doc: GffDoc, struct_idx: u32, label: str) -> Option<i32> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return .None
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return .None
+    }
+    match doc.structs[idx].fields[fi].value {
+        .Byte(v) => .Some(v.to_i32())
+        .Char(v) => .Some(v.to_i32())
+        .Word(v) => .Some(v.to_i32())
+        .Short(v) => .Some(v.to_i32())
+        .DWord(v) => .Some(v.to_i32())
+        .Int(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// Helper: read a nested `StructRef` index from struct `struct_idx`.
+pub fn GffDoc.get_struct(doc: GffDoc, struct_idx: u32, label: str) -> Option<u32> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return .None
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return .None
+    }
+    match doc.structs[idx].fields[fi].value {
+        .StructRef(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// Helper: read a `Vector` `(x, y, z)` field from struct `struct_idx` (e.g. `.gui` RGB color).
+pub fn GffDoc.get_vec3(doc: GffDoc, struct_idx: u32, label: str) -> Option<(f32, f32, f32)> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return .None
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return .None
+    }
+    match doc.structs[idx].fields[fi].value {
+        .Vector { x, y, z } => .Some((x, y, z))
+        _ => .None
+    }
+}
+
+/// Helper: read a `LocString`'s `strref` and first inline substring (if any).
+pub fn GffDoc.get_loc_string(doc: GffDoc, struct_idx: u32, label: str) -> Option<(u32, str)> {
+    let idx = struct_idx.to_u64()
+    if idx >= doc.structs.len() {
+        return .None
+    }
+    let .Some(fi) = doc.structs[idx].find_field(label) else {
+        return .None
+    }
+    match doc.structs[idx].fields[fi].value {
+        .LocString { strref, substrings } => {
+            let sub = if !substrings.is_empty() {
+                substrings[0].text.clone()
+            } else {
+                ""
+            }
+            .Some((strref, sub))
+        }
+        _ => .None
+    }
+}
+
 /// Helper: read a `LocString`'s `strref` and first inline substring (if any).
 pub fn GffDoc.get_loc_strref(doc: GffDoc, struct_idx: u32, label: str) -> Option<u32> {
     let idx = struct_idx.to_u64()

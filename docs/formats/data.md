@@ -9,7 +9,7 @@ Parses Aurora Generic File Format documents (`.are`, `.git`, `.ifo`, `.utp`, `.u
   - Validates the 56-byte `V3.2` header and all six section ranges (`struct`, `field`, `label`, `field_data`, `field_indices`, `list_indices`).
   - Preserves original case on 16-byte field labels (`TemplateResRef`, `Mod_Entry_X`, `Placeable List`).
   - Handles single-field structs (`field_count == 1`, direct field index) and multi-field structs (`field_count > 1`, offset into `field_indices`).
-- **Query helpers on `GffDoc`:** `get_str`, `get_f32`, `get_u32`, `get_list`, `get_loc_strref` for ergonomic typed reads against struct indices.
+- **Query helpers on `GffDoc`:** `get_str`, `get_f32`, `get_u32`, `get_i32`, `get_struct`, `get_vec3`, `get_list`, `get_loc_strref`, `get_loc_string` for ergonomic typed reads against struct indices.
 
 ## TLK V3.0 (`src/formats/tlk.blood`)
 
@@ -37,3 +37,11 @@ Pure big-endian bytecode decoder and disassembler for compiled Odyssey `.ncs` sc
 
 - **`parse_ncs`**: Validates the 13-byte header (`"NCS V1.0"`, size marker `0x42`, big-endian `u32` bytecode size), decodes all 47 opcodes (`0x01`–`0x2D`) into `NcsInstr` with typed `NcsOperand` payloads (`Int`, `Float`, `Str`, `Obj`, `StackCopy`, `Action`, `StructSize`, `Destruct`, `StoreState`), and builds an O(1) `offset_to_idx: Map<u32, u64>` table for jump resolution.
 - **`format_ncs_instr` / `disassemble_ncs`**: Formats offset-annotated mnemonics with resolved jump targets and `GameProfile`-specific engine action names (`action_name`).
+
+## Odyssey `.gui`, `.dlg`, `.jrl`, `.uti` & `.ltr` Parsers (`gui.blood`, `dlg.blood`, `jrl.blood`, `uti.blood`, `ltr.blood`)
+
+- **`parse_gui`** (`src/formats/gui.blood`): Decodes `GUI V3.2` control trees (`Panel=2`, `Label=4`, `ProtoItem=5`, `Button=6`, `CheckBox=7`, `Slider=8`, `ScrollBar=9`, `ProgressBar=10`, `ListBox=11`) with `EXTENT`, `BORDER`, `HILIGHT`, `SELECTED`, `HILIGHTSELECTED`, `ISSELECTED`, `THUMB`, `LEFTSCROLLBAR`, `MOVETO`, `TEXT`, `PROGRESS`, `PROTOITEM`, and `SCROLLBAR` sub-structs.
+- **`parse_dlg`** (`src/formats/dlg.blood`): Decodes `DLG V3.2` conversation graphs including full KotOR 2 / TSLRCM dual conditionals (`Active`/`Active2`, `Not`/`Not2`, `Logic`, `Param1..5`, `ParamStrA`, `Param1b..5b`, `ParamStrB`), dual action scripts (`Script`/`Script2`, `ActionParam*`), `AnimList`, `CameraModel`/`CameraAnimation`/`StuntList`/`CameraID`/`CameraAngle`, `FadeType`/`FadeColor`, `Quest`/`QuestEntry`, and `ConversationType`.
+- **`parse_jrl`** (`src/formats/jrl.blood`): Decodes `JRL V3.2` (`global.jrl`) quest categories and state entries (`ID`, `End`, `Text` strref + `inline_text`, `XP_Percentage`).
+- **`parse_uti`** (`src/formats/uti.blood`): Decodes `UTI V3.2` item templates (`BaseItem`, `ModelVariation`, `BodyVariation`, `StackSize`, `Cost`, `Plot`, `PropertiesList`).
+- **`parse_ltr`** (`src/formats/ltr.blood`): Decodes `LTR V1.0` 3rd-order Markov chain letter tables (`humanm.ltr`, `humanf.ltr`, `humanl.ltr`) and provides deterministic `LtrModel.generate_name`.

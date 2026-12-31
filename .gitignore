@@ -11,6 +11,8 @@
 /shaders/*.dxil
 *.ppm
 *.png
+!assets/klotor_banner.png
+!assets/klotor_logo.png
 
 # Editor & OS clutter
 .DS_Store

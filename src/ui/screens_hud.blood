@@ -1,0 +1,543 @@
+namespace klotor
+
+/// Interactive menu panel tabs accessible from the HUD top-right bar or hotkeys (`U`/`I`/`C`/`J`/`B`/`M`).
+@derive(Copy, Eq, Show)
+pub enum PanelKind {
+    Equipment
+    Inventory
+    Character
+    Journal
+    Messages
+    Map
+}
+
+/// Action triggered by clicking the HUD or pressing HUD shortcuts.
+@derive(Copy, Eq, Show)
+pub enum HudAction {
+    None
+    OpenPanel(PanelKind)
+    OpenPause
+    ToggleSolo
+    TogglePause
+    SwapWeapons
+    SelectPartySlot(u64)
+}
+
+/// Project a Z-up 3D world point `(wx, wy, wz)` into viewport pixel coordinates `(sx, sy, visible)`.
+pub fn project_world_to_screen(vp: [f32; 16], wx: f32, wy: f32, wz: f32, vw: f32, vh: f32) -> (f32, f32, bool) {
+    let cx = vp[0] * wx + vp[4] * wy + vp[8] * wz + vp[12]
+    let cy = vp[1] * wx + vp[5] * wy + vp[9] * wz + vp[13]
+    let cz = vp[2] * wx + vp[6] * wy + vp[10] * wz + vp[14]
+    let cw = vp[3] * wx + vp[7] * wy + vp[11] * wz + vp[15]
+    if cw <= 0.05f32 || cz < 0.0f32 || cz > cw {
+        return (0.0f32, 0.0f32, false)
+    }
+    let ndc_x = cx / cw
+    let ndc_y = cy / cw
+    let sx = (ndc_x + 1.0f32) * 0.5f32 * vw
+    let sy = (1.0f32 - ndc_y) * 0.5f32 * vh
+    (sx, sy, sx >= -64.0f32 && sx <= vw + 64.0f32 && sy >= -64.0f32 && sy <= vh + 64.0f32)
+}
+
+/// HUD mode flags passed into `step_and_draw_hud`.
+@derive(Copy, Eq, Show)
+pub struct HudViewFlags {
+    pub paused: bool
+    pub free_cam: bool
+}
+
+priv fn hud_area_title(world: WorldState, tlk: Option<TlkTable>) -> str {
+    if world.area_map.area_name_inline != "" {
+        return strip_odyssey_brace_tags(world.area_map.area_name_inline)
+    }
+    if world.area_map.area_name_strref != 0xFFFF_FFFFu32 {
+        if tlk is .Some(t) {
+            if t.get_text(world.area_map.area_name_strref) is .Some(s) {
+                let c = strip_odyssey_brace_tags(s)
+                if c != "" { return c }
+            }
+        }
+    }
+    world.module_name.clone()
+}
+
+/// Step & draw KlotOR's Native-Styled Modern Exploration HUD with edge-pinned responsive corners:
+/// top-left zoomed minimap, top-right panel nav bar, bottom-left quick action slots,
+/// bottom-right party portraits + HP/FP bars + tactical toggles, and native additive 3D reticles.
+pub fn step_and_draw_hud(
+    vfs: Vfs,
+    tlk: Option<TlkTable>,
+    world: WorldState,
+    session: SessionState,
+    inp: UiInputFrame,
+    vp: [f32; 16],
+    selected_target: u32,
+    hovered_target: u32,
+    flags: HudViewFlags,
+    mut ui: UiRenderer,
+) -> (HudAction, bool) needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+    let pal = ui.theme.palette
+    let edge = 16.0f32 * s
+    let mouse_over_hud = false
+    let act: HudAction = .None
+
+    // 1. World-projected 3D target reticle using native additive `.tpc` reticles & KotOR nameplate
+    let draw_oid = if hovered_target != OBJECT_INVALID { hovered_target } else { selected_target }
+    if draw_oid != OBJECT_INVALID {
+        if world.registry.slot_of(draw_oid) is .Some(slot) {
+            let ent = world.registry.entries[slot]
+            let z_off = if ent.kind == .Creature { 1.35f32 } else if ent.kind == .Door { 1.55f32 } else { 0.95f32 }
+            let proj = project_world_to_screen(vp, ent.x, ent.y, ent.z + z_off, m.vw, m.vh)
+            if proj.2 {
+                let rad = 28.0f32 * s
+                let rr = UiRect { x: proj.0 - rad, y: proj.1 - rad, w: rad * 2.0f32, h: rad * 2.0f32 }
+                let ret_name = if ent.locked {
+                    if draw_oid == selected_target { ui.theme.reticle_hostile_sel } else { ui.theme.reticle_hostile }
+                } else {
+                    if draw_oid == selected_target { ui.theme.reticle_friendly_sel } else { ui.theme.reticle_friendly }
+                }
+                let rinfo = ui.load_tex_info(vfs, ret_name)
+                let col = if ent.locked { pal.hp_red } else if draw_oid == selected_target { pal.highlight } else { pal.primary_bright }
+                if rinfo.tex_id != 0u32 {
+                    let rflags = if rinfo.additive { 1u32 } else { 0u32 }
+                    ui.draw_tex(rr, rinfo.tex_id, k2_white(1.0f32), rflags, .None)
+                } else {
+                    ui.draw_outline(rr, 2.0f32 * s, col, .None)
+                }
+                let nw = 210.0f32 * s
+                let nh = 28.0f32 * s
+                let lr = UiRect { x: proj.0 - nw * 0.5f32, y: rr.y - nh - 6.0f32 * s, w: nw, h: nh }
+                ui.draw_rect(lr.inset(2.0f32 * s, 2.0f32 * s), pal.surface_bg, .None)
+                ui.draw_gui_border(vfs, lr, ui.theme.card_frame, s, 0.92f32, false, .None)
+                ui.draw_styled_text(vfs, .Small, ent.name, lr.inset(8.0f32 * s, 2.0f32 * s), s, col, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(lr))
+            }
+        }
+    }
+
+    // 2. Top-Left: Zoomed 1:1 local minimap card + heading arrow + area name
+    let map_box_w = 176.0f32 * s
+    let map_box_h = 200.0f32 * s
+    let map_card = UiRect { x: edge, y: edge, w: map_box_w, h: map_box_h }
+    if map_card.contains(inp.mx, inp.my) { mouse_over_hud = true }
+    let map_in = ui.draw_panel(vfs, map_card, "", true, s)
+    let (map_view_r, map_cap_r) = map_in.split_bottom(22.0f32 * s, 4.0f32 * s)
+    ui.draw_rect(map_view_r, ui_rgba(0.01f32, 0.03f32, 0.035f32, 0.95f32), .Some(map_view_r))
+
+    let map_tid = ui.load_tex(vfs, world.area_map.tex_name)
+    let (p_u, p_v) = if world.active_leader_idx < world.actors.len() {
+        let la = world.actors[world.active_leader_idx]
+        world.area_map.world_to_uv(la.x, la.y)
+    } else {
+        (0.5f32, 0.5f32)
+    }
+    let zoom = if world.area_map.map_zoom > 0i32 { world.area_map.map_zoom.to_f32() } else { 1.0f32 }
+    let half_u = (120.0f32 / 512.0f32) * 0.5f32 / zoom
+    let half_v = (120.0f32 / 256.0f32) * 0.5f32 / zoom
+    let u0 = p_u - half_u; let u1 = p_u + half_u
+    if u0 < 0.0f32 { u1 = u1 - u0; u0 = 0.0f32 }
+    if u1 > 1.0f32 { u0 = u0 - (u1 - 1.0f32); u1 = 1.0f32 }
+    if u0 < 0.0f32 { u0 = 0.0f32 }
+    let v0 = p_v - half_v; let v1 = p_v + half_v
+    if v0 < 0.0f32 { v1 = v1 - v0; v0 = 0.0f32 }
+    if v1 > 1.0f32 { v0 = v0 - (v1 - 1.0f32); v1 = 1.0f32 }
+    if v0 < 0.0f32 { v0 = 0.0f32 }
+    if map_tid != 0u32 {
+        ui.draw_tex_uv(map_view_r, map_tid, u0, v0, u1, v1, k2_white(0.95f32), 0u32, .Some(map_view_r))
+    }
+
+    // Live rotated player heading arrow (`mm_barrow_p`)
+    if world.active_leader_idx < world.actors.len() {
+        let la = world.actors[world.active_leader_idx]
+        let du = if u1 > u0 { (p_u - u0) / (u1 - u0) } else { 0.5f32 }
+        let dv = if v1 > v0 { (p_v - v0) / (v1 - v0) } else { 0.5f32 }
+        let dot_x = map_view_r.x + du * map_view_r.w
+        let dot_y = map_view_r.y + dv * map_view_r.h
+        let arr_sz = 20.0f32 * s
+        let north_yaw = match world.area_map.north_axis {
+            1i32 => 3.14159265f32
+            2i32 => -1.57079633f32
+            3i32 => 1.57079633f32
+            _ => 0.0f32
+        }
+        let arr_angle = -(la.yaw - north_yaw)
+        let arr_tid = ui.load_tex(vfs, ui.theme.icon_arrow_map)
+        let arr_r = UiRect { x: dot_x - arr_sz * 0.5f32, y: dot_y - arr_sz * 0.5f32, w: arr_sz, h: arr_sz }
+        if arr_tid != 0u32 {
+            ui.draw_tex_rotated(arr_r, arr_tid, arr_angle, k2_white(1.0f32), 0u32, .Some(map_view_r))
+        } else {
+            ui.draw_rect(UiRect { x: dot_x - 3.5f32 * s, y: dot_y - 3.5f32 * s, w: 7.0f32 * s, h: 7.0f32 * s }, pal.highlight, .Some(map_view_r))
+        }
+    }
+    ui.draw_outline(map_view_r, 1.0f32, pal.divider, .None)
+    ui.draw_styled_text(vfs, .Badge, hud_area_title(world, tlk), map_cap_r, s, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(map_cap_r))
+    if map_view_r.contains(inp.mx, inp.my) && inp.left_pressed {
+        ui.play_sfx(vfs, ui.theme.sfx_click)
+        act = .OpenPanel(.Map)
+    }
+
+    // 3. Top-Right: Compact RPG Panel Navigation Bar
+    let nav_items: [(str, str, str); 7] = [
+        ("hud_equ", "EQU", "U"),
+        ("hud_inv", "INV", "I"),
+        ("hud_char", "CHAR", "C"),
+        ("hud_jrl", "JRL", "J"),
+        ("hud_msg", "MSG", "B"),
+        ("hud_map", "MAP", "M"),
+        ("hud_opt", "OPT", "Esc"),
+    ]
+    let nav_btn_w = 56.0f32 * s
+    let nav_btn_h = 34.0f32 * s
+    let nav_gap = 5.0f32 * s
+    let nav_total_w = 7.0f32 * nav_btn_w + 6.0f32 * nav_gap + 16.0f32 * s
+    let nav_bar_r = UiRect { x: m.vw - edge - nav_total_w, y: edge, w: nav_total_w, h: nav_btn_h + 16.0f32 * s }
+    if nav_bar_r.contains(inp.mx, inp.my) { mouse_over_hud = true }
+    let nav_in = ui.draw_panel(vfs, nav_bar_r, "", false, s)
+    for ni in 0u64..7u64 {
+        let br = UiRect { x: nav_in.x + ni.to_f32() * (nav_btn_w + nav_gap), y: nav_in.y, w: nav_btn_w, h: nav_in.h }
+        let resp = ui.button(vfs, inp, nav_items[ni].0, br, nav_items[ni].1, UiButtonOpts.normal(), s)
+        if resp.hovered {
+            let tip_title = match ni {
+                0u64 => "Equipment [U]"
+                1u64 => "Inventory [I]"
+                2u64 => "Character [C]"
+                3u64 => "Journal [J]"
+                4u64 => "Messages [B]"
+                5u64 => "Area Map [M]"
+                _ => "Options / Pause [Esc]"
+            }
+            ui.push_tooltip(br, tip_title, "Open screen")
+        }
+        if resp.clicked {
+            match ni {
+                0u64 => act = .OpenPanel(.Equipment)
+                1u64 => act = .OpenPanel(.Inventory)
+                2u64 => act = .OpenPanel(.Character)
+                3u64 => act = .OpenPanel(.Journal)
+                4u64 => act = .OpenPanel(.Messages)
+                5u64 => act = .OpenPanel(.Map)
+                _ => act = .OpenPause
+            }
+        }
+    }
+
+    // 4. Top-Center: Status / Toast / Transition Banner (visible only when active)
+    let banner_txt = if session.toast_text != "" && session.toast_timer > 0.0f32 {
+        session.toast_text.clone()
+    } else if flags.paused {
+        "PAUSED  -  Press Space to Resume"
+    } else if world.active_transition_module != "" {
+        "[F] Travel to ${world.active_transition_module}"
+    } else if flags.free_cam {
+        "FREE-FLY CAMERA  [F3]"
+    } else {
+        ""
+    }
+    if banner_txt != "" {
+        let bw = 380.0f32 * s
+        let bh = 34.0f32 * s
+        let br = UiRect { x: (m.vw - bw) * 0.5f32, y: edge, w: bw, h: bh }
+        ui.draw_rect(br.inset(2.0f32 * s, 2.0f32 * s), pal.surface_bg, .None)
+        ui.draw_gui_border(vfs, br, ui.theme.button_active, s, 0.94f32, false, .None)
+        ui.draw_styled_text(vfs, .Label, banner_txt, br.inset(10.0f32 * s, 2.0f32 * s), s, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(br))
+    }
+
+    // 5. Bottom-Left: Quick Action / Utility Slots
+    let slot_sz = 46.0f32 * s
+    let slot_gap = 6.0f32 * s
+    let act_w = 4.0f32 * slot_sz + 3.0f32 * slot_gap + 16.0f32 * s
+    let act_h = slot_sz + 16.0f32 * s
+    let act_bar_r = UiRect { x: edge, y: m.vh - edge - act_h, w: act_w, h: act_h }
+    if act_bar_r.contains(inp.mx, inp.my) { mouse_over_hud = true }
+    let act_in = ui.draw_panel(vfs, act_bar_r, "", false, s)
+    let quick_labels: [(str, str); 4] = [
+        ("MED", "Medpac"),
+        ("STM", "Stimulant"),
+        ("SHD", "Energy Shield"),
+        ("GRN", "Grenade"),
+    ]
+    for qi in 0u64..4u64 {
+        let sr = UiRect { x: act_in.x + qi.to_f32() * (slot_sz + slot_gap), y: act_in.y, w: slot_sz, h: slot_sz }
+        let resp = ui.slot_tile(vfs, inp, "hud_qslot_$qi", sr, "", .Available, quick_labels[qi].0, s)
+        if resp.hovered {
+            ui.push_tooltip(sr, quick_labels[qi].1, "Quick utility slot (Combat arrives in Milestone 5)")
+        }
+    }
+
+    // 6. Bottom-Right: Party Portraits + HP/FP Bars + Tactical Toggles
+    let ordered_party = Vec.new<u64>()
+    if world.active_leader_idx < world.actors.len() && world.actors[world.active_leader_idx].alive {
+        ordered_party.push(world.active_leader_idx)
+    }
+    for ai in 0u64..world.actors.len() {
+        if ai == world.active_leader_idx { continue }
+        if world.actors[ai].alive && (world.actors[ai].is_player || world.actors[ai].is_party) {
+            ordered_party.push(ai)
+            if ordered_party.len() >= 3u64 { break }
+        }
+    }
+
+    let card_w = 156.0f32 * s
+    let card_h = 84.0f32 * s
+    let card_gap = 8.0f32 * s
+    let p_cnt = if ordered_party.is_empty() { 1u64 } else { ordered_party.len() }
+    let party_row_w = p_cnt.to_f32() * card_w + (p_cnt.to_f32() - 1.0f32) * card_gap
+    let ctrl_row_h = 30.0f32 * s
+    let br_w = if party_row_w > 290.0f32 * s { party_row_w } else { 290.0f32 * s }
+    let br_h = card_h + ctrl_row_h + 8.0f32 * s
+    let br_box = UiRect { x: m.vw - edge - br_w, y: m.vh - edge - br_h, w: br_w, h: br_h }
+    if br_box.contains(inp.mx, inp.my) { mouse_over_hud = true }
+
+    let (ctrl_r, party_r) = br_box.split_top(ctrl_row_h, 8.0f32 * s)
+    let (tb_solo_r, tb_swap_r, tb_pause_r) = ctrl_r.columns3(0.32f32, 0.34f32, 6.0f32 * s)
+    if ui.button(vfs, inp, "hud_solo", tb_solo_r, if world.solo_mode { "Solo: ON" } else { "Solo" }, UiButtonOpts { selected: world.solo_mode, disabled: false, primary: false, icon: "", hotkey: "" }, s).clicked {
+        act = .ToggleSolo
+    }
+    let wset_lbl = if session.pc_sheet.equipment.active_weapon_set == 0u8 { "Wpn I" } else { "Wpn II" }
+    if ui.button(vfs, inp, "hud_swap", tb_swap_r, wset_lbl, UiButtonOpts.normal(), s).clicked {
+        act = .SwapWeapons
+    }
+    if ui.button(vfs, inp, "hud_pause", tb_pause_r, if flags.paused { "Resume" } else { "Pause" }, UiButtonOpts { selected: flags.paused, disabled: false, primary: false, icon: "", hotkey: "" }, s).clicked {
+        act = .TogglePause
+    }
+
+    let pc_port = session.pc_sheet.portrait
+    let pc_name = session.pc_sheet.name
+    let pc_hp = if session.pc_sheet.max_hp > 0i32 { session.pc_sheet.hp.to_f32() / session.pc_sheet.max_hp.to_f32() } else { 1.0f32 }
+    let pc_fp = if session.pc_sheet.max_fp > 0i32 { session.pc_sheet.fp.to_f32() / session.pc_sheet.max_fp.to_f32() } else { 1.0f32 }
+
+    let p_start_x = party_r.x + party_r.w - party_row_w
+    for pi in 0u64..ordered_party.len() {
+        let aidx = ordered_party[pi]
+        let a = world.actors[aidx]
+        let is_leader = pi == 0u64
+        let cr = UiRect { x: p_start_x + pi.to_f32() * (card_w + card_gap), y: party_r.y, w: card_w, h: card_h }
+        let hov = cr.contains(inp.mx, inp.my)
+        if hov { ui.note_hover(vfs, "hud_party_$pi") }
+
+        ui.draw_rect(cr.inset(2.0f32 * s, 2.0f32 * s), if is_leader { pal.surface_bg } else { pal.surface_card }, .None)
+        let brdr = if is_leader { ui.theme.button_active } else if hov { ui.theme.button_hover } else { ui.theme.card_frame }
+        ui.draw_gui_border(vfs, cr, brdr, s, 0.94f32, false, .None)
+
+        let cin = cr.inset(7.0f32 * s, 7.0f32 * s)
+        let ps = cin.h
+        let (pr, stat_r) = cin.split_left(ps, 6.0f32 * s)
+        let port_name = if a.is_player { pc_port } else { a.portrait_resref }
+        if port_name != "" {
+            let pinfo = ui.load_tex_info(vfs, port_name)
+            if pinfo.tex_id != 0u32 {
+                ui.draw_tex(pr, pinfo.tex_id, k2_white(1.0f32), 0u32, .Some(pr))
+            }
+        }
+        ui.draw_gui_border(vfs, pr, if is_leader { ui.theme.slot_focus } else { ui.theme.slot_owned }, s, 0.95f32, false, .None)
+
+        let (nm_r, bars_r) = stat_r.split_top(18.0f32 * s, 5.0f32 * s)
+        let pname = if a.is_player { pc_name } else { a.name }
+        ui.draw_styled_text(vfs, .Badge, pname, nm_r, s, if is_leader { pal.highlight } else { pal.text_primary }, UI_ALIGN_LEFT | UI_ALIGN_VCENTER, false, .Some(nm_r))
+        let (hp_r, fp_r) = bars_r.split_top(16.0f32 * s, 5.0f32 * s)
+        let hp_f = if a.is_player { pc_hp } else { 1.0f32 }
+        let fp_f = if a.is_player { pc_fp } else { 0.0f32 }
+        ui.progress_bar(vfs, hp_r, hp_f, pal.hp_red, "", s)
+        if fp_f > 0.01f32 || a.is_player {
+            ui.progress_bar(vfs, UiRect { x: fp_r.x, y: fp_r.y, w: fp_r.w, h: 14.0f32 * s }, fp_f, pal.fp_blue, "", s)
+        }
+
+        if !is_leader && hov && inp.left_pressed {
+            ui.play_sfx(vfs, ui.theme.sfx_click)
+            act = .SelectPartySlot(aidx)
+        }
+    }
+
+    (act, mouse_over_hud)
+}
+
+priv fn count_inventory_prefix(session: SessionState, prefix: str) -> i32 {
+    let total: i32 = 0i32
+    for it in session.party_inventory {
+        if ascii_lower(it.resref).starts_with(prefix) {
+            total = total + it.stack_size
+        }
+    }
+    total
+}
+
+/// Draw a clean non-blocking KotOR-styled bark speech banner for `DLG_TYPE_BARK` or NWScript `BarkString`.
+pub fn draw_bark_bubble(
+    vfs: Vfs,
+    _tlk: Option<TlkTable>,
+    text: str,
+    inp: UiInputFrame,
+    mut ui: UiRenderer,
+) needs { std.sys.Fs, GpuHostSys } {
+    if text == "" {
+        return
+    }
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+    let pal = ui.theme.palette
+    let bw = if m.vw * 0.56f32 > 640.0f32 * s { 640.0f32 * s } else { m.vw * 0.56f32 }
+    let (lines, lh) = ui.measure_styled_wrap(vfs, .Body, text, bw - 28.0f32 * s, s)
+    let bh = lines.len().to_f32() * lh + 22.0f32 * s
+    let br = UiRect { x: (m.vw - bw) * 0.5f32, y: 64.0f32 * s, w: bw, h: bh }
+    ui.draw_rect(br.inset(2.0f32 * s, 2.0f32 * s), pal.surface_bg, .None)
+    ui.draw_gui_border(vfs, br, ui.theme.card_frame, s, 0.94f32, false, .None)
+    ui.draw_styled_text(vfs, .Body, text, br.inset(14.0f32 * s, 10.0f32 * s), s, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, true, .Some(br))
+}
+
+/// Step & draw KlotOR's Native-Styled Modern Dialogue UI:
+/// Human cinematic letterbox, Computer holographic terminal, and non-blocking Bark mode,
+/// plus `FadeType`/`FadeColor` cinematic fades.
+pub fn step_and_draw_dialogue_ui(
+    mut ds: DialogueSession,
+    vfs: Vfs,
+    tlk: Option<TlkTable>,
+    inp: UiInputFrame,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+    mut ui: UiRenderer,
+) needs { std.sys.Fs, GpuHostSys, AudioHostSys, KlLog } {
+    if !ds.active {
+        return
+    }
+    let m = compute_ui_metrics(inp.vw, inp.vh)
+    let s = m.scale
+    let pal = ui.theme.palette
+
+    if ds.fade_alpha > 0.005f32 {
+        ui.draw_rect(
+            UiRect { x: 0.0f32, y: 0.0f32, w: m.vw, h: m.vh },
+            ui_rgba(ds.fade_color[0], ds.fade_color[1], ds.fade_color[2], ds.fade_alpha),
+            .None,
+        )
+    }
+
+    // Mode 2: Non-blocking Bark Bubble
+    if ds.dlg.conversation_type == DLG_TYPE_BARK {
+        let bark_txt = if ds.speaker_name != "" { "${ds.speaker_name}: ${ds.current_text}" } else { ds.current_text.clone() }
+        draw_bark_bubble(vfs, tlk, bark_txt, inp, mut ui)
+        return
+    }
+
+    // Mode 1: Computer Terminal Holographic Panel
+    if ds.dlg.conversation_type == DLG_TYPE_COMPUTER {
+        ui.draw_rect(UiRect { x: 0.0f32, y: 0.0f32, w: m.vw, h: m.vh }, pal.scrim, .None)
+        let outer = UiRect.safe_modal_frame(m.vw, m.vh, 1020.0f32 * s, m.pad_lg * 1.4f32)
+        let inner = ui.draw_panel(vfs, outer, "Computer Terminal", true, s)
+
+        // Top skill & resource readout strip
+        let (stats_r, rest) = inner.split_top(38.0f32 * s, 10.0f32 * s)
+        let comp_sk = session.pc_sheet.effective_skill(SKILL_COMPUTER_USE)
+        let rep_sk = session.pc_sheet.effective_skill(SKILL_REPAIR)
+        let spikes = count_inventory_prefix(session, "g_i_progspike")
+        let parts = count_inventory_prefix(session, "g_i_parts")
+        let stat_cards: [(str, str); 4] = [
+            ("Computer Use", "$comp_sk"),
+            ("Repair", "$rep_sk"),
+            ("Computer Spikes", "$spikes"),
+            ("Parts", "$parts"),
+        ]
+        for si in 0u64..4u64 {
+            let sr = stats_r.grid_cell(4u64, 1u64, si, 0u64, 8.0f32 * s)
+            let sin = ui.draw_panel(vfs, sr, "", false, s)
+            ui.stat_row(vfs, sin, stat_cards[si].0, stat_cards[si].1, "", 0i32, s)
+        }
+
+        let (msg_r, rep_r) = rest.split_bottom(rest.h * 0.44f32, 10.0f32 * s)
+        ui.text_box(vfs, inp, msg_r, ds.current_text, mut ds.message_scroll, s)
+
+        let rows = Vec.new<UiListItem>()
+        for i in 0u64..ds.replies.len() {
+            let num = i + 1u64
+            let dtxt = ds.replies[i].display_text
+            rows.push(UiListItem {
+                label: "$num. $dtxt",
+                sublabel: "",
+                icon: "",
+                accent_gold: dtxt.starts_with("["),
+                muted: false,
+            })
+        }
+        let clicked_opt = ui.scroll_list(vfs, inp, "comp_rep", rep_r, rows.view_of(), mut ds.replies_scroll, 0xFFFF_FFFFu64, 34.0f32 * s, s)
+        if clicked_opt is .Some(idx) && idx < ds.replies.len() {
+            ds.select_reply(idx, vfs, mut world, mut session, mut rt)
+            return
+        }
+        if inp.digit_1_to_9() is .Some(d) {
+            let idx = (d - 1u32).to_u64()
+            if idx < ds.replies.len() {
+                ui.play_sfx(vfs, ui.theme.sfx_click)
+                ds.select_reply(idx, vfs, mut world, mut session, mut rt)
+                return
+            }
+        }
+        if inp.has_key(KL_KEY_SPACE) || inp.has_key(KL_KEY_RETURN) || inp.has_key(KL_KEY_ESC) {
+            ds.skip_or_continue(vfs, mut world, mut session, mut rt)
+        }
+        return
+    }
+
+    // Mode 0: Human Cinematic Letterbox Dialogue
+    let top_h = m.vh * 0.17f32
+    let bot_h = m.vh * 0.24f32
+    let top_bar = UiRect { x: 0.0f32, y: 0.0f32, w: m.vw, h: top_h }
+    let bot_bar = UiRect { x: 0.0f32, y: m.vh - bot_h, w: m.vw, h: bot_h }
+    ui.draw_rect(top_bar, ui_rgba(0.0f32, 0.0f32, 0.0f32, 0.94f32), .None)
+    ui.draw_rect(bot_bar, ui_rgba(0.0f32, 0.0f32, 0.0f32, 0.94f32), .None)
+    ui.draw_rect(UiRect { x: 0.0f32, y: top_h - 1.0f32, w: m.vw, h: 1.0f32 }, pal.divider, .None)
+    ui.draw_rect(UiRect { x: 0.0f32, y: bot_bar.y, w: m.vw, h: 1.0f32 }, pal.divider, .None)
+
+    let content_w = if m.vw * 0.74f32 > 1060.0f32 * s { 1060.0f32 * s } else { m.vw * 0.74f32 }
+    let off_x = (m.vw - content_w) * 0.5f32
+
+    // Top bar: Speaker nameplate + spoken subtitle line
+    let top_in = UiRect { x: off_x, y: 10.0f32 * s, w: content_w, h: top_h - 18.0f32 * s }
+    if ds.speaker_name != "" {
+        let (spk_r, sub_r) = top_in.split_top(22.0f32 * s, 4.0f32 * s)
+        ui.draw_styled_text(vfs, .Small, ds.speaker_name, spk_r, s, pal.highlight, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(spk_r))
+        ui.draw_styled_text(vfs, .Title, ds.current_text, sub_r, s * 0.92f32, k2_white(1.0f32), UI_ALIGN_HCENTER | UI_ALIGN_TOP, true, .Some(sub_r))
+    } else {
+        ui.draw_styled_text(vfs, .Title, ds.current_text, top_in, s * 0.92f32, k2_white(1.0f32), UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, true, .Some(top_in))
+    }
+
+    // Bottom bar: Numbered reply choices or Continue hint
+    let is_auto = ds.replies.is_empty() || (ds.replies.len() == 1u64 && ds.replies[0].is_continue)
+    let bot_in = UiRect { x: off_x, y: bot_bar.y + 10.0f32 * s, w: content_w, h: bot_h - 18.0f32 * s }
+
+    if is_auto {
+        ui.draw_styled_text(vfs, .Small, "Click or press Space / Enter to continue...", bot_in, s, pal.text_muted, UI_ALIGN_HCENTER | UI_ALIGN_VCENTER, false, .Some(bot_in))
+        if inp.left_pressed || inp.has_key(KL_KEY_SPACE) || inp.has_key(KL_KEY_RETURN) || inp.has_key(KL_KEY_ESC) {
+            ds.skip_or_continue(vfs, mut world, mut session, mut rt)
+        }
+    } else {
+        let rows = Vec.new<UiListItem>()
+        for i in 0u64..ds.replies.len() {
+            let num = i + 1u64
+            let dtxt = ds.replies[i].display_text
+            rows.push(UiListItem {
+                label: "$num.  $dtxt",
+                sublabel: "",
+                icon: "",
+                accent_gold: dtxt.starts_with("["),
+                muted: false,
+            })
+        }
+        let clicked_opt = ui.scroll_list(vfs, inp, "dlg_rep", bot_in, rows.view_of(), mut ds.replies_scroll, 0xFFFF_FFFFu64, 32.0f32 * s, s)
+        if clicked_opt is .Some(idx) && idx < ds.replies.len() {
+            ds.select_reply(idx, vfs, mut world, mut session, mut rt)
+            return
+        }
+        if inp.digit_1_to_9() is .Some(d) {
+            let idx = (d - 1u32).to_u64()
+            if idx < ds.replies.len() {
+                ui.play_sfx(vfs, ui.theme.sfx_click)
+                ds.select_reply(idx, vfs, mut world, mut session, mut rt)
+                return
+            }
+        }
+        if inp.has_key(KL_KEY_ESC) {
+            ds.skip_or_continue(vfs, mut world, mut session, mut rt)
+        }
+    }
+}

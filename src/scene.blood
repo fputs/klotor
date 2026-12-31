@@ -20,6 +20,8 @@ pub struct SceneLoadOptions {
 /// Loaded 3D module scene ready to simulate and render via `GpuHostSys` + `AudioHostSys`.
 pub struct LoadedScene {
     pub module_name: str
+    pub white_tex: u32
+    pub grey_tex: u32
     pub spawn_x: f32
     pub spawn_y: f32
     pub spawn_z: f32
@@ -191,7 +193,10 @@ priv fn append_mdl_to_scene(
         } else {
             0u32
         }
-        let flags: u32 = (if sub.has_lightmap { 1u32 } else { 0u32 }) | diff_res.1 | mesh_alpha_flag
+        let flags: u32 = (if sub.has_lightmap { 1u32 } else { 0u32 })
+            | (if sub.self_illum { 128u32 } else { 0u32 })
+            | diff_res.1
+            | mesh_alpha_flag
         if (flags & 96u32) == 0u32 {
             walkmesh.add_camera_collider(sub.vertices.view_of(), sub.indices.view_of(), model_mat)
         }
@@ -287,7 +292,10 @@ priv fn upload_dynamic_model(
         } else {
             0u32
         }
-        let flags: u32 = (if sub.has_lightmap { 1u32 } else { 0u32 }) | diff_res.1 | mesh_alpha_flag
+        let flags: u32 = (if sub.has_lightmap { 1u32 } else { 0u32 })
+            | (if sub.self_illum { 128u32 } else { 0u32 })
+            | diff_res.1
+            | mesh_alpha_flag
         gpu_meshes.push(DynamicSubMesh {
             mesh_id,
             is_skinned: sub.is_skinned,
@@ -474,6 +482,8 @@ priv struct ActorModelSpec {
     body_mdl: str
     body_tex: str
     head_mdl: str
+    appearance_row: u64
+    portrait_resref: str
 }
 
 priv fn spawn_actor_from_models(
@@ -513,8 +523,13 @@ priv fn spawn_actor_from_models(
         is_player,
         is_party,
         party_slot,
+        appearance_row: spec.appearance_row,
+        portrait_resref: spec.portrait_resref.clone(),
         body,
         head,
+        right_weapon: .None,
+        left_weapon: .None,
+        headgear: .None,
         anim,
         head_anim,
         x,
@@ -744,9 +759,29 @@ pub fn load_headless_world_for_scripts(
 
     let area_tag = mod_low.clone()
     let area_hooks = ScriptHooks.empty()
+    let area_map = AreaMapInfo.empty(mod_low)
     if load_optional_gff(vfs, "${mod_low}.are")? is .Some(are) {
         area_tag = are.get_str(0u32, "Tag") ?? mod_low.clone()
         area_hooks = extract_are_hooks(are)
+        if are.get_loc_string(0u32, "Name") is .Some(are_name) {
+            area_map.area_name_strref = are_name.0
+            area_map.area_name_inline = are_name.1
+        }
+        area_map.unescapable = (are.get_i32(0u32, "Unescapable") ?? 0i32) != 0i32
+        area_map.disable_transit = (are.get_i32(0u32, "DisableTransit") ?? 0i32) != 0i32
+        if are.get_struct(0u32, "Map") is .Some(ms) {
+            area_map.north_axis = are.get_i32(ms, "NorthAxis") ?? 0i32
+            area_map.map_pt1_x = are.get_f32(ms, "MapPt1X") ?? 0.0f32
+            area_map.map_pt1_y = are.get_f32(ms, "MapPt1Y") ?? 0.0f32
+            area_map.map_pt2_x = are.get_f32(ms, "MapPt2X") ?? 1.0f32
+            area_map.map_pt2_y = are.get_f32(ms, "MapPt2Y") ?? 1.0f32
+            area_map.world_pt1_x = are.get_f32(ms, "WorldPt1X") ?? 0.0f32
+            area_map.world_pt1_y = are.get_f32(ms, "WorldPt1Y") ?? 0.0f32
+            area_map.world_pt2_x = are.get_f32(ms, "WorldPt2X") ?? 100.0f32
+            area_map.world_pt2_y = are.get_f32(ms, "WorldPt2Y") ?? 100.0f32
+            area_map.map_zoom = are.get_i32(ms, "MapZoom") ?? 1i32
+            area_map.valid = true
+        }
     }
     let area_obj_id = registry.register(ObjectInit {
         kind: .Area,
@@ -925,6 +960,17 @@ pub fn load_headless_world_for_scripts(
             let oy = git.get_f32(si, "YOrientation") ?? 1.0f32
             let yaw = std.f64.atan2(oy.to_f64(), ox.to_f64()).to_f32()
             let tag = git.get_str(si, "Tag") ?? tpl.clone()
+            let has_note = (git.get_u32(si, "HasMapNote") ?? 0u32) != 0u32
+            let note_enabled = (git.get_u32(si, "MapNoteEnabled") ?? 1u32) != 0u32
+            let map_note = if has_note && note_enabled {
+                if git.get_loc_string(si, "MapNote") is .Some((_sr, inl)) && inl != "" {
+                    inl
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
             let wp_idx = waypoints.len()
             let wid = registry.register(ObjectInit {
                 kind: .Waypoint,
@@ -953,7 +999,7 @@ pub fn load_headless_world_for_scripts(
                 y,
                 z,
                 yaw,
-                map_note: "",
+                map_note,
             })
         }
 
@@ -1040,10 +1086,12 @@ pub fn load_headless_world_for_scripts(
     }
 
     WorldState {
-        module_name: mod_low,
+        module_name: mod_low.clone(),
         module_obj_id,
         area_obj_id,
         player_obj_id,
+        active_leader_idx: 0u64,
+        solo_mode: false,
         registry,
         actors: Vec.new<WorldActor>(),
         doors: Vec.new<WorldDoor>(),
@@ -1051,6 +1099,8 @@ pub fn load_headless_world_for_scripts(
         waypoints,
         triggers,
         sound_emitters: Vec.new<WorldSoundEmitter>(),
+        cameras: Vec.new<WorldCamera>(),
+        area_map,
         walkmesh: WalkmeshWorld.new(),
         anim_lib: AnimLibrary.new(),
         music_src: 0u32,
@@ -1138,9 +1188,29 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
 
     let area_tag = mod_low.clone()
     let area_hooks = ScriptHooks.empty()
+    let area_map = AreaMapInfo.empty(mod_low)
     if load_optional_gff(vfs, "${mod_low}.are")? is .Some(are) {
         area_tag = are.get_str(0u32, "Tag") ?? mod_low.clone()
         area_hooks = extract_are_hooks(are)
+        if are.get_loc_string(0u32, "Name") is .Some(are_name) {
+            area_map.area_name_strref = are_name.0
+            area_map.area_name_inline = are_name.1
+        }
+        area_map.unescapable = (are.get_i32(0u32, "Unescapable") ?? 0i32) != 0i32
+        area_map.disable_transit = (are.get_i32(0u32, "DisableTransit") ?? 0i32) != 0i32
+        if are.get_struct(0u32, "Map") is .Some(ms) {
+            area_map.north_axis = are.get_i32(ms, "NorthAxis") ?? 0i32
+            area_map.map_pt1_x = are.get_f32(ms, "MapPt1X") ?? 0.0f32
+            area_map.map_pt1_y = are.get_f32(ms, "MapPt1Y") ?? 0.0f32
+            area_map.map_pt2_x = are.get_f32(ms, "MapPt2X") ?? 1.0f32
+            area_map.map_pt2_y = are.get_f32(ms, "MapPt2Y") ?? 1.0f32
+            area_map.world_pt1_x = are.get_f32(ms, "WorldPt1X") ?? 0.0f32
+            area_map.world_pt1_y = are.get_f32(ms, "WorldPt1Y") ?? 0.0f32
+            area_map.world_pt2_x = are.get_f32(ms, "WorldPt2X") ?? 100.0f32
+            area_map.world_pt2_y = are.get_f32(ms, "WorldPt2Y") ?? 100.0f32
+            area_map.map_zoom = are.get_i32(ms, "MapZoom") ?? 1i32
+            area_map.valid = true
+        }
     }
     let area_obj_id = registry.register(ObjectInit {
         kind: .Area,
@@ -1198,6 +1268,8 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
     let pc_body = "pfbbl"
     let pc_tex = ""
     let pc_head = "pfhc01"
+    let pc_app_row: u64 = 136u64
+    let pc_portrait = "po_pfhc01"
     if opts.pc_appearance != "" {
         if app_2da is .Some(a2da) {
             let pid_opt: Option<u64> = try {
@@ -1207,6 +1279,7 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
                 std.Overflow { .. } => Option.None
             }
             if pid_opt is .Some(pid) {
+                pc_app_row = pid
                 let resolved = resolve_appearance_models(a2da, heads_2da, pid)
                 if resolved.0 != "" {
                     pc_body = resolved.0
@@ -1240,7 +1313,15 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
 
     if spawn_actor_from_models(
         vfs,
-        ActorModelSpec { object_id: player_obj_id, name: "Exile (PC)", body_mdl: pc_body, body_tex: pc_tex, head_mdl: pc_head },
+        ActorModelSpec {
+            object_id: player_obj_id,
+            name: "Exile (PC)",
+            body_mdl: pc_body,
+            body_tex: pc_tex,
+            head_mdl: pc_head,
+            appearance_row: pc_app_row,
+            portrait_resref: pc_portrait,
+        },
         true,
         false,
         0u32,
@@ -1287,7 +1368,15 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
         })
         if spawn_actor_from_models(
             vfs,
-            ActorModelSpec { object_id: k_oid, name: "Kreia", body_mdl: "p_kreiabb", body_tex: "", head_mdl: "p_kreiah" },
+            ActorModelSpec {
+                object_id: k_oid,
+                name: "Kreia",
+                body_mdl: "p_kreiabb",
+                body_tex: "",
+                head_mdl: "p_kreiah",
+                appearance_row: 641u64,
+                portrait_resref: "po_pkreia",
+            },
             false,
             true,
             0u32,
@@ -1328,7 +1417,15 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
         })
         if spawn_actor_from_models(
             vfs,
-            ActorModelSpec { object_id: a_oid, name: "Atton", body_mdl: "p_attonbb", body_tex: "", head_mdl: "p_attonh" },
+            ActorModelSpec {
+                object_id: a_oid,
+                name: "Atton",
+                body_mdl: "p_attonbb",
+                body_tex: "",
+                head_mdl: "p_attonh",
+                appearance_row: 452u64,
+                portrait_resref: "po_patton",
+            },
             false,
             true,
             1u32,
@@ -1346,10 +1443,26 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
         }
     }
 
-    // 5. Parse `<module>.git` for Placeables, Doors, Creatures, Waypoints, Triggers, Sounds & AreaProperties.
+    // 5. Parse `<module>.git` for Placeables, Doors, Creatures, Waypoints, Triggers, Sounds, Cameras & AreaProperties.
     let placeable_count: u64 = 0u64
     let door_count: u64 = 0u64
     let npc_count: u64 = 0u64
+    let cameras = Vec.new<WorldCamera>()
+    let rpg_tables = load_rpg_tables(vfs)
+    let scene_tlk: Option<TlkTable> = {
+        let tb_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(vfs.active_dialog_tlk)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if tb_opt is .Some(tb) {
+            try { Option.Some(parse_tlk(tb)?) } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+        } else {
+            Option.None
+        }
+    }
 
     if vfs.read_resource("${mod_low}.git")? is .Some(git_bytes) {
         let git = parse_gff(git_bytes)?
@@ -1373,6 +1486,27 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
                 let plot = (utp.get_u32(0u32, "Plot") ?? 0u32) != 0u32
                 let min1 = (utp.get_u32(0u32, "Min1HP") ?? 0u32) != 0u32
                 let usable = (utp.get_u32(0u32, "Useable") ?? 1u32) != 0u32
+                let has_inventory = (utp.get_u32(0u32, "HasInventory") ?? 0u32) != 0u32
+                let loot_items = Vec.new<ItemInstance>()
+                if has_inventory {
+                    for li in utp.get_list(0u32, "ItemList") {
+                        if utp.get_str(li, "InventoryRes") is .Some(ires) {
+                            let iid = registry.alloc_item(ires, ires, 1i32)
+                            let resolved = resolve_item_from_uti(vfs, rpg_tables, scene_tlk, ires, iid, 0i32)
+                            let merged = for existing in mut loot_items {
+                                if existing.resref == resolved.resref && existing.equipable_slots == 0u32 {
+                                    existing.stack_size = existing.stack_size + resolved.stack_size
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !merged {
+                                loot_items.push(move resolved)
+                            }
+                        }
+                    }
+                }
                 let hooks = extract_utp_hooks(utp)
 
                 let dyn_opt = upload_dynamic_model(vfs, mdl_name, "", white_tex, grey_tex, mut tex_cache, mut anim_lib)?
@@ -1427,6 +1561,8 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
                         is_open: false,
                         usable,
                         locked,
+                        has_inventory,
+                        loot_items,
                         blocker_idx,
                         x,
                         y,
@@ -1592,7 +1728,15 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
                 })
                 if spawn_actor_from_models(
                     vfs,
-                    ActorModelSpec { object_id: n_oid, name: tag, body_mdl: resolved.0, body_tex: resolved.1, head_mdl: resolved.2 },
+                    ActorModelSpec {
+                        object_id: n_oid,
+                        name: tag,
+                        body_mdl: resolved.0,
+                        body_tex: resolved.1,
+                        head_mdl: resolved.2,
+                        appearance_row: app_id.to_u64(),
+                        portrait_resref: "",
+                    },
                     false,
                     false,
                     0u32,
@@ -1622,6 +1766,33 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
             let oy = git.get_f32(si, "YOrientation") ?? 1.0f32
             let yaw = std.f64.atan2(oy.to_f64(), ox.to_f64()).to_f32()
             let tag = git.get_str(si, "Tag") ?? tpl.clone()
+            let has_note = (git.get_u32(si, "HasMapNote") ?? 0u32) != 0u32
+            let note_enabled = (git.get_u32(si, "MapNoteEnabled") ?? 1u32) != 0u32
+            let map_note = ""
+            if has_note && note_enabled {
+                if git.get_loc_string(si, "MapNote") is .Some((sr, inl)) {
+                    if inl != "" {
+                        map_note = inl
+                    } else if sr != 0xFFFF_FFFFu32 {
+                        if scene_tlk is .Some(t) {
+                            map_note = t.get_text(sr) ?? ""
+                        }
+                    }
+                }
+                if map_note == "" && tpl != "" {
+                    if load_optional_gff(vfs, "${tpl}.utw")? is .Some(utw) {
+                        if utw.get_loc_string(0u32, "MapNote") is .Some((sr, inl)) {
+                            if inl != "" {
+                                map_note = inl
+                            } else if sr != 0xFFFF_FFFFu32 {
+                                if scene_tlk is .Some(t) {
+                                    map_note = t.get_text(sr) ?? ""
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let wp_idx = waypoints.len()
             let wid = registry.register(ObjectInit {
                 kind: .Waypoint,
@@ -1650,7 +1821,7 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
                 y,
                 z,
                 yaw,
-                map_note: "",
+                map_note,
             })
         }
 
@@ -1833,6 +2004,40 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
                 active_src,
             })
         }
+
+        // 5h. Static Dialogue Cameras (`CameraList`)
+        for ci in git.get_list(0u32, "CameraList") {
+            let cid = git.get_i32(ci, "CameraID") ?? -1i32
+            let pos = git.get_vec3(ci, "Position") ?? (0.0f32, 0.0f32, 0.0f32)
+            let fov = git.get_f32(ci, "FieldOfView") ?? 55.0f32
+            let height = git.get_f32(ci, "Height") ?? 0.0f32
+            let pitch = git.get_f32(ci, "Pitch") ?? 0.0f32
+            let qw = 1.0f32
+            let qx = 0.0f32
+            let qy = 0.0f32
+            let qz = 0.0f32
+            if git.structs[ci.to_u64()].find_field("Orientation") is .Some(ofi) {
+                if git.structs[ci.to_u64()].fields[ofi].value is .Orientation { x: ox, y: oy, z: oz, w: ow } {
+                    qw = ow
+                    qx = ox
+                    qy = oy
+                    qz = oz
+                }
+            }
+            cameras.push(WorldCamera {
+                camera_id: cid,
+                x: pos.0,
+                y: pos.1,
+                z: pos.2,
+                qw,
+                qx,
+                qy,
+                qz,
+                fov,
+                height,
+                pitch,
+            })
+        }
     }
 
     let trigger_count = triggers.len()
@@ -1860,6 +2065,8 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
 
     LoadedScene {
         module_name: mod_low.clone(),
+        white_tex,
+        grey_tex,
         spawn_x,
         spawn_y,
         spawn_z: spawn_z + 1.65f32,
@@ -1878,6 +2085,8 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
             module_obj_id,
             area_obj_id,
             player_obj_id,
+            active_leader_idx: 0u64,
+            solo_mode: false,
             registry,
             actors,
             doors,
@@ -1885,6 +2094,8 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
             waypoints,
             triggers,
             sound_emitters,
+            cameras,
+            area_map,
             walkmesh,
             anim_lib,
             music_src,
@@ -1896,4 +2107,167 @@ pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs 
             active_transition_waypoint: "",
         },
     }
+}
+
+/// Synchronize an actor's 3D body armor variation (`modela`..`modelj`) and `rhand`/`lhand`/`gogglehook`
+/// weapon/headgear attachments from their `CharacterSheet.equipment`.
+pub fn sync_actor_equipment_visuals(
+    vfs: Vfs,
+    white_tex: u32,
+    grey_tex: u32,
+    mut world: WorldState,
+    actor_idx: u64,
+    sheet: CharacterSheet,
+) needs { std.sys.Fs, GpuHostSys } {
+    if actor_idx >= world.actors.len() {
+        return
+    }
+    let tex_cache = Map.new<str, (u32, u32, bool)>()
+
+    // 1. Update body armor model/texture variation if body slot changed.
+    let app_opt: Option<TwoDaTable> = try { load_optional_2da(vfs, "appearance.2da")? } catch { std.sys.IoError { .. } => Option.None }
+    if app_opt is .Some(a2da) {
+        let app_row = if sheet.appearance_row > 0u64 { sheet.appearance_row } else { world.actors[actor_idx].appearance_row }
+        let var_idx: u8 = if sheet.equipment.body is .Some(arm) {
+            if arm.body_variation >= 1u8 && arm.body_variation <= 9u8 { arm.body_variation } else { 2u8 }
+        } else {
+            1u8 // `modela` / `modelb` clothes
+        }
+        let (mcol, tcol) = match var_idx {
+            1u8 => ("modelb", "texb")
+            2u8 => ("modelc", "texc")
+            3u8 => ("modeld", "texd")
+            4u8 => ("modele", "texe")
+            5u8 => ("modelf", "texf")
+            6u8 => ("modelg", "texg")
+            7u8 => ("modelh", "texh")
+            8u8 => ("modeli", "texi")
+            9u8 => ("modelj", "texj")
+            _ => ("modela", "texa")
+        }
+        let body_mdl = a2da.cell(app_row, mcol) ?? (a2da.cell(app_row, "modelb") ?? (a2da.cell(app_row, "modela") ?? ""))
+        let body_tex = a2da.cell(app_row, tcol) ?? ""
+        if body_mdl != "" && ascii_lower(body_mdl) != ascii_lower(world.actors[actor_idx].body.model.name) {
+            let dyn_opt: Option<UploadedDynamicModel> = try {
+                upload_dynamic_model(vfs, body_mdl, body_tex, white_tex, grey_tex, mut tex_cache, mut world.anim_lib)?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            if dyn_opt is .Some(new_body) {
+                world.actors[actor_idx].body = move new_body
+            }
+        }
+    }
+
+    // 2. Right hand weapon (`rhand` hook)
+    let rw_opt = sheet.equipment.get_slot(EQUIP_SLOT_RWEAPON)
+    world.actors[actor_idx].right_weapon = if rw_opt is .Some(rw) {
+        if rw.weapon_model != "" {
+            try {
+                upload_dynamic_model(vfs, rw.weapon_model, "", white_tex, grey_tex, mut tex_cache, mut world.anim_lib)?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    // 3. Left hand weapon (`lhand` hook)
+    let lw_opt = sheet.equipment.get_slot(EQUIP_SLOT_LWEAPON)
+    world.actors[actor_idx].left_weapon = if lw_opt is .Some(lw) {
+        if lw.weapon_model != "" {
+            try {
+                upload_dynamic_model(vfs, lw.weapon_model, "", white_tex, grey_tex, mut tex_cache, mut world.anim_lib)?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    // 4. Headgear (`gogglehook`)
+    let hg_opt = sheet.equipment.get_slot(EQUIP_SLOT_HEAD)
+    world.actors[actor_idx].headgear = if hg_opt is .Some(hg) {
+        if hg.weapon_model != "" {
+            try {
+                upload_dynamic_model(vfs, hg.weapon_model, "", white_tex, grey_tex, mut tex_cache, mut world.anim_lib)?
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Upload a standalone animated 3D model (Main Menu background scene or Chargen character preview).
+pub fn upload_standalone_dynamic_model(
+    vfs: Vfs,
+    model_name: str,
+    tex_override: str,
+    white_tex: u32,
+    grey_tex: u32,
+    mut anim_lib: AnimLibrary,
+) -> Option<UploadedDynamicModel> needs { std.sys.Fs, GpuHostSys } {
+    let tex_cache = Map.new<str, (u32, u32, bool)>()
+    try {
+        upload_dynamic_model(vfs, model_name, tex_override, white_tex, grey_tex, mut tex_cache, mut anim_lib)?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+}
+
+/// Upload a standalone 3D character (body + head) from an `appearance.2da` row for Chargen / Equipment preview.
+pub fn upload_preview_character(
+    vfs: Vfs,
+    app_row: u64,
+    body_tex_var: u8,
+    white_tex: u32,
+    grey_tex: u32,
+    mut anim_lib: AnimLibrary,
+) -> Option<(UploadedDynamicModel, Option<UploadedDynamicModel>)> needs { std.sys.Fs, GpuHostSys } {
+    let app_opt: Option<TwoDaTable> = try { load_optional_2da(vfs, "appearance.2da")? } catch { std.sys.IoError { .. } => Option.None }
+    let heads_opt: Option<TwoDaTable> = try { load_optional_2da(vfs, "heads.2da")? } catch { std.sys.IoError { .. } => Option.None }
+    let (body_mdl, body_tex_raw, head_mdl) = if app_opt is .Some(a2da) {
+        let r = resolve_appearance_models(a2da, heads_opt, app_row)
+        if r.0 != "" { r } else { ("pfbbl", "", "pfhc01") }
+    } else {
+        ("pfbbl", "", "pfhc01")
+    }
+    let body_tex = if body_tex_raw != "" && body_tex_var > 0u8 {
+        let suf = if body_tex_var < 10u8 { "0$body_tex_var" } else { "$body_tex_var" }
+        let cand = "${ascii_lower(body_tex_raw)}$suf"
+        if vfs.provenance("${cand}.tpc").is_some() || vfs.provenance("${cand}.tga").is_some() {
+            cand
+        } else {
+            body_tex_raw
+        }
+    } else {
+        body_tex_raw
+    }
+    let tex_cache = Map.new<str, (u32, u32, bool)>()
+    let body_opt: Option<UploadedDynamicModel> = try {
+        upload_dynamic_model(vfs, body_mdl, body_tex, white_tex, grey_tex, mut tex_cache, mut anim_lib)?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(body) = body_opt else { return .None }
+    let head: Option<UploadedDynamicModel> = if head_mdl != "" {
+        try {
+            upload_dynamic_model(vfs, head_mdl, "", white_tex, grey_tex, mut tex_cache, mut anim_lib)?
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+    } else {
+        .None
+    }
+    .Some((move body, move head))
 }

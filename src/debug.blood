@@ -474,6 +474,66 @@ pub fn DebugSession.tick_mirror_and_heartbeat(
     }
 }
 
+/// Capture an on-demand `F10` QA snapshot while on a shell screen (Main Menu or Character Creation).
+pub fn DebugSession.capture_screen_snapshot(
+    mut sess: DebugSession,
+    screen_name: str,
+    detail: str,
+    frame: u64,
+    now_ns: u64,
+) -> Option<str> needs { GpuHostSys, KlLog } {
+    if !sess.enabled {
+        return .None
+    }
+    sess.snap_counter = sess.snap_counter + 1u64
+    let ts_ms = if now_ns >= sess.start_ns { (now_ns - sess.start_ns) / 1_000_000u64 } else { 0u64 }
+    let json_text = "{\n  \"screen\": \"${json_escape(screen_name)}\",\n  \"detail\": \"${json_escape(detail)}\",\n  \"frame\": $frame,\n  \"ts_ms\": $ts_ms\n}\n"
+
+    let latest_png = std.path.join(sess.debug_dir, "latest_frame.png")
+    let latest_json = std.path.join(sess.debug_dir, "latest_state.json")
+    let numbered_png = std.path.join(sess.debug_dir, "snap_${sess.snap_counter}.png")
+    let numbered_json = std.path.join(sess.debug_dir, "snap_${sess.snap_counter}.json")
+
+    let ok_png = GpuHostSys.save_screenshot_png(std.bytes.of_str(latest_png))
+    let _ok_png2 = GpuHostSys.save_screenshot_png(std.bytes.of_str(numbered_png))
+    let _ok_j1 = GpuHostSys.write_file_atomic(std.bytes.of_str(latest_json), std.bytes.of_str(json_text))
+    let _ok_j2 = GpuHostSys.write_file_atomic(std.bytes.of_str(numbered_json), std.bytes.of_str(json_text))
+
+    kl_log_info(
+        "debug.snapshot",
+        "captured screen QA snapshot",
+        [
+            .UInt { key: "snap_id", val: sess.snap_counter },
+            .Str { key: "screen", val: screen_name.clone() },
+            .Str { key: "png", val: latest_png.clone() },
+            .Bool { key: "ok", val: ok_png != 0u32 },
+        ],
+    )
+    if ok_png != 0u32 { .Some(latest_png) } else { .None }
+}
+
+/// Refresh `live.png` + `live_state.json` on shell screens (Main Menu / Chargen) when `F9` Live Mirror is ON.
+pub fn DebugSession.tick_screen_mirror(
+    mut sess: DebugSession,
+    screen_name: str,
+    detail: str,
+    frame: u64,
+    now_ns: u64,
+) needs { GpuHostSys } {
+    if !sess.enabled || !sess.mirror_enabled {
+        return
+    }
+    if now_ns >= sess.last_mirror_ns + sess.mirror_interval_ns {
+        sess.last_mirror_ns = now_ns
+        let ts_ms = if now_ns >= sess.start_ns { (now_ns - sess.start_ns) / 1_000_000u64 } else { 0u64 }
+        let json_text = "{\n  \"screen\": \"${json_escape(screen_name)}\",\n  \"detail\": \"${json_escape(detail)}\",\n  \"frame\": $frame,\n  \"ts_ms\": $ts_ms\n}\n"
+        let live_png = std.path.join(sess.debug_dir, "live.png")
+        let live_json = std.path.join(sess.debug_dir, "live_state.json")
+        let _ok_p = GpuHostSys.save_screenshot_png(std.bytes.of_str(live_png))
+        let _ok_j = GpuHostSys.write_file_atomic(std.bytes.of_str(live_json), std.bytes.of_str(json_text))
+    }
+}
+
 /// Format a floating-point coordinate to 2 fixed decimal places (e.g. `-41.90`) for jitter-free HUD display.
 pub fn format_f32_fixed2(v: f32) -> str {
     let neg = v < 0.0f32

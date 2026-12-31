@@ -1,6 +1,6 @@
 namespace klotor
 
-/// Options for launching the interactive or headless 3D module viewer.
+/// Options for launching the interactive or headless 3D module viewer (`klotor view`).
 pub struct ViewerOptions {
     pub module_name: str
     pub screenshot_path: str
@@ -10,7 +10,27 @@ pub struct ViewerOptions {
     pub enable_scripts: bool
     pub pc_appearance: str
     pub lip_resref: str
+    pub initial_screen: str
+    pub initial_dlg: str
     pub debug_opts: DebugOptions
+}
+
+/// Options for launching the full game experience (`klotor play` / bare `klotor`).
+pub struct PlayOptions {
+    pub screen: str
+    pub screenshot_path: str
+    pub frames_str: str
+    pub debug_opts: DebugOptions
+}
+
+/// Active sub-mode inside live module gameplay.
+@derive(Copy, Eq, Show)
+priv enum InGameMode {
+    Explore
+    Dialogue
+    Panel
+    Container(u64)
+    PauseOptions
 }
 
 /// Right-handed Z-up perspective projection for SDL_GPU (Vulkan/D3D/Metal NDC: Z in [0, 1]).
@@ -54,11 +74,57 @@ priv fn mat4_look_at_zup(
     ]
 }
 
+/// Unproject screen pixel `(sx, sy)` into a normalized 3D world ray direction from the active Z-up camera.
+priv fn unproject_screen_ray(
+    sx: f32, sy: f32, vw: f32, vh: f32,
+    fx: f32, fy: f32, fz: f32,
+    fov_y_rad: f32,
+) -> (f32, f32, f32) {
+    let rx_raw = fy
+    let ry_raw = -fx
+    let rlen = std.f32.sqrt(rx_raw * rx_raw + ry_raw * ry_raw)
+    let (rx, ry) = if rlen > 0.0001f32 { (rx_raw / rlen, ry_raw / rlen) } else { (1.0f32, 0.0f32) }
+    let ux = ry * fz
+    let uy = -rx * fz
+    let uz = rx * fy - ry * fx
+
+    let ndc_x = (sx / (if vw > 1.0f32 { vw } else { 1280.0f32 })) * 2.0f32 - 1.0f32
+    let ndc_y = 1.0f32 - (sy / (if vh > 1.0f32 { vh } else { 720.0f32 })) * 2.0f32
+    let half_h = std.f64.tan(fov_y_rad.to_f64() * 0.5).to_f32()
+    let aspect = (if vw > 1.0f32 { vw } else { 1280.0f32 }) / (if vh > 1.0f32 { vh } else { 720.0f32 })
+    let half_w = half_h * aspect
+
+    let dx = fx + rx * (ndc_x * half_w) + ux * (ndc_y * half_h)
+    let dy = fy + ry * (ndc_x * half_w) + uy * (ndc_y * half_h)
+    let dz = fz + uz * (ndc_y * half_h)
+    let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if len > 0.0001f32 { (dx / len, dy / len, dz / len) } else { (fx, fy, fz) }
+}
+
 /// Read a compiled shader file (`.spv` on Vulkan/Linux/Windows, or `.dxil` on D3D12-only Windows).
 priv fn read_shader_binary(base_name: str) -> Vec<u8> needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
     let ext = if GpuHostSys.shader_format() == 1u32 { "dxil" } else { "spv" }
     let path = std.path.join("shaders", "${base_name}.${ext}")
     std.sys.Fs.read(path)?
+}
+
+/// Load all 4 KlotOR shader pipelines (`room`, `skinned`, `video`, `ui`).
+priv fn load_all_gpu_shaders() -> bool needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
+    let vert_spv = read_shader_binary("room.vert")?
+    let frag_spv = read_shader_binary("room.frag")?
+    let skin_vert_spv = read_shader_binary("skinned.vert")?
+    let vid_vert_spv = read_shader_binary("video.vert")?
+    let vid_frag_spv = read_shader_binary("video.frag")?
+    let ui_vert_spv = read_shader_binary("ui.vert")?
+    let ui_frag_spv = read_shader_binary("ui.frag")?
+    let part_vert_spv = read_shader_binary("particle.vert")?
+
+    if GpuHostSys.load_shaders(vert_spv.view_of(), frag_spv.view_of()) == 0u32 { return false }
+    if GpuHostSys.load_skinned_shader(skin_vert_spv.view_of(), frag_spv.view_of()) == 0u32 { return false }
+    let _ok_vid = GpuHostSys.load_video_shaders(vid_vert_spv.view_of(), vid_frag_spv.view_of())
+    if GpuHostSys.load_ui_shaders(ui_vert_spv.view_of(), ui_frag_spv.view_of()) == 0u32 { return false }
+    let _ok_part = GpuHostSys.load_particle_shaders(part_vert_spv.view_of(), ui_frag_spv.view_of())
+    true
 }
 
 /// Submit one dynamic (rigid-animated or GPU-skinned) model using its evaluated pose.
@@ -193,7 +259,6 @@ priv fn fire_module_startup_scripts(
         let _o = rt.run_script(vfs, mut world, mut session, area_enter, ctx)
     }
 
-    // Fire creature OnSpawn scripts
     let spawn_list = Vec.new<(u32, str)>()
     for e in world.registry.entries {
         if e.alive && e.kind == .Creature && e.hooks.on_spawn != "" {
@@ -205,11 +270,10 @@ priv fn fire_module_startup_scripts(
         let _o = rt.run_script(vfs, mut world, mut session, pair.1, ctx)
     }
 
-    // Flush immediate 0-delay AssignCommand/DelayCommand closures
     rt.step_runtime(vfs, mut world, mut session, 0.0f32, false)
 }
 
-/// Play a script-queued Bink `.bik` movie inline inside the live viewer (`Space` skips without quitting).
+/// Play a script-queued or menu-selected Bink `.bik` movie inline (`Space` skips without quitting).
 priv fn play_inline_movie(vfs: Vfs, movie_name: str) -> bool needs {
     std.sys.Stdio,
     GpuHostSys,
@@ -232,7 +296,7 @@ priv fn play_inline_movie(vfs: Vfs, movie_name: str) -> bool needs {
     let fps_den = if info[3] > 0u32 { info[3] } else { 1u32 }
     let frame_ns: u64 = (1_000_000_000u64 * fps_den.to_u64()) / fps_num.to_u64()
     std.sys.Stdio.write_out("  [movie] Playing '$movie_name' (press Space to skip)...\n")?
-    kl_log_info("video.open", "playing script-queued movie inline", [.Str { key: "movie", val: movie_name.clone() }])
+    kl_log_info("video.open", "playing movie inline", [.Str { key: "movie", val: movie_name.clone() }])
 
     let rgba = std.bytes.Bytes.zeroed(vid_w.to_u64() * vid_h.to_u64() * 4u64)
     let rgba_vec = std.bytes.Bytes.into_vec(move rgba)
@@ -242,22 +306,17 @@ priv fn play_inline_movie(vfs: Vfs, movie_name: str) -> bool needs {
         return true
     }
 
-    let input: [f32; 17] = [
-        0.0f32, 0.0f32, 0.0f32, 1.0f32,
-        0.0f32, 0.0f32, 1280.0f32, 720.0f32,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-    ]
     let vid_aspect = vid_w.to_f32() / (if vid_h > 0u32 { vid_h.to_f32() } else { 1.0f32 })
     let next_due_ns = GpuHostSys.now_ns()
     let keep_running = true
 
     while true {
-        if GpuHostSys.poll_input(mut input) == 0u32 {
+        let inp = poll_ui_input_frame()
+        if !inp.keep_running {
             keep_running = false
             break
         }
-        // Space (`input[2] > 0.5`) skips the cutscene without quitting the viewer
-        if input[2] > 0.5f32 {
+        if inp.has_key(KL_KEY_SPACE) || inp.has_key(KL_KEY_ESC) || inp.left_pressed {
             std.sys.Stdio.write_out("  [movie] Skipped '$movie_name'\n")?
             break
         }
@@ -265,10 +324,9 @@ priv fn play_inline_movie(vfs: Vfs, movie_name: str) -> bool needs {
             break
         }
         let _u = GpuHostSys.update_texture_rgba8(tex_id, vid_w, vid_h, rgba_vec.view_of())
-        let vw = if input[6] > 1.0f32 { input[6] } else { 1280.0f32 }
-        let vh = if input[7] > 1.0f32 { input[7] } else { 720.0f32 }
+        GpuHostSys.ui_clear()
         if GpuHostSys.begin_frame(0.0f32, 0.0f32, 0.0f32, 1.0f32) != 0u32 {
-            GpuHostSys.draw_fullscreen_tex(tex_id, vid_aspect, vw / vh)
+            GpuHostSys.draw_fullscreen_tex(tex_id, vid_aspect, inp.vw / inp.vh)
             GpuHostSys.end_frame()
         }
         next_due_ns = next_due_ns + frame_ns
@@ -309,12 +367,51 @@ priv fn teleport_party_to_waypoint(mut world: WorldState, waypoint_tag: str) {
     }
 }
 
-/// Launch the interactive or headless SDL3 `SDL_GPU` + OpenAL Soft viewer for a KotOR 2 module.
-pub fn run_module_viewer(
+/// Seed starter KotOR 2 inventory items & journal sample when beginning a fresh session so
+/// Inventory & Equipment screens have authentic `.uti` items immediately.
+priv fn seed_starter_gear_if_empty(
+    vfs: Vfs,
+    tables: RpgTables,
+    tlk: Option<TlkTable>,
+    mut session: SessionState,
+    mut world: WorldState,
+) needs { std.sys.Fs } {
+    if !session.party_inventory.is_empty() {
+        return
+    }
+    let starters: [str; 5] = ["w_melee_01", "w_blaste_01", "a_robe_01", "g_i_medeqpmnt01", "g_i_secspike01"]
+    for st in starters {
+        if vfs.provenance("${st}.uti").is_some() {
+            let oid = world.registry.alloc_item(st, st, 1i32)
+            let it = resolve_item_from_uti(vfs, tables, tlk, st, oid, 1i32)
+            session.add_party_item(move it)
+        }
+    }
+}
+
+priv fn parse_initial_panel(screen: str) -> Option<PanelKind> {
+    let low = ascii_lower(screen)
+    if low == "inventory" || low == "inv" { return .Some(.Inventory) }
+    if low == "equip" || low == "equipment" { return .Some(.Equipment) }
+    if low == "journal" || low == "jrl" { return .Some(.Journal) }
+    if low == "messages" || low == "msg" { return .Some(.Messages) }
+    if low == "character" || low == "char" || low == "character:feats" || low == "character:powers" { return .Some(.Character) }
+    if low == "map" { return .Some(.Map) }
+    .None
+}
+
+/// Core interactive & headless module simulation + 3D + 2D `.gui` gameplay loop.
+/// Returns `true` if the user requested "Return to Main Menu", `false` to exit.
+priv fn run_in_game_session(
     install: VerifiedInstall,
     move vfs: Vfs,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+    tables: RpgTables,
+    mut ui: UiRenderer,
     opts: ViewerOptions,
-) -> u8 needs {
+    allow_return_to_menu: bool,
+) -> bool needs {
     std.sys.Fs,
     std.sys.Stdio,
     GpuHostSys,
@@ -331,48 +428,31 @@ pub fn run_module_viewer(
     }
     let max_frames = if target_frames == 0u64 { 1u64 } else { target_frames }
 
-    let title = std.bytes.of_str("KlotOR — ${opts.module_name}")
-    let ok_init = GpuHostSys.init(1280u32, 720u32, if headless { 1u32 } else { 0u32 }, title)
-    if ok_init == 0u32 {
-        std.sys.Stdio.eprintln("klotor: failed to initialize SDL3 SDL_GPU host")
-        return 1u8
-    }
-
-    let _ok_audio = AudioHostSys.init(if headless { 1u32 } else { 0u32 })
-
-    let vert_spv = read_shader_binary("room.vert")?
-    let frag_spv = read_shader_binary("room.frag")?
-    let skin_vert_spv = read_shader_binary("skinned.vert")?
-    let vid_vert_spv = read_shader_binary("video.vert")?
-    let vid_frag_spv = read_shader_binary("video.frag")?
-    if GpuHostSys.load_shaders(vert_spv.view_of(), frag_spv.view_of()) == 0u32
-        || GpuHostSys.load_skinned_shader(skin_vert_spv.view_of(), frag_spv.view_of()) == 0u32
-    {
-        AudioHostSys.shutdown()
-        GpuHostSys.shutdown()
-        std.sys.Stdio.eprintln("klotor: failed to load shaders (run ./scripts/build_shaders.sh or scripts/build_shaders.ps1)")
-        return 1u8
-    }
-    let _ok_vid = GpuHostSys.load_video_shaders(vid_vert_spv.view_of(), vid_frag_spv.view_of())
-
     let active_vfs = move vfs
-    let sess_init = init_session_from_vfs(active_vfs)?
-    let session = move sess_init.0
-    let rt = ScriptRuntime.new(opts.enable_scripts, move sess_init.1)
-
+    let pc_app_str = if opts.pc_appearance != "" {
+        opts.pc_appearance.clone()
+    } else if session.pc_sheet.appearance_row > 0u64 {
+        "${session.pc_sheet.appearance_row}"
+    } else {
+        ""
+    }
     let scene = load_module_scene(
         active_vfs,
         SceneLoadOptions {
             module_name: opts.module_name.clone(),
             spawn_party: opts.spawn_party,
-            pc_appearance: opts.pc_appearance.clone(),
+            pc_appearance: pc_app_str.clone(),
         },
     )?
+    if !scene.world.actors.is_empty() {
+        scene.world.actors[0].name = session.pc_sheet.name.clone()
+        scene.world.actors[0].portrait_resref = session.pc_sheet.portrait.clone()
+    }
+    seed_starter_gear_if_empty(active_vfs, tables, rt.tlk, mut session, mut scene.world)
+    sync_actor_equipment_visuals(active_vfs, scene.white_tex, scene.grey_tex, mut scene.world, 0u64, session.pc_sheet)
+
     std.sys.Stdio.write_out(
         "Loaded ${scene.module_name}: ${scene.room_count} rooms, ${scene.placeable_count} placeables, ${scene.door_count} doors, ${scene.npc_count} NPCs, ${scene.waypoint_count} waypoints, ${scene.trigger_count} triggers, ${scene.sound_emitter_count} sound emitters, ${scene.texture_count} textures\n"
-    )?
-    std.sys.Stdio.write_out(
-        "Camera spawn: (${scene.spawn_x}, ${scene.spawn_y}, ${scene.spawn_z}) yaw=${scene.spawn_yaw} | scripts=${opts.enable_scripts}\n"
     )?
 
     if opts.enable_scripts {
@@ -393,12 +473,49 @@ pub fn run_module_viewer(
     }
 
     let cam_mode_low = ascii_lower(opts.camera_mode)
-    let third_person = if cam_mode_low == "third" {
-        true
-    } else if cam_mode_low == "free" {
-        false
-    } else {
-        !headless
+    let third_person = cam_mode_low != "free"
+
+    let mode: InGameMode = .Explore
+    let panel_state = PanelUiState.new(.Inventory)
+    let active_dlg: Option<DialogueSession> = .None
+    let script_bark_text = ""
+    let script_bark_timer: f32 = 0.0f32
+    let paused = false
+    let selected_target = OBJECT_INVALID
+    let hovered_target = OBJECT_INVALID
+
+    if parse_initial_panel(opts.initial_screen) is .Some(pk) {
+        panel_state = PanelUiState.new(pk)
+        let low_init = ascii_lower(opts.initial_screen)
+        if low_init == "character:feats" {
+            panel_state.char_subtab = 1u8
+        } else if low_init == "character:powers" {
+            panel_state.char_subtab = 2u8
+        }
+        mode = .Panel
+        // Ensure Journal has a real `global.jrl` quest when inspecting Journal headlessly on a fresh module
+        if pk == .Journal && session.journal.is_empty() {
+            session.set_journal("tutorial_heal_pc", 10i32)
+        }
+    } else if ascii_lower(opts.initial_screen) == "pause" {
+        mode = .PauseOptions
+    }
+    if opts.initial_dlg != "" {
+        let want_dlg = ascii_lower(opts.initial_dlg)
+        let owner_id = for ent in scene.world.registry.entries {
+            if ent.alive && ent.conversation == want_dlg {
+                break ent.id
+            }
+        } else {
+            if scene.world.actors.len() > 1u64 { scene.world.actors[1].object_id } else { scene.world.area_obj_id }
+        }
+        if start_dialogue_session(active_vfs, opts.initial_dlg, owner_id, scene.world.player_obj_id, mut scene.world, mut session, mut rt) is .Some(ds) {
+            let is_bark = ds.dlg.conversation_type == DLG_TYPE_BARK
+            active_dlg = .Some(move ds)
+            if !is_bark {
+                mode = .Dialogue
+            }
+        }
     }
 
     let cam_x = scene.spawn_x
@@ -412,25 +529,14 @@ pub fn run_module_viewer(
     let show_walkmesh = false
 
     let debug_sess = DebugSession.start(opts.debug_opts, GpuHostSys.now_ns())
-    if debug_sess.enabled {
-        let log_p = std.path.join(debug_sess.debug_dir, "events.jsonl")
-        let mirror_s = if debug_sess.mirror_enabled { "ON" } else { "OFF (F9 to toggle)" }
-        std.sys.Stdio.write_out(
-            "[DEBUG QA] dir=${debug_sess.debug_dir} | log=$log_p | F10=snapshot (latest_frame.png + latest_state.json) | F9=live mirror [$mirror_s]\n"
-        )?
-    }
-
-    let input: [f32; 17] = [
-        0.0f32, 0.0f32, 0.0f32, 1.0f32,
-        0.0f32, 0.0f32, 1280.0f32, 720.0f32,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-    ]
+    let char_rig = CharacterPanelRig.load(active_vfs)
     let bone_scratch = Vec.with_capacity<f32>(MAX_SKIN_BONES * 16u64)
     let last_ns = GpuHostSys.now_ns()
     let frame: u64 = 0u64
+    let return_to_menu = false
 
     while true {
-        // Play or drain script-queued Bink movies before the next frame
+        // 1. Drain script-queued Bink movies
         if !rt.pending_movies.is_empty() {
             let mqueue = Vec.new<str>()
             while !rt.pending_movies.is_empty() {
@@ -448,12 +554,10 @@ pub fn run_module_viewer(
                 }
             }
             last_ns = GpuHostSys.now_ns()
-            if quit_from_movie {
-                break
-            }
+            if quit_from_movie { break }
         }
 
-        // Process script-triggered `StartNewModule` transition (preserving `SessionState`)
+        // 2. Process script-triggered `StartNewModule` transitions
         if rt.pending_transition is .Some(tr) {
             let next_mod = ascii_lower(tr.module_name)
             let dest_wp = tr.waypoint.clone()
@@ -474,11 +578,18 @@ pub fn run_module_viewer(
                 SceneLoadOptions {
                     module_name: next_mod,
                     spawn_party: opts.spawn_party,
-                    pc_appearance: opts.pc_appearance.clone(),
+                    pc_appearance: pc_app_str.clone(),
                 },
             )?
+            if !scene.world.actors.is_empty() {
+                scene.world.actors[0].name = session.pc_sheet.name.clone()
+                scene.world.actors[0].portrait_resref = session.pc_sheet.portrait.clone()
+            }
+            sync_actor_equipment_visuals(active_vfs, scene.white_tex, scene.grey_tex, mut scene.world, 0u64, session.pc_sheet)
             teleport_party_to_waypoint(mut scene.world, dest_wp)
             fire_module_startup_scripts(active_vfs, mut scene.world, mut session, mut rt)
+            active_dlg = .None
+            mode = .Explore
             cam_x = scene.spawn_x
             cam_y = scene.spawn_y
             cam_z = scene.spawn_z
@@ -487,8 +598,32 @@ pub fn run_module_viewer(
             continue
         }
 
-        let keep_going = GpuHostSys.poll_input(mut input)
-        if keep_going == 0u32 {
+        // 3. Consume script-queued `ActionStartConversation` / `BeginConversation`
+        if mode == .Explore && active_dlg.is_none() {
+            if rt.pending_conversation is .Some(pc) {
+                let owner = pc.owner_id
+                let tgt = pc.target_id
+                let dlg_r = pc.dlg_resref.clone()
+                rt.pending_conversation = .None
+                if start_dialogue_session(active_vfs, dlg_r, owner, tgt, mut scene.world, mut session, mut rt) is .Some(ds) {
+                    let is_bark = ds.dlg.conversation_type == DLG_TYPE_BARK
+                    active_dlg = .Some(move ds)
+                    if !is_bark {
+                        mode = .Dialogue
+                    }
+                }
+            }
+        }
+
+        // 3b. Consume script-queued `BarkString` / `ActionBarkString`
+        if rt.pending_bark is .Some((_spk, btxt)) {
+            script_bark_text = expand_dlg_tokens(btxt, session)
+            script_bark_timer = 4.0f32
+            rt.pending_bark = .None
+        }
+
+        let inp = poll_ui_input_frame()
+        if !inp.keep_running {
             break
         }
 
@@ -496,68 +631,109 @@ pub fn run_module_viewer(
         let dt_raw = (now_ns - last_ns).to_f64() / 1_000_000_000.0
         last_ns = now_ns
         let dt = if dt_raw > 0.1 { 0.1f32 } else if dt_raw < 0.0001 { 0.016f32 } else { dt_raw.to_f32() }
+        ui.tick(dt)
+        if script_bark_timer > 0.0f32 {
+            script_bark_timer = script_bark_timer - dt
+            if script_bark_timer <= 0.0f32 { script_bark_text = "" }
+        }
+        if session.toast_timer > 0.0f32 {
+            session.toast_timer = session.toast_timer - dt
+            if session.toast_timer <= 0.0f32 { session.toast_text = "" }
+        }
 
-        if input[8] > 0.5f32 {
-            disable_lightmaps = !disable_lightmaps
-            kl_log_info("render.toggle", "toggled lightmaps", [.Bool { key: "enabled", val: !disable_lightmaps }])
-        }
-        if input[9] > 0.5f32 {
-            show_walkmesh = !show_walkmesh
-            kl_log_info("render.toggle", "toggled walkmesh overlay", [.Bool { key: "visible", val: show_walkmesh }])
-        }
-        if input[10] > 0.5f32 {
+        // Global debug toggles (F3 = Free-Fly, F6 = Walkmesh, F7 = Lightmaps, F9 = Live Mirror, F10 = QA Snapshot)
+        if inp.has_key(KL_KEY_F3) {
             third_person = !third_person
-            let mode_lbl = if third_person { "Third-Person Walkmesh" } else { "Free-Fly Debug" }
-            kl_log_info("camera.mode", "toggled camera mode", [.Str { key: "mode", val: mode_lbl.clone() }])
-            std.sys.Stdio.write_out("Camera mode: $mode_lbl\n")?
+            let ml = if third_person { "Third-Person Walkmesh" } else { "Free-Fly Debug" }
+            kl_log_info("camera.mode", "toggled camera mode via F3", [.Str { key: "mode", val: ml.clone() }])
+            session.push_message("camera", "Camera: $ml", true)
         }
-
-        cam_yaw = cam_yaw - input[4] * 0.003f32
-        if third_person && input[2] != 0.0f32 {
-            cam_yaw = cam_yaw - input[2] * 2.1f32 * dt
+        if inp.has_key(KL_KEY_F6) {
+            show_walkmesh = !show_walkmesh
+            kl_log_info("render.toggle", "toggled walkmesh overlay via F6", [.Bool { key: "visible", val: show_walkmesh }])
         }
-        cam_pitch = cam_pitch - input[5] * 0.003f32
-        if third_person {
-            if cam_pitch > 0.55f32 { cam_pitch = 0.55f32 }
-            if cam_pitch < -1.05f32 { cam_pitch = -1.05f32 }
-        } else {
-            if cam_pitch > 1.35f32 { cam_pitch = 1.35f32 }
-            if cam_pitch < -1.35f32 { cam_pitch = -1.35f32 }
+        if inp.has_key(KL_KEY_F7) {
+            disable_lightmaps = !disable_lightmaps
+            kl_log_info("render.toggle", "toggled lightmaps via F7", [.Bool { key: "enabled", val: !disable_lightmaps }])
         }
-
-        if input[13] != 0.0f32 {
-            if input[13] > 0.0f32 && orbit_dist > last_safe_dist {
-                orbit_dist = last_safe_dist
-            }
-            orbit_dist = orbit_dist - input[13] * 0.55f32
-            if orbit_dist < 0.75f32 { orbit_dist = 0.75f32 }
-            if orbit_dist > 9.5f32 { orbit_dist = 9.5f32 }
-            kl_log_debug(
-                "camera.zoom",
-                "scroll wheel zoom",
-                [.Float { key: "wheel", val: input[13] }, .Float { key: "orbit_dist", val: orbit_dist }, .Float { key: "last_safe_dist", val: last_safe_dist }],
-            )
-        }
-        if input[14] > 0.5f32 && !scene.world.actors.is_empty() {
-            if scene.world.walkmesh.sample_floor(cam_x, cam_y, cam_z) is .Some(hit) {
-                scene.world.set_object_pos(scene.world.actors[0].object_id, cam_x, cam_y, hit.z, scene.world.actors[0].yaw)
-                for ai in 1u64..scene.world.actors.len() {
-                    if !scene.world.actors[ai].is_party { continue }
-                    let side = if scene.world.actors[ai].party_slot == 0u32 { -0.85f32 } else { 0.85f32 }
-                    scene.world.set_object_pos(scene.world.actors[ai].object_id, cam_x + side, cam_y - 0.85f32, hit.z, scene.world.actors[ai].yaw)
-                }
-                third_person = true
-                kl_log_info("debug.drop_pc", "dropped PC and party onto camera floor", [.Float { key: "x", val: cam_x }, .Float { key: "y", val: cam_y }, .Float { key: "z", val: hit.z }])
-                std.sys.Stdio.write_out("Dropped PC + party onto walkmesh at (${cam_x}, ${cam_y}, ${hit.z})\n")?
-            }
-        }
-        if debug_sess.enabled && input[15] > 0.5f32 {
+        if debug_sess.enabled && inp.has_key(KL_KEY_F9) {
             debug_sess.mirror_enabled = !debug_sess.mirror_enabled
             let ms = if debug_sess.mirror_enabled { "ON" } else { "OFF" }
-            kl_log_info("debug.mirror", "toggled live mirror", [.Bool { key: "enabled", val: debug_sess.mirror_enabled }])
             std.sys.Stdio.write_out("  [DEBUG QA] Live mirror (live.png + live_state.json): $ms\n")?
         }
-        let want_qa_snap = debug_sess.enabled && (input[16] > 0.5f32 || (headless && frame + 1u64 >= max_frames))
+        let want_qa_snap = debug_sess.enabled && (inp.has_key(KL_KEY_F10) || (headless && frame + 1u64 >= max_frames))
+
+        // Exploration hotkeys & controls
+        let do_interact = false
+        let interact_oid = OBJECT_INVALID
+        let force_unlock = inp.shift
+
+        if mode == .Explore {
+            if inp.has_key(KL_KEY_ESC) {
+                mode = .PauseOptions
+            } else if inp.has_key(KL_KEY_SPACE) {
+                paused = !paused
+            } else if inp.has_key(KL_KEY_TAB) {
+                let next_l = scene.world.cycle_party_leader()
+                if next_l < scene.world.actors.len() {
+                    session.push_message("party", "Active leader: ${scene.world.actors[next_l].name}", true)
+                }
+            } else if inp.has_key(KL_KEY_U) {
+                panel_state.active_panel = .Equipment
+                mode = .Panel
+            } else if inp.has_key(KL_KEY_I) {
+                panel_state.active_panel = .Inventory
+                mode = .Panel
+            } else if inp.has_key(KL_KEY_C) {
+                panel_state.active_panel = .Character
+                mode = .Panel
+            } else if inp.has_key(KL_KEY_J) {
+                panel_state.active_panel = .Journal
+                mode = .Panel
+            } else if inp.has_key(KL_KEY_B) {
+                panel_state.active_panel = .Messages
+                mode = .Panel
+            } else if inp.has_key(KL_KEY_M) {
+                panel_state.active_panel = .Map
+                mode = .Panel
+            } else if inp.has_key(KL_KEY_F) {
+                do_interact = true
+                interact_oid = selected_target
+            } else if inp.has_key(KL_KEY_T) {
+                if trigger_lip_on_player(active_vfs, opts.lip_resref, mut scene.world, mut lip_audio_cache)? is .Some(ev) {
+                    match ev {
+                        .LipStarted(msg) => session.push_message("lip", msg, true)
+                        .DoorToggled(_) | .TriggerEntered { .. } | .TriggerExited { .. } | .TransitionPrompt(_) => {}
+                    }
+                }
+            } else if inp.has_key(KL_KEY_G) && !scene.world.actors.is_empty() {
+                if scene.world.walkmesh.sample_floor(cam_x, cam_y, cam_z) is .Some(hit) {
+                    scene.world.set_object_pos(scene.world.actors[0].object_id, cam_x, cam_y, hit.z, scene.world.actors[0].yaw)
+                    third_person = true
+                    session.push_message("debug", "Dropped PC onto walkmesh", true)
+                }
+            }
+
+            // Camera orbit & zoom in exploration mode
+            cam_yaw = cam_yaw - inp.mouse_dx * 0.003f32
+            if third_person && inp.move_up != 0.0f32 {
+                cam_yaw = cam_yaw - inp.move_up * 2.1f32 * dt
+            }
+            cam_pitch = cam_pitch - inp.mouse_dy * 0.003f32
+            if third_person {
+                if cam_pitch > 0.55f32 { cam_pitch = 0.55f32 }
+                if cam_pitch < -1.05f32 { cam_pitch = -1.05f32 }
+            } else {
+                if cam_pitch > 1.35f32 { cam_pitch = 1.35f32 }
+                if cam_pitch < -1.35f32 { cam_pitch = -1.35f32 }
+            }
+            if inp.wheel != 0.0f32 {
+                if inp.wheel > 0.0f32 && orbit_dist > last_safe_dist { orbit_dist = last_safe_dist }
+                orbit_dist = orbit_dist - inp.wheel * 0.55f32
+                if orbit_dist < 0.75f32 { orbit_dist = 0.75f32 }
+                if orbit_dist > 9.5f32 { orbit_dist = 9.5f32 }
+            }
+        }
 
         let cp = std.f64.cos(cam_pitch.to_f64()).to_f32()
         let sp = std.f64.sin(cam_pitch.to_f64()).to_f32()
@@ -569,52 +745,313 @@ pub fn run_module_viewer(
         let rx = sy
         let ry = -cy
 
-        // Interactive actions: F (authentic Locked enforcement) / Shift+F (force-unlock override)
-        if input[11] > 0.5f32 {
-            let force_unlock = input[3] > 1.5f32
-            let (ix, iy, iz) = if third_person && !scene.world.actors.is_empty() {
-                (scene.world.actors[0].x, scene.world.actors[0].y, scene.world.actors[0].z)
-            } else {
-                (cam_x, cam_y, cam_z)
+        // Advance simulation when exploring (and not tactically paused) or during dialogue animations
+        let sim_dt = if mode == .Explore && !paused {
+            dt
+        } else if mode == .Dialogue {
+            dt
+        } else {
+            0.0f32
+        }
+
+        if sim_dt > 0.0f32 {
+            let p_dx = 0.0f32
+            let p_dy = 0.0f32
+            let running = false
+            if mode == .Explore {
+                if third_person {
+                    let fxy_len = std.f32.sqrt(cy * cy + sy * sy)
+                    let hx = if fxy_len > 0.001f32 { cy / fxy_len } else { 1.0f32 }
+                    let hy = if fxy_len > 0.001f32 { sy / fxy_len } else { 0.0f32 }
+                    p_dx = hx * inp.move_fwd + rx * inp.move_right
+                    p_dy = hy * inp.move_fwd + ry * inp.move_right
+                    running = inp.speed_mult > 1.5f32
+                } else {
+                    let spd = 6.5f32 * inp.speed_mult * sim_dt
+                    cam_x = cam_x + (fx * inp.move_fwd + rx * inp.move_right) * spd
+                    cam_y = cam_y + (fy * inp.move_fwd + ry * inp.move_right) * spd
+                    cam_z = cam_z + (fz * inp.move_fwd + inp.move_up) * spd
+                }
             }
-            let inter = scene.world.interact_nearest(ix, iy, iz, force_unlock)
+
+            let events = scene.world.step(sim_dt, p_dx, p_dy, running)
+            for ev in events {
+                match ev {
+                    .TriggerEntered { object_id, tag, script } => {
+                        if rt.enabled && script != "" {
+                            let ctx = ScriptContext.for_object(script, object_id)
+                            ctx.entering_obj = scene.world.player_obj_id
+                            let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
+                        }
+                        kl_log_debug("trigger.enter", "trigger entered", [.Str { key: "tag", val: tag.clone() }])
+                    }
+                    .TriggerExited { object_id, script, .. } => {
+                        if rt.enabled && script != "" {
+                            let ctx = ScriptContext.for_object(script, object_id)
+                            ctx.exiting_obj = scene.world.player_obj_id
+                            let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
+                        }
+                    }
+                    .TransitionPrompt(msg) => session.push_message("transition", msg, true)
+                    .DoorToggled(_) | .LipStarted(_) => {}
+                }
+            }
+            if rt.enabled {
+                rt.step_runtime(active_vfs, mut scene.world, mut session, sim_dt, false)
+            }
+        }
+
+        // Advance active DialogueSession (including non-blocking Bark)
+        match move active_dlg {
+            .Some(ds) => {
+                ds.step(dt, active_vfs, mut scene.world, mut session, mut rt)
+                let still_active = ds.active
+                active_dlg = if still_active { .Some(move ds) } else { .None }
+                if !still_active && mode == .Dialogue {
+                    mode = .Explore
+                }
+            }
+            .None => {
+                active_dlg = .None
+            }
+        }
+
+        // Compute active 3D camera (Dialogue cinematic camera -> Third-person follow -> Free-fly)
+        let leader_idx = if scene.world.active_leader_idx < scene.world.actors.len() { scene.world.active_leader_idx } else { 0u64 }
+        let cam_fov = 1.0472f32
+        let view_ex = cam_x
+        let view_ey = cam_y
+        let view_ez = cam_z
+        let view_fx = fx
+        let view_fy = fy
+        let view_fz = fz
+
+        if mode == .Dialogue {
+            if active_dlg is .Some(ds) {
+                let dcam = ds.compute_camera(scene.world)
+                view_ex = dcam.ex
+                view_ey = dcam.ey
+                view_ez = dcam.ez
+                view_fx = dcam.fx
+                view_fy = dcam.fy
+                view_fz = dcam.fz
+                cam_fov = dcam.fov_rad
+            }
+        } else if third_person && leader_idx < scene.world.actors.len() {
+            let pc_x = scene.world.actors[leader_idx].x
+            let pc_y = scene.world.actors[leader_idx].y
+            let pc_z = scene.world.actors[leader_idx].z
+            let focus_z = pc_z + 1.55f32
+            let min_ez = pc_z + 0.65f32
+            let eff_dist = orbit_dist
+            let dx_dir = -fx
+            let dy_dir = -fy
+            let dz_dir = -fz
+            let step_d = eff_dist / 8.0f32
+            let safe_dist = eff_dist
+            for si in 1u32..9u32 {
+                let td = step_d * si.to_f32()
+                let tx = pc_x + dx_dir * td
+                let ty = pc_y + dy_dir * td
+                let tz = focus_z + dz_dir * td
+                if !scene.world.walkmesh.is_inside_room(tx, ty, tz) {
+                    safe_dist = if td > 0.75f32 { td - 0.35f32 } else { 0.55f32 }
+                    break
+                }
+            }
+            let des_ex = pc_x + dx_dir * safe_dist
+            let des_ey = pc_y + dy_dir * safe_dist
+            let des_ez = focus_z + dz_dir * safe_dist
+            if des_ez < min_ez { des_ez = min_ez }
+            let hit_t = scene.world.walkmesh.raycast_camera(pc_x, pc_y, focus_z, des_ex, des_ey, des_ez)
+            if hit_t < 0.999f32 {
+                let ray_dx = des_ex - pc_x
+                let ray_dy = des_ey - pc_y
+                let ray_dz = des_ez - focus_z
+                let ray_len = std.f32.sqrt(ray_dx * ray_dx + ray_dy * ray_dy + ray_dz * ray_dz)
+                let clipped = ray_len * hit_t - 0.28f32
+                let clamped = if clipped < 0.55f32 { 0.55f32 } else { clipped }
+                let frac = if ray_len > 0.001f32 { clamped / ray_len } else { 0.0f32 }
+                view_ex = pc_x + ray_dx * frac
+                view_ey = pc_y + ray_dy * frac
+                let rz = focus_z + ray_dz * frac
+                view_ez = if rz < min_ez { min_ez } else { rz }
+                safe_dist = clamped
+            } else {
+                view_ex = des_ex
+                view_ey = des_ey
+                view_ez = des_ez
+            }
+            last_safe_dist = safe_dist
+            cam_x = view_ex
+            cam_y = view_ey
+            cam_z = view_ez
+        }
+
+        AudioHostSys.set_listener(view_ex, view_ey, view_ez, view_fx, view_fy, view_fz, 0.0f32, 0.0f32, 1.0f32)
+        let proj = mat4_perspective_zo(cam_fov, inp.vw / inp.vh, 0.15f32, 400.0f32)
+        let view = mat4_look_at_zup(view_ex, view_ey, view_ez, view_fx, view_fy, view_fz)
+        let vp = mat4_mul(proj, view)
+
+        // 3D Raycast Mouse Picking + nearest proximity target in Explore mode
+        if mode == .Explore && !inp.mouse_captured {
+            let ray = unproject_screen_ray(inp.mx, inp.my, inp.vw, inp.vh, view_fx, view_fy, view_fz, cam_fov)
+            hovered_target = scene.world.pick_entity_ray(view_ex, view_ey, view_ez, ray.0, ray.1, ray.2) ?? OBJECT_INVALID
+            if selected_target == OBJECT_INVALID && leader_idx < scene.world.actors.len() {
+                let la = scene.world.actors[leader_idx]
+                selected_target = scene.world.nearest_interactive_target(la.x, la.y, la.z, 4.5f32) ?? OBJECT_INVALID
+            }
+        } else {
+            hovered_target = OBJECT_INVALID
+        }
+
+        // Build 2D UI layer for this frame before `end_frame()`
+        GpuHostSys.ui_clear()
+        ui.begin_frame()
+        let mouse_over_hud = false
+        match mode {
+            .Explore => {
+                let hud_res = step_and_draw_hud(
+                    active_vfs,
+                    rt.tlk,
+                    scene.world,
+                    session,
+                    inp,
+                    vp,
+                    selected_target,
+                    hovered_target,
+                    HudViewFlags { paused, free_cam: !third_person },
+                    mut ui,
+                )
+                mouse_over_hud = hud_res.1
+                match hud_res.0 {
+                    .None => {}
+                    .OpenPanel(pk) => {
+                        panel_state.active_panel = pk
+                        mode = .Panel
+                    }
+                    .OpenPause => { mode = .PauseOptions }
+                    .ToggleSolo => {
+                        scene.world.solo_mode = !scene.world.solo_mode
+                        session.solo_mode = scene.world.solo_mode
+                    }
+                    .TogglePause => { paused = !paused }
+                    .SwapWeapons => {
+                        session.pc_sheet.equipment.swap_weapon_set()
+                        sync_actor_equipment_visuals(active_vfs, scene.white_tex, scene.grey_tex, mut scene.world, 0u64, session.pc_sheet)
+                    }
+                    .SelectPartySlot(aidx) => {
+                        scene.world.active_leader_idx = aidx
+                    }
+                }
+                // Non-blocking Bark dialogue overlay (either `.dlg` `DLG_TYPE_BARK` or NWScript `BarkString`)
+                match move active_dlg {
+                    .Some(bark) => {
+                        step_and_draw_dialogue_ui(mut bark, active_vfs, rt.tlk, inp, mut scene.world, mut session, mut rt, mut ui)
+                        active_dlg = if bark.active { .Some(move bark) } else { .None }
+                    }
+                    .None => {
+                        active_dlg = .None
+                        if script_bark_text != "" {
+                            draw_bark_bubble(active_vfs, rt.tlk, script_bark_text, inp, mut ui)
+                        }
+                    }
+                }
+                // Click-to-select / double-click-to-interact in 3D world when cursor is not over HUD
+                if !mouse_over_hud && !inp.mouse_captured && hovered_target != OBJECT_INVALID {
+                    if inp.left_dbl {
+                        selected_target = hovered_target
+                        do_interact = true
+                        interact_oid = hovered_target
+                    } else if inp.left_pressed {
+                        if selected_target == hovered_target {
+                            do_interact = true
+                            interact_oid = hovered_target
+                        } else {
+                            selected_target = hovered_target
+                            ui.play_sfx(active_vfs, "gui_scroll")
+                        }
+                    }
+                }
+            }
+            .Dialogue => {
+                match move active_dlg {
+                    .Some(ds) => {
+                        step_and_draw_dialogue_ui(mut ds, active_vfs, rt.tlk, inp, mut scene.world, mut session, mut rt, mut ui)
+                        let still_on = ds.active
+                        active_dlg = if still_on { .Some(move ds) } else { .None }
+                        if !still_on { mode = .Explore }
+                    }
+                    .None => {
+                        active_dlg = .None
+                        mode = .Explore
+                    }
+                }
+            }
+            .Panel => {
+                match step_and_draw_rpg_panel(mut panel_state, active_vfs, tables, rt.tlk, scene.world, mut session, inp, mut ui) {
+                    .KeepOpen => {}
+                    .Close => { mode = .Explore }
+                    .EquipmentChanged => {
+                        sync_actor_equipment_visuals(active_vfs, scene.white_tex, scene.grey_tex, mut scene.world, 0u64, session.pc_sheet)
+                    }
+                }
+            }
+            .Container(pidx) => {
+                let keep_open = step_and_draw_container_modal(mut panel_state, pidx, active_vfs, rt.tlk, mut scene.world, mut session, inp, mut ui)
+                if !keep_open {
+                    mode = .Explore
+                }
+            }
+            .PauseOptions => {
+                match step_and_draw_pause_menu(active_vfs, rt.tlk, session, inp, mut ui) {
+                    .None => {}
+                    .Resume => { mode = .Explore }
+                    .OpenPanel(pk) => {
+                        panel_state.active_panel = pk
+                        mode = .Panel
+                    }
+                    .ReturnMainMenu => {
+                        if allow_return_to_menu {
+                            return_to_menu = true
+                        }
+                        break
+                    }
+                    .Quit => { break }
+                }
+            }
+        }
+
+        // Dispatch world interaction (F / Shift+F / 3D double-click)
+        if do_interact && mode == .Explore {
+            let inter = if interact_oid != OBJECT_INVALID {
+                scene.world.interact_object(interact_oid, force_unlock)
+            } else {
+                let (ix, iy, iz) = if third_person && leader_idx < scene.world.actors.len() {
+                    (scene.world.actors[leader_idx].x, scene.world.actors[leader_idx].y, scene.world.actors[leader_idx].z)
+                } else {
+                    (cam_x, cam_y, cam_z)
+                }
+                scene.world.interact_nearest(ix, iy, iz, force_unlock)
+            }
             match inter {
                 .None => {}
-                .Transition { tag, target_module, waypoint } => {
-                    let next_mod = ascii_lower(target_module)
-                    kl_log_info("trigger.transition", "activated area transition", [.Str { key: "tag", val: tag }, .Str { key: "target_module", val: next_mod.clone() }])
-                    std.sys.Stdio.write_out("Transitioning to module '$next_mod' (waypoint='$waypoint')...\n")?
-                    AudioHostSys.shutdown()
-                    let _re_aud = AudioHostSys.init(if headless { 1u32 } else { 0u32 })
-                    active_vfs = mount_vfs(install, next_mod)?
-                    rt.reset_for_module()
-                    scene = load_module_scene(
-                        active_vfs,
-                        SceneLoadOptions {
-                            module_name: next_mod,
-                            spawn_party: opts.spawn_party,
-                            pc_appearance: opts.pc_appearance.clone(),
-                        },
-                    )?
-                    teleport_party_to_waypoint(mut scene.world, waypoint)
-                    fire_module_startup_scripts(active_vfs, mut scene.world, mut session, mut rt)
-                    cam_x = scene.spawn_x
-                    cam_y = scene.spawn_y
-                    cam_z = scene.spawn_z
-                    cam_yaw = scene.spawn_yaw
-                    continue
+                .Transition { target_module, waypoint, .. } => {
+                    rt.pending_transition = .Some(PendingTransition {
+                        module_name: target_module,
+                        waypoint,
+                        movie1: "",
+                        movie2: "",
+                    })
                 }
-                .DoorOpened { object_id, tag, script, force_unlocked } => {
-                    let note = if force_unlocked { " (force-unlocked via Shift+F)" } else { "" }
-                    std.sys.Stdio.write_out("  [door] Opening '$tag'$note\n")?
+                .DoorOpened { object_id, script, .. } => {
                     if script != "" {
                         let ctx = ScriptContext.for_object(script, object_id)
                         ctx.last_opened_by = scene.world.player_obj_id
                         let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
                     }
                 }
-                .DoorClosed { object_id, tag, script } => {
-                    std.sys.Stdio.write_out("  [door] Closing '$tag'\n")?
+                .DoorClosed { object_id, script, .. } => {
                     if script != "" {
                         let ctx = ScriptContext.for_object(script, object_id)
                         ctx.last_closed_by = scene.world.player_obj_id
@@ -622,16 +1059,14 @@ pub fn run_module_viewer(
                     }
                 }
                 .DoorLocked { object_id, tag, script } => {
-                    std.sys.Stdio.write_out("  [door] '$tag' is LOCKED (press Shift+F to force-unlock)\n")?
+                    session.push_message("door", "'$tag' is Locked (Shift+F to force)", true)
                     if script != "" {
                         let ctx = ScriptContext.for_object(script, object_id)
                         ctx.last_used_by = scene.world.player_obj_id
                         let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
                     }
                 }
-                .PlaceableUsed { object_id, tag, script, opened } => {
-                    let st = if opened { "open" } else { "closed" }
-                    std.sys.Stdio.write_out("  [placeable] Used '$tag' ($st, script='$script')\n")?
+                .PlaceableUsed { object_id, script, .. } => {
                     if script != "" {
                         let ctx = ScriptContext.for_object(script, object_id)
                         ctx.last_used_by = scene.world.player_obj_id
@@ -639,152 +1074,46 @@ pub fn run_module_viewer(
                         let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
                     }
                 }
+                .PlaceableContainer { object_id, placeable_idx, script, .. } => {
+                    if script != "" {
+                        let ctx = ScriptContext.for_object(script, object_id)
+                        ctx.last_used_by = scene.world.player_obj_id
+                        ctx.last_opened_by = scene.world.player_obj_id
+                        let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
+                    }
+                    panel_state.container_selected = 0u64
+                    mode = .Container(placeable_idx)
+                }
                 .PlaceableLocked { object_id, tag, script } => {
-                    std.sys.Stdio.write_out("  [placeable] '$tag' is LOCKED (press Shift+F to force-unlock)\n")?
+                    session.push_message("placeable", "'$tag' is Locked (Shift+F to force)", true)
                     if script != "" {
                         let ctx = ScriptContext.for_object(script, object_id)
                         ctx.last_used_by = scene.world.player_obj_id
                         let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
                     }
                 }
-                .NpcDialogue { object_id, tag, script, dlg } => {
-                    std.sys.Stdio.write_out("  [npc] Interacted with '$tag' (dlg='$dlg', script='$script')\n")?
+                .NpcDialogue { object_id, script, dlg, .. } => {
                     if script != "" {
                         let ctx = ScriptContext.for_object(script, object_id)
                         ctx.last_used_by = scene.world.player_obj_id
                         let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
                     }
-                }
-            }
-        }
-        if input[12] > 0.5f32 {
-            if trigger_lip_on_player(active_vfs, opts.lip_resref, mut scene.world, mut lip_audio_cache)? is .Some(ev) {
-                match ev {
-                    .LipStarted(msg) => std.sys.Stdio.write_out("  [lip] $msg\n")?
-                    .DoorToggled(_) | .TriggerEntered { .. } | .TriggerExited { .. } | .TransitionPrompt(_) => {}
-                }
-            }
-        }
-
-        // Update player movement (third-person walkmesh) or free-fly camera.
-        let p_dx = 0.0f32
-        let p_dy = 0.0f32
-        let running = input[3] > 1.5f32
-        if third_person && !scene.world.actors.is_empty() {
-            p_dx = cy * input[0] + sy * input[1]
-            p_dy = sy * input[0] - cy * input[1]
-        } else {
-            let speed = 7.5f32 * input[3] * dt
-            cam_x = cam_x + (fx * input[0] + rx * input[1]) * speed
-            cam_y = cam_y + (fy * input[0] + ry * input[1]) * speed
-            cam_z = cam_z + (fz * input[0] + input[2]) * speed
-        }
-
-        let events = scene.world.step(dt, p_dx, p_dy, running)
-        for ev in events {
-            match ev {
-                .DoorToggled(m) => std.sys.Stdio.write_out("  [door] $m\n")?
-                .TriggerEntered { object_id, tag, script } => {
-                    std.sys.Stdio.write_out("  [trigger] Entered '$tag' (script='$script')\n")?
-                    if script != "" {
-                        let ctx = ScriptContext.for_object(script, object_id)
-                        ctx.entering_obj = scene.world.player_obj_id
-                        let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
+                    if rt.pending_conversation.is_none() && dlg != "" {
+                        if start_dialogue_session(active_vfs, dlg, object_id, scene.world.player_obj_id, mut scene.world, mut session, mut rt) is .Some(ds) {
+                            let is_bark = ds.dlg.conversation_type == DLG_TYPE_BARK
+                            active_dlg = .Some(move ds)
+                            if !is_bark { mode = .Dialogue }
+                        }
                     }
                 }
-                .TriggerExited { object_id, tag, script } => {
-                    std.sys.Stdio.write_out("  [trigger] Exited '$tag' (script='$script')\n")?
-                    if script != "" {
-                        let ctx = ScriptContext.for_object(script, object_id)
-                        ctx.exiting_obj = scene.world.player_obj_id
-                        let _o = rt.run_script(active_vfs, mut scene.world, mut session, script, ctx)
-                    }
-                }
-                .TransitionPrompt(m) => std.sys.Stdio.write_out("  [transition] $m\n")?
-                .LipStarted(m) => std.sys.Stdio.write_out("  [lip] $m\n")?
             }
         }
-
-        // Advance NWScript scheduler (delayed closures, user-defined events, object action queues, 6s heartbeat)
-        rt.step_runtime(active_vfs, mut scene.world, mut session, dt, false)
-
-        // Position third-person camera behind Player Character
-        let (view_ex, view_ey, view_ez) = if third_person && !scene.world.actors.is_empty() {
-            let pc_x = scene.world.actors[0].x
-            let pc_y = scene.world.actors[0].y
-            let pc_z = scene.world.actors[0].z
-            let focus_z = pc_z + 1.55f32
-            let safe_dist = orbit_dist
-            if !scene.world.walkmesh.rooms.is_empty() {
-                let steps: u32 = 24u32
-                let found_dist = 0.75f32
-                for si in 0u32..steps {
-                    let frac = (steps - si).to_f32() / steps.to_f32()
-                    let d = 0.75f32 + (orbit_dist - 0.75f32) * frac
-                    let tx = pc_x - fx * d
-                    let ty = pc_y - fy * d
-                    if scene.world.walkmesh.is_inside_room(tx, ty, pc_z) {
-                        found_dist = d
-                        break
-                    }
-                }
-                safe_dist = if found_dist > 1.0f32 && found_dist < orbit_dist - 0.01f32 {
-                    found_dist - 0.2f32
-                } else {
-                    found_dist
-                }
-                if safe_dist < 0.75f32 { safe_dist = 0.75f32 }
-            }
-            let min_ez = pc_z + 0.55f32
-            let des_ex = pc_x - fx * safe_dist
-            let des_ey = pc_y - fy * safe_dist
-            let raw_des_ez = focus_z - fz * safe_dist
-            let des_ez = if raw_des_ez < min_ez { min_ez } else { raw_des_ez }
-
-            let hit_t = scene.world.walkmesh.raycast_camera(pc_x, pc_y, focus_z, des_ex, des_ey, des_ez)
-            let final_ex = des_ex
-            let final_ey = des_ey
-            let final_ez = des_ez
-            if hit_t < 1.0f32 {
-                let ray_dx = des_ex - pc_x
-                let ray_dy = des_ey - pc_y
-                let ray_dz = des_ez - focus_z
-                let ray_len = std.f32.sqrt(ray_dx * ray_dx + ray_dy * ray_dy + ray_dz * ray_dz)
-                let clipped_dist = ray_len * hit_t - 0.28f32
-                let clamped_dist = if clipped_dist < 0.55f32 { 0.55f32 } else { clipped_dist }
-                let frac = if ray_len > 0.001f32 { clamped_dist / ray_len } else { 0.0f32 }
-                final_ex = pc_x + ray_dx * frac
-                final_ey = pc_y + ray_dy * frac
-                let r_ez = focus_z + ray_dz * frac
-                final_ez = if r_ez < min_ez { min_ez } else { r_ez }
-                safe_dist = clamped_dist
-            }
-            last_safe_dist = safe_dist
-            (final_ex, final_ey, final_ez)
-        } else {
-            (cam_x, cam_y, cam_z)
-        }
-
-        AudioHostSys.set_listener(view_ex, view_ey, view_ez, fx, fy, fz, 0.0f32, 0.0f32, 1.0f32)
-
-        let vw = if input[6] > 1.0f32 { input[6] } else { 1280.0f32 }
-        let vh = if input[7] > 1.0f32 { input[7] } else { 720.0f32 }
-        let proj = mat4_perspective_zo(1.0472f32, vw / vh, 0.15f32, 400.0f32)
-        let view = mat4_look_at_zup(view_ex, view_ey, view_ez, fx, fy, fz)
-        let vp = mat4_mul(proj, view)
 
         if debug_sess.enabled {
-            let (hx, hy, hz) = if third_person && !scene.world.actors.is_empty() {
-                (scene.world.actors[0].x, scene.world.actors[0].y, scene.world.actors[0].z)
+            let (hx, hy, hz) = if third_person && leader_idx < scene.world.actors.len() {
+                (scene.world.actors[leader_idx].x, scene.world.actors[leader_idx].y, scene.world.actors[leader_idx].z)
             } else {
                 (cam_x, cam_y, cam_z)
-            }
-            let tr_hint = if scene.world.active_transition_module != "" {
-                scene.world.active_transition_module.clone()
-            } else if scene.world.nearest_transition_door(hx, hy, hz) is .Some(td) {
-                td.1
-            } else {
-                ""
             }
             let hud_txt = format_debug_hud_text(DebugHudInfo {
                 module_name: scene.module_name.clone(),
@@ -793,50 +1122,50 @@ pub fn run_module_viewer(
                 y: hy,
                 z: hz,
                 mirror_on: debug_sess.mirror_enabled,
-                transition_mod: tr_hint,
+                transition_mod: scene.world.active_transition_module.clone(),
             })
             GpuHostSys.set_debug_hud(std.bytes.of_str(hud_txt))
         }
 
+        // Submit 3D scene passes + batched 2D UI pass (`end_frame`)
         if GpuHostSys.begin_frame(0.04f32, 0.06f32, 0.09f32, 1.0f32) != 0u32 {
             let lm_flag: u32 = if disable_lightmaps { 16u32 } else { 0u32 }
 
-            // Pass 1: Static opaque & alpha-tested meshes (depth write on)
+            // Pass 1: Static opaque & alpha-tested meshes
             for item in scene.draw_items {
-                if item.is_walkmesh || (item.flags & 96u32) != 0u32 {
-                    continue
-                }
-                let mvp = mat4_mul(vp, item.model_mat)
-                GpuHostSys.draw_mesh(
-                    item.mesh_id,
-                    mvp,
-                    item.diffuse_tex,
-                    item.lightmap_tex,
-                    item.flags | lm_flag,
-                )
+                if item.is_walkmesh || (item.flags & 96u32) != 0u32 { continue }
+                GpuHostSys.draw_mesh(item.mesh_id, mat4_mul(vp, item.model_mat), item.diffuse_tex, item.lightmap_tex, item.flags | lm_flag)
             }
 
-            // Pass 1b: Interactive animated doors & promoted interactive placeables
+            // Pass 1b: Doors & Placeables
             for door in scene.world.doors {
                 if !door.alive { continue }
                 let dpose = evaluate_model_pose(door.model.model, scene.world.anim_lib, door.anim, .None, false)
-                let wmat = entity_world_mat4(door.x, door.y, door.z, door.yaw)
-                draw_dynamic_model(door.model, dpose, vp, wmat, lm_flag, mut bone_scratch)
+                draw_dynamic_model(door.model, dpose, vp, entity_world_mat4(door.x, door.y, door.z, door.yaw), lm_flag, mut bone_scratch)
             }
             for pl in scene.world.placeables {
                 if !pl.alive { continue }
                 let ppose = evaluate_model_pose(pl.model.model, scene.world.anim_lib, pl.anim, .None, false)
-                let wmat = entity_world_mat4(pl.x, pl.y, pl.z, pl.yaw)
-                draw_dynamic_model(pl.model, ppose, vp, wmat, lm_flag, mut bone_scratch)
+                draw_dynamic_model(pl.model, ppose, vp, entity_world_mat4(pl.x, pl.y, pl.z, pl.yaw), lm_flag, mut bone_scratch)
             }
 
-            // Pass 1c: Animated & GPU-skinned actors (PC, party companions, module NPCs + headhook heads with .lip sync)
+            // Pass 1c: Animated/skinned actors + headhook heads + rhand/lhand/gogglehook equipment attachments
             for actor in scene.world.actors {
                 if !actor.alive { continue }
                 let bpose = evaluate_model_pose(actor.body.model, scene.world.anim_lib, actor.anim, .None, false)
                 let wmat = entity_world_mat4(actor.x, actor.y, actor.z, actor.yaw)
                 draw_dynamic_model(actor.body, bpose, vp, wmat, lm_flag, mut bone_scratch)
 
+                if actor.right_weapon is .Some(rw) {
+                    let rmat = bpose.find_node_mat(actor.body.model, "rhand") ?? mat4_identity()
+                    let rpose = evaluate_model_pose(rw.model, scene.world.anim_lib, AnimPlayer.new("default", true), .None, false)
+                    draw_dynamic_model(rw, rpose, vp, mat4_mul(wmat, rmat), lm_flag, mut bone_scratch)
+                }
+                if actor.left_weapon is .Some(lw) {
+                    let lmat = bpose.find_node_mat(actor.body.model, "lhand") ?? mat4_identity()
+                    let lpose = evaluate_model_pose(lw.model, scene.world.anim_lib, AnimPlayer.new("default", true), .None, false)
+                    draw_dynamic_model(lw, lpose, vp, mat4_mul(wmat, lmat), lm_flag, mut bone_scratch)
+                }
                 if actor.head is .Some(head_mdl) {
                     let hook_mat = bpose.find_node_mat(actor.body.model, "headhook") ?? mat4_identity()
                     let head_world = mat4_mul(wmat, hook_mat)
@@ -848,40 +1177,45 @@ pub fn run_module_viewer(
                     }
                     let hpose = evaluate_model_pose(head_mdl.model, scene.world.anim_lib, actor.head_anim, lip_ov, true)
                     draw_dynamic_model(head_mdl, hpose, vp, head_world, lm_flag, mut bone_scratch)
+
+                    if actor.headgear is .Some(hg) {
+                        let gmat = hpose.find_node_mat(head_mdl.model, "gogglehook") ?? mat4_identity()
+                        let gpose = evaluate_model_pose(hg.model, scene.world.anim_lib, AnimPlayer.new("default", true), .None, false)
+                        draw_dynamic_model(hg, gpose, vp, mat4_mul(head_world, gmat), lm_flag, mut bone_scratch)
+                    }
                 }
             }
 
-            // Pass 2: Static translucent & additive meshes (depth write off)
+            // Pass 2: Static translucent & additive meshes
             for item in scene.draw_items {
-                if item.is_walkmesh || (item.flags & 96u32) == 0u32 {
-                    continue
-                }
-                let mvp = mat4_mul(vp, item.model_mat)
-                GpuHostSys.draw_mesh(
-                    item.mesh_id,
-                    mvp,
-                    item.diffuse_tex,
-                    item.lightmap_tex,
-                    item.flags | lm_flag,
-                )
+                if item.is_walkmesh || (item.flags & 96u32) == 0u32 { continue }
+                GpuHostSys.draw_mesh(item.mesh_id, mat4_mul(vp, item.model_mat), item.diffuse_tex, item.lightmap_tex, item.flags | lm_flag)
             }
 
             // Pass 3: Optional walkmesh wireframe overlay
             if show_walkmesh {
                 for item in scene.draw_items {
-                    if !item.is_walkmesh {
-                        continue
-                    }
-                    let mvp = mat4_mul(vp, item.model_mat)
-                    GpuHostSys.draw_mesh(
-                        item.mesh_id,
-                        mvp,
-                        item.diffuse_tex,
-                        item.lightmap_tex,
-                        item.flags,
-                    )
+                    if !item.is_walkmesh { continue }
+                    GpuHostSys.draw_mesh(item.mesh_id, mat4_mul(vp, item.model_mat), item.diffuse_tex, item.lightmap_tex, item.flags)
                 }
             }
+
+            // Pass 4: Character panel embedded live 3D PC + `charrec_light.mdl` rig in `LBL_3DCHAR`
+            if mode == .Panel && panel_state.active_panel == .Character {
+                draw_character_panel_3d_pass(
+                    mut char_rig,
+                    panel_state,
+                    active_vfs,
+                    rt.tlk,
+                    scene.world,
+                    session,
+                    dt,
+                    inp,
+                    mut ui,
+                    mut bone_scratch,
+                )
+            }
+            ui.flush_tooltips(active_vfs, inp.vw, inp.vh, compute_ui_metrics(inp.vw, inp.vh).scale)
             GpuHostSys.end_frame()
 
             if debug_sess.enabled {
@@ -894,8 +1228,8 @@ pub fn run_module_viewer(
                     pitch: cam_pitch,
                     orbit_dist,
                     safe_dist: last_safe_dist,
-                    viewport_w: vw,
-                    viewport_h: vh,
+                    viewport_w: inp.vw,
+                    viewport_h: inp.vh,
                     disable_lightmaps,
                     show_walkmesh,
                 }
@@ -910,19 +1244,275 @@ pub fn run_module_viewer(
 
         frame = frame + 1u64
         if headless && frame >= max_frames {
-            let spath = std.bytes.of_str(opts.screenshot_path)
-            let ok_shot = GpuHostSys.save_screenshot_ppm(spath)
+            let ok_shot = GpuHostSys.save_screenshot_ppm(std.bytes.of_str(opts.screenshot_path))
             if ok_shot == 0u32 {
-                AudioHostSys.shutdown()
-                GpuHostSys.shutdown()
                 std.sys.Stdio.eprintln("klotor: failed to capture screenshot to ${opts.screenshot_path}")
-                return 1u8
+            } else {
+                std.sys.Stdio.write_out("Saved deterministic screenshot to ${opts.screenshot_path}\n")?
             }
-            std.sys.Stdio.write_out("Saved deterministic screenshot to ${opts.screenshot_path}\n")?
             break
         }
     }
 
+    return_to_menu
+}
+
+/// Launch the direct-to-module 3D viewer (`klotor view --module <mod>`) with full HUD, dialogue, and RPG menus.
+pub fn run_module_viewer(
+    install: VerifiedInstall,
+    move vfs: Vfs,
+    opts: ViewerOptions,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    GpuHostSys,
+    AudioHostSys,
+    VideoHostSys,
+    KlLog,
+} fails { std.sys.IoError, FormatError } {
+    let headless = opts.screenshot_path != ""
+    let title = std.bytes.of_str("KlotOR — ${opts.module_name}")
+    if GpuHostSys.init(1280u32, 720u32, if headless { 1u32 } else { 0u32 }, title) == 0u32 {
+        std.sys.Stdio.eprintln("klotor: failed to initialize SDL3 SDL_GPU host")
+        return 1u8
+    }
+    let _ok_audio = AudioHostSys.init(if headless { 1u32 } else { 0u32 })
+    if !load_all_gpu_shaders()? {
+        AudioHostSys.shutdown()
+        GpuHostSys.shutdown()
+        std.sys.Stdio.eprintln("klotor: failed to load shaders (run ./scripts/build_shaders.sh)")
+        return 1u8
+    }
+
+    let white_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let ui_white = GpuHostSys.upload_texture_rgba8(1u32, 1u32, white_px)
+    let ui = UiRenderer.new(ui_white, headless)
+    ui.load_theme(vfs)
+    let sess_init = init_session_from_vfs(vfs)?
+    let session = move sess_init.0
+    let rt = ScriptRuntime.new(opts.enable_scripts, move sess_init.1)
+    let tables = load_rpg_tables(vfs)
+
+    let _ret = run_in_game_session(install, move vfs, mut session, mut rt, tables, mut ui, opts, false)?
+    AudioHostSys.shutdown()
+    GpuHostSys.shutdown()
+    0u8
+}
+
+/// Launch the full KotOR 2 game flow (`klotor play` / bare `klotor`):
+/// Live 3D Main Menu -> Quick/Custom Character Creation -> Prologue (`001ebo`) or Peragus (`101per`).
+pub fn run_play_app(
+    install: VerifiedInstall,
+    move base_vfs: Vfs,
+    opts: PlayOptions,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    GpuHostSys,
+    AudioHostSys,
+    VideoHostSys,
+    KlLog,
+} fails { std.sys.IoError, FormatError } {
+    let headless = opts.screenshot_path != ""
+    let target_frames: u64 = try {
+        std.num.parse_u64(opts.frames_str)?
+    } catch {
+        std.Malformed { .. } => 5u64
+        std.Overflow { .. } => 5u64
+    }
+    let max_frames = if target_frames == 0u64 { 1u64 } else { target_frames }
+
+    if GpuHostSys.init(1280u32, 720u32, if headless { 1u32 } else { 0u32 }, std.bytes.of_str("KlotOR — Knights of the Old Republic II")) == 0u32 {
+        std.sys.Stdio.eprintln("klotor: failed to initialize SDL3 SDL_GPU host")
+        return 1u8
+    }
+    let _ok_audio = AudioHostSys.init(if headless { 1u32 } else { 0u32 })
+    if !load_all_gpu_shaders()? {
+        AudioHostSys.shutdown()
+        GpuHostSys.shutdown()
+        std.sys.Stdio.eprintln("klotor: failed to load shaders (run ./scripts/build_shaders.sh)")
+        return 1u8
+    }
+
+    let white_px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let grey_px: [u8; 4] = [180u8, 185u8, 195u8, 255u8]
+    let white_tex = GpuHostSys.upload_texture_rgba8(1u32, 1u32, white_px)
+    let grey_tex = GpuHostSys.upload_texture_rgba8(1u32, 1u32, grey_px)
+
+    let ui = UiRenderer.new(white_tex, headless)
+    ui.load_theme(base_vfs)
+    let tables = load_rpg_tables(base_vfs)
+    let tlk_opt: Option<TlkTable> = {
+        let tb_opt: Option<Vec<u8>> = try {
+            Option.Some(std.sys.Fs.read(base_vfs.active_dialog_tlk)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        if tb_opt is .Some(tb) {
+            try { Option.Some(parse_tlk(tb)?) } catch {
+                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+            }
+        } else {
+            Option.None
+        }
+    }
+
+    let debug_sess = DebugSession.start(opts.debug_opts, GpuHostSys.now_ns())
+    if debug_sess.enabled {
+        std.sys.Stdio.write_out("  [DEBUG QA] Active -> ${debug_sess.debug_dir} (F10: QA snapshot, F9: live mirror)\n")?
+    }
+    let screen_low = ascii_lower(opts.screen)
+    let in_chargen = screen_low.starts_with("chargen")
+    let menu = MainMenuState.init(base_vfs, white_tex, grey_tex, headless)
+    let chargen = ChargenState.init(base_vfs, tables, tlk_opt, white_tex, grey_tex)
+    if screen_low.starts_with("chargen:") {
+        let raw_sc = std.bytes.of_str(screen_low)
+        if raw_sc.len() > 8u64 {
+            chargen.set_stage_by_name(std.text.from_utf8_lossy(raw_sc[8u64..raw_sc.len()]))
+        }
+    }
+    let bone_scratch = Vec.with_capacity<f32>(MAX_SKIN_BONES * 16u64)
+    let last_ns = GpuHostSys.now_ns()
+    let frame: u64 = 0u64
+
+    while true {
+        let inp = poll_ui_input_frame()
+        if !inp.keep_running {
+            break
+        }
+        let now_ns = GpuHostSys.now_ns()
+        let dt_raw = (now_ns - last_ns).to_f64() / 1_000_000_000.0
+        last_ns = now_ns
+        let dt = if dt_raw > 0.1 { 0.1f32 } else if dt_raw < 0.0001 { 0.016f32 } else { dt_raw.to_f32() }
+        ui.tick(dt)
+
+        if debug_sess.enabled && inp.has_key(KL_KEY_F9) {
+            debug_sess.mirror_enabled = !debug_sess.mirror_enabled
+            let ms = if debug_sess.mirror_enabled { "ON" } else { "OFF" }
+            std.sys.Stdio.write_out("  [DEBUG QA] Live mirror (live.png + live_state.json): $ms\n")?
+        }
+        let want_qa_snap = debug_sess.enabled && inp.has_key(KL_KEY_F10)
+
+        GpuHostSys.ui_clear()
+        ui.begin_frame()
+        let launch_mod = ""
+        let launch_sheet: Option<CharacterSheet> = .None
+        let play_mv = ""
+        let quit_app = false
+
+        if !in_chargen {
+            match menu.step_and_draw_ui(base_vfs, tlk_opt, inp, mut ui) {
+                .None => {}
+                .NewGame => {
+                    in_chargen = true
+                    chargen = ChargenState.init(base_vfs, tables, tlk_opt, white_tex, grey_tex)
+                }
+                .PlayMovie(mname) => { play_mv = mname }
+                .Quit => { quit_app = true }
+            }
+        } else {
+            match chargen.step_and_draw_ui(base_vfs, tables, tlk_opt, inp, mut ui) {
+                .None => {}
+                .BackToMainMenu => {
+                    GpuHostSys.set_text_input(0u32)
+                    in_chargen = false
+                }
+                .LaunchModule { module_name, sheet } => {
+                    GpuHostSys.set_text_input(0u32)
+                    launch_mod = module_name
+                    launch_sheet = .Some(move sheet)
+                }
+            }
+        }
+
+        if quit_app { break }
+        if play_mv != "" {
+            menu.stop_music()
+            let keep = play_inline_movie(base_vfs, play_mv)?
+            last_ns = GpuHostSys.now_ns()
+            if !keep { break }
+            menu.ensure_music(base_vfs, headless)
+            continue
+        }
+        if launch_mod != "" {
+            menu.stop_music()
+            let mod_vfs = mount_vfs(install, launch_mod)?
+            let sess_init = init_session_from_vfs(mod_vfs)?
+            let session = move sess_init.0
+            if launch_sheet is .Some(sh) {
+                session.pc_sheet = move sh
+            }
+            let rt = ScriptRuntime.new(true, move sess_init.1)
+            let vopts = ViewerOptions {
+                module_name: launch_mod.clone(),
+                screenshot_path: "",
+                frames_str: "3",
+                camera_mode: "third",
+                spawn_party: launch_mod != "001ebo",
+                enable_scripts: true,
+                pc_appearance: "${session.pc_sheet.appearance_row}",
+                lip_resref: "",
+                initial_screen: "",
+                initial_dlg: "",
+                debug_opts: DebugOptions {
+                    enabled: opts.debug_opts.enabled,
+                    debug_dir: opts.debug_opts.debug_dir.clone(),
+                    log_level: opts.debug_opts.log_level.clone(),
+                    log_filter: opts.debug_opts.log_filter.clone(),
+                    mirror_ms: opts.debug_opts.mirror_ms,
+                },
+            }
+            let back_to_menu = run_in_game_session(install, move mod_vfs, mut session, mut rt, tables, mut ui, vopts, true)?
+            if !back_to_menu {
+                break
+            }
+            in_chargen = false
+            menu = MainMenuState.init(base_vfs, white_tex, grey_tex, headless)
+            last_ns = GpuHostSys.now_ns()
+            continue
+        }
+
+        let aspect = inp.vw / inp.vh
+        if GpuHostSys.begin_frame(0.0f32, 0.0f32, 0.0f32, 1.0f32) != 0u32 {
+            if !in_chargen {
+                let menu_proj = mat4_perspective_zo(0.3962f32, aspect, 0.1f32, 200.0f32)
+                let view_fb = mat4_look_at_zup(0.0f32, -6.114f32, 1.193f32, 0.0f32, 1.0f32, 0.0f32)
+                menu.draw_3d_bg(dt, inp.vw, inp.vh, menu_proj, view_fb, mut bone_scratch)
+            } else {
+                chargen.draw_3d_and_overlay(base_vfs, tlk_opt, dt, inp, mut ui, mut bone_scratch)
+            }
+            ui.flush_tooltips(base_vfs, inp.vw, inp.vh, compute_ui_metrics(inp.vw, inp.vh).scale)
+            GpuHostSys.end_frame()
+
+            if debug_sess.enabled {
+                let sname = if !in_chargen { "main_menu" } else { "chargen" }
+                let sdet = if !in_chargen {
+                    if menu.show_movies { "movies" } else { "title" }
+                } else {
+                    "${chargen.stage}"
+                }
+                if want_qa_snap {
+                    if debug_sess.capture_screen_snapshot(sname, sdet, frame, now_ns) is .Some(png_path) {
+                        std.sys.Stdio.write_out("  [DEBUG QA] Saved snapshot #${debug_sess.snap_counter} -> $png_path\n")?
+                    }
+                }
+                debug_sess.tick_screen_mirror(sname, sdet, frame, now_ns)
+            }
+        }
+
+        frame = frame + 1u64
+        if headless && frame >= max_frames {
+            let ok_shot = GpuHostSys.save_screenshot_ppm(std.bytes.of_str(opts.screenshot_path))
+            if ok_shot == 0u32 {
+                std.sys.Stdio.eprintln("klotor: failed to capture screenshot to ${opts.screenshot_path}")
+            } else {
+                std.sys.Stdio.write_out("Saved deterministic screenshot to ${opts.screenshot_path}\n")?
+            }
+            break
+        }
+    }
+
+    menu.stop_music()
     AudioHostSys.shutdown()
     GpuHostSys.shutdown()
     0u8
@@ -993,16 +1583,7 @@ pub fn run_movie_player(
     let fps_num = if info[2] > 0u32 { info[2] } else { 30u32 }
     let fps_den = if info[3] > 0u32 { info[3] } else { 1u32 }
     let frame_ns: u64 = (1_000_000_000u64 * fps_den.to_u64()) / fps_num.to_u64()
-    kl_log_info(
-        "video.open",
-        "opened Bink movie",
-        [
-            .Str { key: "movie", val: movie_name.clone() },
-            .Str { key: "source", val: prov.clone() },
-            .UInt { key: "width", val: vid_w.to_u64() },
-            .UInt { key: "height", val: vid_h.to_u64() },
-        ],
-    )
+    kl_log_info("video.open", "opened Bink movie", [.Str { key: "movie", val: movie_name.clone() }, .Str { key: "source", val: prov.clone() }])
     std.sys.Stdio.write_out("Playing Bink movie '$movie_name' ($prov): ${vid_w}x${vid_h} @ ${fps_num}/${fps_den} fps\n")?
 
     let rgba = std.bytes.Bytes.zeroed(vid_w.to_u64() * vid_h.to_u64() * 4u64)

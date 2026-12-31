@@ -431,6 +431,90 @@ pub fn ObjectRegistry.collect_in_sphere(
     out
 }
 
+/// Static cinematic camera placed in `<module>.git` `CameraList` (referenced by `.dlg` `CameraID`).
+@derive(Copy, Show)
+pub struct WorldCamera {
+    pub camera_id: i32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub qw: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub fov: f32
+    pub height: f32
+    pub pitch: f32
+}
+
+/// Area map world-to-minimap calibration parsed from `<module>.are` `Map` struct.
+pub struct AreaMapInfo {
+    pub tex_name: str
+    pub north_axis: i32
+    pub map_pt1_x: f32
+    pub map_pt1_y: f32
+    pub map_pt2_x: f32
+    pub map_pt2_y: f32
+    pub world_pt1_x: f32
+    pub world_pt1_y: f32
+    pub world_pt2_x: f32
+    pub world_pt2_y: f32
+    pub map_zoom: i32
+    pub area_name_strref: u32
+    pub area_name_inline: str
+    pub unescapable: bool
+    pub disable_transit: bool
+    pub valid: bool
+}
+
+pub fn AreaMapInfo.empty(module_name: str) -> AreaMapInfo {
+    AreaMapInfo {
+        tex_name: "lbl_map${module_name}",
+        north_axis: 0i32,
+        map_pt1_x: 0.0f32,
+        map_pt1_y: 0.0f32,
+        map_pt2_x: 1.0f32,
+        map_pt2_y: 1.0f32,
+        world_pt1_x: 0.0f32,
+        world_pt1_y: 0.0f32,
+        world_pt2_x: 100.0f32,
+        world_pt2_y: 100.0f32,
+        map_zoom: 1i32,
+        area_name_strref: 0xFFFF_FFFFu32,
+        area_name_inline: "",
+        unescapable: false,
+        disable_transit: false,
+        valid: false,
+    }
+}
+
+/// Map world `(wx, wy)` into normalized `[0..1, 0..1]` area-map UV coordinates.
+/// Only `NorthAxis == 2 | 3` (`+X`/`-X` North) swaps X and Y; `0` (`+Y`) and `1` (`-Y`) map X->U, Y->V.
+pub fn AreaMapInfo.world_to_uv(m: AreaMapInfo, wx: f32, wy: f32) -> (f32, f32) {
+    if !m.valid {
+        return (0.5f32, 0.5f32)
+    }
+    let dwx = m.world_pt2_x - m.world_pt1_x
+    let dwy = m.world_pt2_y - m.world_pt1_y
+    let dmx = m.map_pt2_x - m.map_pt1_x
+    let dmy = m.map_pt2_y - m.map_pt1_y
+    let (u, v) = match m.north_axis {
+        2i32 | 3i32 => {
+            let u0 = if dwy > 0.001f32 || dwy < -0.001f32 { m.map_pt1_x + (wy - m.world_pt1_y) * (dmx / dwy) } else { 0.5f32 }
+            let v0 = if dwx > 0.001f32 || dwx < -0.001f32 { m.map_pt1_y + (wx - m.world_pt1_x) * (dmy / dwx) } else { 0.5f32 }
+            (u0, v0)
+        }
+        _ => {
+            let u0 = if dwx > 0.001f32 || dwx < -0.001f32 { m.map_pt1_x + (wx - m.world_pt1_x) * (dmx / dwx) } else { 0.5f32 }
+            let v0 = if dwy > 0.001f32 || dwy < -0.001f32 { m.map_pt1_y + (wy - m.world_pt1_y) * (dmy / dwy) } else { 0.5f32 }
+            (u0, v0)
+        }
+    }
+    let cu = if u < 0.02f32 { 0.02f32 } else if u > 0.98f32 { 0.98f32 } else { u }
+    let cv = if v < 0.02f32 { 0.02f32 } else if v > 0.98f32 { 0.98f32 } else { v }
+    (cu, cv)
+}
+
 /// An animated character/creature instance (Player Character, party companion, or module NPC).
 pub struct WorldActor {
     pub object_id: u32
@@ -439,8 +523,13 @@ pub struct WorldActor {
     pub is_player: bool
     pub is_party: bool
     pub party_slot: u32
+    pub appearance_row: u64
+    pub portrait_resref: str
     pub body: UploadedDynamicModel
     pub head: Option<UploadedDynamicModel>
+    pub right_weapon: Option<UploadedDynamicModel>
+    pub left_weapon: Option<UploadedDynamicModel>
+    pub headgear: Option<UploadedDynamicModel>
     pub anim: AnimPlayer
     pub head_anim: AnimPlayer
     pub x: f32
@@ -497,6 +586,8 @@ pub struct WorldPlaceable {
     pub is_open: bool
     pub usable: bool
     pub locked: bool
+    pub has_inventory: bool
+    pub loot_items: Vec<ItemInstance>
     pub blocker_idx: i32
     pub x: f32
     pub y: f32
@@ -569,6 +660,7 @@ pub enum InteractionResult {
     DoorClosed { object_id: u32, tag: str, script: str }
     DoorLocked { object_id: u32, tag: str, script: str }
     PlaceableUsed { object_id: u32, tag: str, script: str, opened: bool }
+    PlaceableContainer { object_id: u32, placeable_idx: u64, tag: str, script: str }
     PlaceableLocked { object_id: u32, tag: str, script: str }
     NpcDialogue { object_id: u32, tag: str, script: str, dlg: str }
 }
@@ -579,6 +671,8 @@ pub struct WorldState {
     pub module_obj_id: u32
     pub area_obj_id: u32
     pub player_obj_id: u32
+    pub active_leader_idx: u64
+    pub solo_mode: bool
     pub registry: ObjectRegistry
     pub actors: Vec<WorldActor>
     pub doors: Vec<WorldDoor>
@@ -586,6 +680,8 @@ pub struct WorldState {
     pub waypoints: Vec<WorldWaypoint>
     pub triggers: Vec<WorldTrigger>
     pub sound_emitters: Vec<WorldSoundEmitter>
+    pub cameras: Vec<WorldCamera>
+    pub area_map: AreaMapInfo
     pub walkmesh: WalkmeshWorld
     pub anim_lib: AnimLibrary
     pub music_src: u32
@@ -654,12 +750,17 @@ priv fn step_actors(
     anim_lib: AnimLibrary,
     walkmesh: WalkmeshWorld,
     dt: f32,
-    has_player: bool,
+    has_leader: bool,
+    leader_idx: u64,
+    solo_mode: bool,
     px: f32,
     py: f32,
     pyaw: f32,
 ) needs { AudioHostSys } {
+    let ai: u64 = 0u64
     for actor in mut actors {
+        let cur_idx = ai
+        ai = ai + 1u64
         if !actor.alive {
             continue
         }
@@ -669,9 +770,10 @@ priv fn step_actors(
             false
         }
 
-        if has_player && actor.is_party && !has_script_queue {
-            let side: f32 = if actor.party_slot % 2u32 == 0u32 { -1.15f32 } else { 1.15f32 }
-            let back: f32 = 1.65f32 + (actor.party_slot / 2u32).to_f32() * 1.1f32
+        if has_leader && !solo_mode && cur_idx != leader_idx && (actor.is_party || actor.is_player) && !has_script_queue {
+            let follow_slot = if actor.is_player { 0u32 } else { actor.party_slot + 1u32 }
+            let side: f32 = if follow_slot % 2u32 == 0u32 { -1.15f32 } else { 1.15f32 }
+            let back: f32 = 1.65f32 + (follow_slot / 2u32).to_f32() * 1.1f32
             let pfx = -std.f64.sin(pyaw.to_f64()).to_f32()
             let pfy = std.f64.cos(pyaw.to_f64()).to_f32()
             let prx = pfy
@@ -870,83 +972,78 @@ pub fn WorldState.step(
     let pz = 0.0f32
     let pyaw = 0.0f32
     let has_player = false
+    let leader_idx = if world.active_leader_idx < world.actors.len() && world.actors[world.active_leader_idx].alive
+        && (world.actors[world.active_leader_idx].is_player || world.actors[world.active_leader_idx].is_party) {
+        world.active_leader_idx
+    } else {
+        0u64
+    }
 
-    if !world.actors.is_empty() && world.actors[0].is_player && world.actors[0].alive {
+    if leader_idx < world.actors.len() && (world.actors[leader_idx].is_player || world.actors[leader_idx].is_party) && world.actors[leader_idx].alive {
         has_player = true
-        let prev_anim = world.actors[0].anim.current_anim.clone()
+        let prev_anim = world.actors[leader_idx].anim.current_anim.clone()
         let move_mag = std.f32.sqrt(player_move_dx * player_move_dx + player_move_dy * player_move_dy)
         if move_mag > 0.001f32 {
-            // Manual player movement interrupts queued script actions on the PC.
-            world.clear_actions(world.actors[0].object_id)
-            let speed = if running { world.actors[0].run_speed } else { world.actors[0].walk_speed }
+            world.clear_actions(world.actors[leader_idx].object_id)
+            let speed = if running { world.actors[leader_idx].run_speed } else { world.actors[leader_idx].walk_speed }
             let scale = if move_mag > 1.0f32 { 1.0f32 / move_mag } else { 1.0f32 }
             let dx = player_move_dx * scale * speed * dt
             let dy = player_move_dy * scale * speed * dt
             let res = world.walkmesh.move_constrained(
-                world.actors[0].x,
-                world.actors[0].y,
-                world.actors[0].z,
+                world.actors[leader_idx].x,
+                world.actors[leader_idx].y,
+                world.actors[leader_idx].z,
                 dx,
                 dy,
-                world.actors[0].radius,
+                world.actors[leader_idx].radius,
             )
-            world.actors[0].x = res.x
-            world.actors[0].y = res.y
-            world.actors[0].z = res.z
+            world.actors[leader_idx].x = res.x
+            world.actors[leader_idx].y = res.y
+            world.actors[leader_idx].z = res.z
             let target_yaw = (std.f64.atan2(player_move_dy.to_f64(), player_move_dx.to_f64()) - 1.57079632679).to_f32()
-            world.actors[0].yaw = turn_toward_yaw(world.actors[0].yaw, target_yaw, 10.5f32 * dt)
+            world.actors[leader_idx].yaw = turn_toward_yaw(world.actors[leader_idx].yaw, target_yaw, 10.5f32 * dt)
             if res.moved {
                 let target = if running {
-                    resolve_first_anim(world.anim_lib, world.actors[0].body.model.name, ["run", "walk"], "pause1")
+                    resolve_first_anim(world.anim_lib, world.actors[leader_idx].body.model.name, ["run", "walk"], "pause1")
                 } else {
-                    resolve_first_anim(world.anim_lib, world.actors[0].body.model.name, ["walk", "run"], "pause1")
+                    resolve_first_anim(world.anim_lib, world.actors[leader_idx].body.model.name, ["walk", "run"], "pause1")
                 }
-                world.actors[0].anim.play(target, true, 0.18f32)
+                world.actors[leader_idx].anim.play(target, true, 0.18f32)
             } else {
-                kl_log_trace(
-                    "walkmesh.blocked",
-                    "player step blocked by walkmesh or door",
-                    [
-                        .Float { key: "x", val: res.x },
-                        .Float { key: "y", val: res.y },
-                        .Float { key: "z", val: res.z },
-                        .Float { key: "dx", val: dx },
-                        .Float { key: "dy", val: dy },
-                    ],
-                )
-                let idle = resolve_first_anim(world.anim_lib, world.actors[0].body.model.name, ["pause1", "cpause1"], "pause1")
-                world.actors[0].anim.play(idle, true, 0.22f32)
+                let idle = resolve_first_anim(world.anim_lib, world.actors[leader_idx].body.model.name, ["pause1", "cpause1"], "pause1")
+                world.actors[leader_idx].anim.play(idle, true, 0.22f32)
             }
         } else {
-            let has_pc_actions = if world.registry.slot_of(world.actors[0].object_id) is .Some(pslot) {
+            let has_pc_actions = if world.registry.slot_of(world.actors[leader_idx].object_id) is .Some(pslot) {
                 !world.registry.entries[pslot].action_queue.is_empty()
             } else {
                 false
             }
             if !has_pc_actions {
-                let idle = resolve_first_anim(world.anim_lib, world.actors[0].body.model.name, ["pause1", "cpause1"], "pause1")
-                world.actors[0].anim.play(idle, true, 0.22f32)
+                let idle = resolve_first_anim(world.anim_lib, world.actors[leader_idx].body.model.name, ["pause1", "cpause1"], "pause1")
+                world.actors[leader_idx].anim.play(idle, true, 0.22f32)
             }
         }
-        if world.actors[0].anim.current_anim != prev_anim {
+        if world.actors[leader_idx].anim.current_anim != prev_anim {
             kl_log_debug(
                 "anim.transition",
-                "player animation changed",
+                "leader animation changed",
                 [
                     .Str { key: "from", val: prev_anim },
-                    .Str { key: "to", val: world.actors[0].anim.current_anim.clone() },
+                    .Str { key: "to", val: world.actors[leader_idx].anim.current_anim.clone() },
                     .Bool { key: "running", val: running },
                 ],
             )
         }
-        px = world.actors[0].x
-        py = world.actors[0].y
-        pz = world.actors[0].z
-        pyaw = world.actors[0].yaw
+        px = world.actors[leader_idx].x
+        py = world.actors[leader_idx].y
+        pz = world.actors[leader_idx].z
+        pyaw = world.actors[leader_idx].yaw
+        sync_registry_pose(mut world.registry, world.actors[leader_idx].object_id, px, py, pz, pyaw)
     }
 
     // 2. Party companion follow AI + advance all actor animations & lip-sync clocks.
-    step_actors(mut world.actors, mut world.registry, world.anim_lib, world.walkmesh, dt, has_player, px, py, pyaw)
+    step_actors(mut world.actors, mut world.registry, world.anim_lib, world.walkmesh, dt, has_player, leader_idx, world.solo_mode, px, py, pyaw)
 
     // 3. Advance interactive door & placeable animations & `.dwk` collision blockers
     step_doors(mut world.doors, world.anim_lib, mut world.walkmesh, dt)
@@ -1670,6 +1767,10 @@ pub fn WorldState.interact_nearest(
         } else {
             ""
         }
+        if world.placeables[best_idx].has_inventory {
+            kl_log_info("placeable.container", "opened container placeable", [.Str { key: "tag", val: tag.clone() }])
+            return .PlaceableContainer { object_id: oid, placeable_idx: best_idx, tag, script }
+        }
         kl_log_info("placeable.use", "interacted with placeable", [.Str { key: "tag", val: tag.clone() }, .Bool { key: "open", val: next_open }, .Str { key: "script", val: script.clone() }])
         return .PlaceableUsed { object_id: oid, tag, script, opened: next_open }
     } else if best_kind == 3u32 {
@@ -1730,4 +1831,154 @@ pub fn WorldState.start_actor_lip(
         ],
     )
     .Some(.LipStarted("Playing .lip facial sync '$label' on ${world.actors[actor_idx].name}"))
+}
+
+/// Cycle active party leader (`Tab` key or portrait click) among alive PC + party companions.
+pub fn WorldState.cycle_party_leader(mut world: WorldState) -> u64 {
+    let party_indices = Vec.new<u64>()
+    for i in 0u64..world.actors.len() {
+        if world.actors[i].alive && (world.actors[i].is_player || world.actors[i].is_party) {
+            party_indices.push(i)
+        }
+    }
+    if party_indices.len() <= 1u64 {
+        return world.active_leader_idx
+    }
+    let pos: u64 = 0u64
+    for i in 0u64..party_indices.len() {
+        if party_indices[i] == world.active_leader_idx {
+            pos = i
+            break
+        }
+    }
+    let next = party_indices[(pos + 1u64) % party_indices.len()]
+    world.active_leader_idx = next
+    next
+}
+
+/// Find the closest interactive entity (NPC, door, usable placeable) intersected by a 3D world ray.
+pub fn WorldState.pick_entity_ray(
+    world: WorldState,
+    ox: f32, oy: f32, oz: f32,
+    dx: f32, dy: f32, dz: f32,
+) -> Option<u32> {
+    let best_t: f32 = 35.0f32
+    let best_oid: u32 = OBJECT_INVALID
+
+    for actor in world.actors {
+        if !actor.alive || actor.is_player || actor.is_party { continue }
+        let cx = actor.x
+        let cy = actor.y
+        let cz = actor.z + 1.0f32
+        let lx = cx - ox
+        let ly = cy - oy
+        let lz = cz - oz
+        let proj = lx * dx + ly * dy + lz * dz
+        if proj <= 0.1f32 || proj >= best_t { continue }
+        let px = ox + dx * proj - cx
+        let py = oy + dy * proj - cy
+        let pz = oz + dz * proj - cz
+        let d2 = px * px + py * py + (pz * 0.65f32) * (pz * 0.65f32)
+        if d2 <= 0.72f32 * 0.72f32 {
+            best_t = proj
+            best_oid = actor.object_id
+        }
+    }
+    for door in world.doors {
+        if !door.alive { continue }
+        let cx = door.x
+        let cy = door.y
+        let cz = door.z + 1.25f32
+        let lx = cx - ox
+        let ly = cy - oy
+        let lz = cz - oz
+        let proj = lx * dx + ly * dy + lz * dz
+        if proj <= 0.1f32 || proj >= best_t { continue }
+        let px = ox + dx * proj - cx
+        let py = oy + dy * proj - cy
+        let pz = oz + dz * proj - cz
+        let d2 = px * px + py * py + (pz * 0.75f32) * (pz * 0.75f32)
+        if d2 <= 1.25f32 * 1.25f32 {
+            best_t = proj
+            best_oid = door.object_id
+        }
+    }
+    for pl in world.placeables {
+        if !pl.alive || !pl.usable { continue }
+        let cx = pl.x
+        let cy = pl.y
+        let cz = pl.z + 0.7f32
+        let lx = cx - ox
+        let ly = cy - oy
+        let lz = cz - oz
+        let proj = lx * dx + ly * dy + lz * dz
+        if proj <= 0.1f32 || proj >= best_t { continue }
+        let px = ox + dx * proj - cx
+        let py = oy + dy * proj - cy
+        let pz = oz + dz * proj - cz
+        let d2 = px * px + py * py + pz * pz
+        if d2 <= 0.95f32 * 0.95f32 {
+            best_t = proj
+            best_oid = pl.object_id
+        }
+    }
+
+    if best_oid != OBJECT_INVALID {
+        .Some(best_oid)
+    } else {
+        .None
+    }
+}
+
+/// Interact directly with a specific targeted `ObjectId` (used by 3D click/double-click targeting).
+pub fn WorldState.interact_object(
+    mut world: WorldState,
+    target_oid: u32,
+    force_unlock: bool,
+) -> InteractionResult needs { AudioHostSys, KlLog } {
+    if target_oid == OBJECT_INVALID {
+        return .None
+    }
+    let pos = world.get_object_pos(target_oid)
+    world.interact_nearest(pos.0, pos.1, pos.2, force_unlock)
+}
+
+/// Find the closest interactive entity within `max_dist` of `(x, y, z)` for automatic HUD targeting reticle.
+pub fn WorldState.nearest_interactive_target(world: WorldState, x: f32, y: f32, z: f32, max_dist: f32) -> Option<u32> {
+    let best_d2 = max_dist * max_dist
+    let best_oid = OBJECT_INVALID
+    for actor in world.actors {
+        if !actor.alive || actor.is_player || actor.is_party { continue }
+        let dx = actor.x - x
+        let dy = actor.y - y
+        let dz = actor.z - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_oid = actor.object_id
+        }
+    }
+    for door in world.doors {
+        if !door.alive { continue }
+        let dx = door.x - x
+        let dy = door.y - y
+        let dz = door.z - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_oid = door.object_id
+        }
+    }
+    for pl in world.placeables {
+        if !pl.alive || !pl.usable { continue }
+        let dx = pl.x - x
+        let dy = pl.y - y
+        let dz = pl.z - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_oid = pl.object_id
+        }
+    }
+    if best_oid != OBJECT_INVALID { .Some(best_oid) } else { .None }
 }

@@ -549,7 +549,9 @@ priv fn dispatch_objects_and_party(
         }
         "GetName" => {
             let oid = arg_obj(args, 0u64, OBJECT_INVALID)
-            let n = if world.registry.slot_of(oid) is .Some(slot) {
+            let n = if oid == world.player_obj_id && session.pc_sheet.name != "" {
+                session.pc_sheet.name.clone()
+            } else if world.registry.slot_of(oid) is .Some(slot) {
                 world.registry.entries[slot].name.clone()
             } else {
                 ""
@@ -762,11 +764,12 @@ priv fn dispatch_objects_and_party(
 priv fn dispatch_world_and_movement(
     name: str,
     args: [ScriptValue],
+    vfs: Vfs,
     mut world: WorldState,
-    session: SessionState,
+    mut session: SessionState,
     mut rt: ScriptRuntime,
     ctx: ScriptContext,
-) -> Option<Option<ScriptValue>> needs { AudioHostSys, KlLog } {
+) -> Option<Option<ScriptValue>> needs { std.sys.Fs, AudioHostSys, KlLog } {
     let deg2rad: f32 = 0.017453292f32
     match name {
         "GetLocked" => {
@@ -865,9 +868,49 @@ priv fn dispatch_world_and_movement(
             let tpl = ascii_lower(arg_str(args, 0u64))
             let owner = arg_obj(args, 1u64, ctx.self_id)
             let stack = arg_int(args, 2u64, 1i32)
+            let eff_stack = if stack > 0i32 { stack } else { 1i32 }
             if world.registry.slot_of(owner) is .Some(oslot) {
-                let item_id = world.registry.alloc_item(tpl.clone(), tpl, if stack > 0i32 { stack } else { 1i32 })
+                let item_id = world.registry.alloc_item(tpl, tpl, eff_stack)
                 world.registry.entries[oslot].inventory.push(item_id)
+                if owner == world.player_obj_id {
+                    let bi_opt: Option<TwoDaTable> = {
+                        let raw_bi: Option<Vec<u8>> = try {
+                            vfs.read_resource("baseitems.2da")?
+                        } catch {
+                            std.sys.IoError { .. } => Option.None
+                        }
+                        if raw_bi is .Some(b) {
+                            try { Option.Some(parse_2da(b)?) } catch {
+                                FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+                            }
+                        } else {
+                            Option.None
+                        }
+                    }
+                    let tbls = RpgTables {
+                        classes: .None,
+                        portraits: .None,
+                        skills: .None,
+                        feats: .None,
+                        spells: .None,
+                        baseitems: bi_opt,
+                        iprp_damagecost: .None,
+                        iprp_damagetype: .None,
+                        dialog_anims: .None,
+                        exptable: .None,
+                        cls_st_g: .None,
+                        cls_st_c: .None,
+                        cls_st_s: .None,
+                        journal: .None,
+                        ltr_male: .None,
+                        ltr_female: .None,
+                        ltr_last: .None,
+                    }
+                    let inst = resolve_item_from_uti(vfs, tbls, rt.tlk, tpl, item_id, eff_stack)
+                    let iname = inst.name.clone()
+                    session.add_party_item(move inst)
+                    session.push_message("item", "Item Received: $iname", true)
+                }
                 .Some(.Some(.Object(item_id)))
             } else {
                 .Some(.Some(.Object(OBJECT_INVALID)))
@@ -1161,23 +1204,109 @@ priv fn dispatch_exec_and_systems(
             .Some(.None)
         }
         "PlayMovieQueue" => .Some(.None)
-        "ActionStartConversation" | "BeginConversation" => {
+        "ActionStartConversation" => {
             let target = arg_obj(args, 0u64, OBJECT_INVALID)
-            let dlg = ascii_lower(arg_str(args, 1u64))
+            let dlg_arg = ascii_lower(arg_str(args, 1u64))
+            let dlg = if dlg_arg != "" {
+                dlg_arg
+            } else if world.registry.slot_of(ctx.self_id) is .Some(s) {
+                world.registry.entries[s].conversation.clone()
+            } else {
+                ""
+            }
             kl_log_info(
-                "script.dialogue_stub",
-                "dialogue requested (deferred to Milestone 4 .dlg UI)",
+                "script.dialogue",
+                "conversation queued by ActionStartConversation",
                 [
                     .Str { key: "script", val: ctx.script_name.clone() },
-                    .UInt { key: "speaker", val: ctx.self_id.to_u64() },
+                    .UInt { key: "owner", val: ctx.self_id.to_u64() },
                     .UInt { key: "target", val: target.to_u64() },
                     .Str { key: "dlg", val: dlg.clone() },
                 ],
             )
+            if dlg != "" {
+                rt.pending_conversation = .Some(PendingConversation {
+                    owner_id: ctx.self_id,
+                    target_id: if target != OBJECT_INVALID { target } else { world.player_obj_id },
+                    dlg_resref: dlg.clone(),
+                })
+            }
             world.queue_action(ctx.self_id, .StartConversation { target_id: target, dlg_resref: dlg })
             .Some(.None)
         }
-        "IsInConversation" => .Some(.Some(.Int(0i32)))
+        "BeginConversation" => {
+            // NWScript `int BeginConversation(string sResRef="", object oObjectToDialog=OBJECT_INVALID)` (`params = "so"`)
+            let dlg_arg = ascii_lower(arg_str(args, 0u64))
+            let target = arg_obj(args, 1u64, OBJECT_INVALID)
+            let dlg = if dlg_arg != "" {
+                dlg_arg
+            } else if world.registry.slot_of(ctx.self_id) is .Some(s) {
+                world.registry.entries[s].conversation.clone()
+            } else {
+                ""
+            }
+            kl_log_info(
+                "script.dialogue",
+                "conversation queued by BeginConversation",
+                [
+                    .Str { key: "script", val: ctx.script_name.clone() },
+                    .UInt { key: "owner", val: ctx.self_id.to_u64() },
+                    .UInt { key: "target", val: target.to_u64() },
+                    .Str { key: "dlg", val: dlg.clone() },
+                ],
+            )
+            if dlg != "" {
+                rt.pending_conversation = .Some(PendingConversation {
+                    owner_id: ctx.self_id,
+                    target_id: if target != OBJECT_INVALID { target } else { world.player_obj_id },
+                    dlg_resref: dlg.clone(),
+                })
+                world.queue_action(ctx.self_id, .StartConversation { target_id: target, dlg_resref: dlg })
+                .Some(.Some(.Int(1i32)))
+            } else {
+                .Some(.Some(.Int(0i32)))
+            }
+        }
+        "IsInConversation" => .Some(.Some(.Int(if rt.in_conversation { 1i32 } else { 0i32 })))
+        "GetPCSpeaker" => .Some(.Some(.Object(if rt.pc_speaker_id != OBJECT_INVALID { rt.pc_speaker_id } else { world.player_obj_id })))
+        "SetCustomToken" => {
+            let tid = arg_int(args, 0u64, 0i32)
+            let val = arg_str(args, 1u64)
+            session.set_custom_token(tid, val)
+            .Some(.None)
+        }
+        "BarkString" => {
+            let speaker = arg_obj(args, 0u64, ctx.self_id)
+            let sr = arg_int(args, 1u64, -1i32)
+            if sr >= 0i32 {
+                if rt.tlk is .Some(tlk) {
+                    if tlk.get_text(sr.to_u32()) is .Some(txt) {
+                        rt.pending_bark = .Some((speaker, txt.clone()))
+                        session.push_message("bark", txt, true)
+                    }
+                }
+            }
+            .Some(.None)
+        }
+        "ActionBarkString" => {
+            let sr = arg_int(args, 0u64, -1i32)
+            if sr >= 0i32 {
+                if rt.tlk is .Some(tlk) {
+                    if tlk.get_text(sr.to_u32()) is .Some(txt) {
+                        rt.pending_bark = .Some((ctx.self_id, txt.clone()))
+                        session.push_message("bark", txt, true)
+                    }
+                }
+            }
+            .Some(.None)
+        }
+        "SendMessageToPC" => {
+            let msg = arg_str(args, 1u64)
+            if msg != "" {
+                session.push_message("msg", msg, true)
+            }
+            .Some(.None)
+        }
         "PlaySound" => {
             let sname = ascii_lower(arg_str(args, 0u64))
             if sname != "" {
@@ -1228,6 +1357,7 @@ priv fn dispatch_exec_and_systems(
             let plot = arg_str(args, 0u64)
             let st = arg_int(args, 1u64, 0i32)
             session.set_journal(plot, st)
+            session.push_message("journal", "Journal Updated", true)
             kl_log_info("script.action", "AddJournalQuestEntry", [.Str { key: "plot", val: plot }, .Int { key: "state", val: st.to_i64() }])
             .Some(.None)
         }
@@ -1241,8 +1371,146 @@ priv fn dispatch_exec_and_systems(
             let npc = arg_int(args, 0u64, 0i32)
             let delta = arg_int(args, 1u64, 0i32)
             session.modify_influence(npc, delta)
+            let inf_msg = if delta >= 0i32 { "Influence Gained" } else { "Influence Lost" }
+            session.push_message("influence", inf_msg, true)
             kl_log_info("script.action", "ModifyInfluence", [.Int { key: "npc", val: npc.to_i64() }, .Int { key: "delta", val: delta.to_i64() }])
             .Some(.None)
+        }
+        "GetAbilityScore" => {
+            let oid = arg_obj(args, 0u64, ctx.self_id)
+            let ab = arg_int(args, 1u64, 0i32)
+            let val = if oid == world.player_obj_id && ab >= 0i32 && ab < 6i32 {
+                session.pc_sheet.abilities[ab.to_u64()]
+            } else {
+                10i32
+            }
+            .Some(.Some(.Int(val)))
+        }
+        "GetAbilityModifier" => {
+            let ab = arg_int(args, 0u64, 0i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let sc = if oid == world.player_obj_id && ab >= 0i32 && ab < 6i32 {
+                session.pc_sheet.abilities[ab.to_u64()]
+            } else {
+                10i32
+            }
+            .Some(.Some(.Int(ability_modifier(sc))))
+        }
+        "GetSkillRank" => {
+            let sk = arg_int(args, 0u64, 0i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let rk = if oid == world.player_obj_id && sk >= 0i32 && sk < 8i32 {
+                session.pc_sheet.effective_skill(sk.to_u64())
+            } else {
+                0i32
+            }
+            .Some(.Some(.Int(rk)))
+        }
+        "GetHasSkill" => {
+            let sk = arg_int(args, 0u64, 0i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let has = oid == world.player_obj_id && sk >= 0i32 && sk < 8i32 && session.pc_sheet.skills[sk.to_u64()] > 0i32
+            .Some(.Some(.Int(if has { 1i32 } else { 0i32 })))
+        }
+        "GetHasFeat" => {
+            let fid = arg_int(args, 0u64, -1i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let has = oid == world.player_obj_id && fid >= 0i32 && session.pc_sheet.has_feat(fid.to_u32())
+            .Some(.Some(.Int(if has { 1i32 } else { 0i32 })))
+        }
+        "GetHasSpell" => {
+            let sid = arg_int(args, 0u64, -1i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let has = oid == world.player_obj_id && sid >= 0i32 && session.pc_sheet.has_power(sid.to_u32())
+            .Some(.Some(.Int(if has { 1i32 } else { 0i32 })))
+        }
+        "GetGender" => {
+            let oid = arg_obj(args, 0u64, ctx.self_id)
+            let g = if oid == world.player_obj_id { session.pc_sheet.gender } else { 0i32 }
+            .Some(.Some(.Int(g)))
+        }
+        "GetClassByPosition" => {
+            let pos = arg_int(args, 0u64, 1i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let cid = if oid == world.player_obj_id && pos == 1i32 { session.pc_sheet.class_id } else { 255i32 }
+            .Some(.Some(.Int(cid)))
+        }
+        "GetLevelByPosition" => {
+            let pos = arg_int(args, 0u64, 1i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let lvl = if oid == world.player_obj_id && pos == 1i32 { session.pc_sheet.level } else { 0i32 }
+            .Some(.Some(.Int(lvl)))
+        }
+        "GetLevelByClass" => {
+            let cls = arg_int(args, 0u64, -1i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let lvl = if oid == world.player_obj_id && cls == session.pc_sheet.class_id { session.pc_sheet.level } else { 0i32 }
+            .Some(.Some(.Int(lvl)))
+        }
+        "GetHitDice" => {
+            let oid = arg_obj(args, 0u64, ctx.self_id)
+            let hd = if oid == world.player_obj_id { session.pc_sheet.level } else { 1i32 }
+            .Some(.Some(.Int(hd)))
+        }
+        "GetGoodEvilValue" => {
+            let oid = arg_obj(args, 0u64, ctx.self_id)
+            let al = if oid == world.player_obj_id { session.pc_sheet.alignment } else { 50i32 }
+            .Some(.Some(.Int(al)))
+        }
+        "AdjustAlignment" => {
+            let oid = arg_obj(args, 0u64, world.player_obj_id)
+            let kind = arg_int(args, 1u64, 0i32)
+            let shift = arg_int(args, 2u64, 0i32)
+            if oid == world.player_obj_id {
+                let delta = if kind == 5i32 { -shift } else { shift } // ALIGNMENT_EVIL=5, LIGHT=4
+                let next = session.pc_sheet.alignment + delta
+                session.pc_sheet.alignment = if next < 0i32 { 0i32 } else if next > 100i32 { 100i32 } else { next }
+                let msg = if delta >= 0i32 { "Light Side Points Gained" } else { "Dark Side Points Gained" }
+                session.push_message("alignment", msg, true)
+            }
+            .Some(.None)
+        }
+        "GetCurrentHitPoints" => .Some(.Some(.Int(session.pc_sheet.hp)))
+        "GetMaxHitPoints" => .Some(.Some(.Int(session.pc_sheet.max_hp)))
+        "GetCurrentForcePoints" => .Some(.Some(.Int(session.pc_sheet.fp)))
+        "GetMaxForcePoints" => .Some(.Some(.Int(session.pc_sheet.max_fp)))
+        "GiveGoldToCreature" => {
+            let amt = arg_int(args, 1u64, 0i32)
+            if amt > 0i32 {
+                session.modify_credits(amt)
+                session.push_message("credits", "Received $amt Credits", true)
+            }
+            .Some(.None)
+        }
+        "TakeGoldFromCreature" => {
+            let amt = arg_int(args, 0u64, 0i32)
+            if amt > 0i32 {
+                session.modify_credits(-amt)
+                session.push_message("credits", "Lost $amt Credits", true)
+            }
+            .Some(.None)
+        }
+        "GetGold" => .Some(.Some(.Int(session.party_credits)))
+        "GetItemInSlot" => {
+            let slot_id = arg_int(args, 0u64, -1i32)
+            let oid = arg_obj(args, 1u64, ctx.self_id)
+            let res = if oid == world.player_obj_id {
+                if session.pc_sheet.equipment.get_slot(slot_id) is .Some(it) { it.object_id } else { OBJECT_INVALID }
+            } else {
+                OBJECT_INVALID
+            }
+            .Some(.Some(.Object(res)))
+        }
+        "GetBaseItemType" => {
+            let iid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let bt = 0i32
+            for it in session.party_inventory {
+                if it.object_id == iid {
+                    bt = it.base_item.to_i32()
+                    break
+                }
+            }
+            .Some(.Some(.Int(bt)))
         }
         "Get2DAString" => {
             let tname = ascii_lower(arg_str(args, 0u64))
@@ -1308,7 +1576,7 @@ pub fn dispatch_action(
     if dispatch_objects_and_party(sig.name, args, mut world, mut session, mut rt, ctx) is .Some(res) {
         return res
     }
-    if dispatch_world_and_movement(sig.name, args, mut world, session, mut rt, ctx) is .Some(res) {
+    if dispatch_world_and_movement(sig.name, args, vfs, mut world, mut session, mut rt, ctx) is .Some(res) {
         return res
     }
     if dispatch_exec_and_systems(sig.name, args, move closure, vfs, mut world, mut session, mut rt, ctx) is .Some(res) {

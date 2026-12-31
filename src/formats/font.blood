@@ -1,0 +1,271 @@
+namespace klotor
+
+/// UV rectangle and pixel advance metrics for one glyph in an Odyssey bitmap font atlas.
+@derive(Copy, Show)
+pub struct FontGlyph {
+    /// Top-down GPU UVs (`u0..u1`, `v0..v1` where `v0 < v1` matches row-0-first texture upload).
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+    /// Nominal unscaled glyph width and height in reference GUI pixels (`800x600` space).
+    pub width: f32
+    pub height: f32
+}
+
+/// Parsed Odyssey `.tpc` trailing TXI bitmap font metrics (`dialogfont16x16`, `fnt_d16x16`, etc.).
+pub struct BitmapFontMetrics {
+    pub num_chars: u32
+    pub line_height: f32
+    pub baseline_height: f32
+    pub spacing_r: f32
+    pub spacing_b: f32
+    pub filter_nearest: bool
+    pub glyphs: Vec<FontGlyph>
+}
+
+priv fn font_split_ws(line: str) -> Vec<str> {
+    let raw = std.bytes.of_str(line)
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if cur.len() > 0u64 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn font_parse_f32_or(s: str, fallback: f32) -> f32 {
+    let v: f64 = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => fallback.to_f64()
+    }
+    v.to_f32()
+}
+
+priv fn font_parse_u32_or(s: str, fallback: u32) -> u32 {
+    let v: u64 = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fallback.to_u64()
+        std.Overflow { .. } => fallback.to_u64()
+    }
+    v.to_u32()
+}
+
+/// Parse Odyssey bitmap font glyph coordinates from a `.tpc`'s trailing TXI metadata.
+pub fn parse_txi_font(txi_text: str, tex_w: u32, tex_h: u32) -> BitmapFontMetrics fails { FormatError } {
+    let raw = std.bytes.of_str(txi_text)
+    if raw.len() == 0u64 {
+        fail .Truncated
+    }
+
+    let lines = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 10u8 {
+            lines.push(cur.to_str() ?? "")
+            cur.clear()
+        } else if b != 13u8 {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        lines.push(cur.to_str() ?? "")
+    }
+
+    let num_chars: u32 = 0u32
+    let font_height_raw: f32 = 0.16f32
+    let baseline_raw: f32 = 0.16f32
+    let tex_width_raw: f32 = 0.0f32
+    let spacing_r_raw: f32 = 0.0f32
+    let spacing_b_raw: f32 = 0.0f32
+    let filter_nearest = false
+    let ul = Vec.new<(f32, f32)>()
+    let lr = Vec.new<(f32, f32)>()
+
+    // State: 0 = header, 1 = reading upperleftcoords, 2 = reading lowerrightcoords
+    let mode: u32 = 0u32
+    let remaining: u32 = 0u32
+
+    for line in lines {
+        let toks = font_split_ws(line)
+        if toks.is_empty() {
+            continue
+        }
+        let k = ascii_lower(toks[0])
+        if mode != 0u32 && remaining > 0u32 {
+            // If a new keyword appears early, exit coordinate list cleanly.
+            if k == "lowerrightcoords" || k == "upperleftcoords" || k == "numchars" || k == "fontheight" {
+                mode = 0u32
+                remaining = 0u32
+            } else if toks.len() >= 2u64 {
+                let u = font_parse_f32_or(toks[0], 0.0f32)
+                let v = font_parse_f32_or(toks[1], 0.0f32)
+                if mode == 1u32 {
+                    ul.push((u, v))
+                } else {
+                    lr.push((u, v))
+                }
+                remaining = remaining - 1u32
+                if remaining == 0u32 {
+                    mode = 0u32
+                }
+                continue
+            }
+        }
+
+        if k == "numchars" && toks.len() >= 2u64 {
+            num_chars = font_parse_u32_or(toks[1], 256u32)
+        } else if k == "fontheight" && toks.len() >= 2u64 {
+            font_height_raw = font_parse_f32_or(toks[1], 0.16f32)
+        } else if k == "baselineheight" && toks.len() >= 2u64 {
+            baseline_raw = font_parse_f32_or(toks[1], font_height_raw)
+        } else if k == "texturewidth" && toks.len() >= 2u64 {
+            tex_width_raw = font_parse_f32_or(toks[1], 0.0f32)
+        } else if k == "spacingr" && toks.len() >= 2u64 {
+            spacing_r_raw = font_parse_f32_or(toks[1], 0.0f32)
+        } else if k == "spacingb" && toks.len() >= 2u64 {
+            spacing_b_raw = font_parse_f32_or(toks[1], 0.0f32)
+        } else if k == "filter" && toks.len() >= 2u64 {
+            filter_nearest = font_parse_u32_or(toks[1], 1u32) == 0u32
+        } else if k == "upperleftcoords" && toks.len() >= 2u64 {
+            mode = 1u32
+            remaining = font_parse_u32_or(toks[1], num_chars)
+        } else if k == "lowerrightcoords" && toks.len() >= 2u64 {
+            mode = 2u32
+            remaining = font_parse_u32_or(toks[1], num_chars)
+        }
+    }
+
+    if ul.is_empty() || lr.is_empty() {
+        fail .UnsupportedField
+    }
+    let count = if ul.len() < lr.len() { ul.len() } else { lr.len() }
+    let line_height = if font_height_raw > 0.001f32 { font_height_raw * 100.0f32 } else { 16.0f32 }
+    let baseline_height = if baseline_raw > 0.001f32 { baseline_raw * 100.0f32 } else { line_height }
+    let spacing_r = spacing_r_raw * 100.0f32
+    let spacing_b = spacing_b_raw * 100.0f32
+
+    // Odyssey TXI expresses `fontheight` and `texturewidth` in 100-px units (e.g. 0.16 = 16px, 2.56 = 256px).
+    // When `tex_w` differs (e.g. HD font override), `tex_w_ref` keeps glyph sizes consistent in reference pixels.
+    let ref_tex_w = if tex_width_raw > 0.01f32 {
+        tex_width_raw * 100.0f32
+    } else if tex_w > 0u32 {
+        tex_w.to_f32()
+    } else {
+        256.0f32
+    }
+    let aspect_h = if tex_w > 0u32 && tex_h > 0u32 {
+        ref_tex_w * (tex_h.to_f32() / tex_w.to_f32())
+    } else {
+        ref_tex_w
+    }
+
+    let glyphs = Vec.with_capacity<FontGlyph>(count)
+    for i in 0u64..count {
+        let u0 = ul[i].0
+        let v_top_txi = ul[i].1
+        let u1 = lr[i].0
+        let v_bot_txi = lr[i].1
+        // Convert bottom-up TXI V (`1.0` at top of atlas) into top-down GPU V (`0.0` at top).
+        let v0 = 1.0f32 - v_top_txi
+        let v1 = 1.0f32 - v_bot_txi
+        let du = if u1 > u0 { u1 - u0 } else { 0.0f32 }
+        let dv = if v1 > v0 { v1 - v0 } else { 0.0f32 }
+        let gw = du * ref_tex_w
+        let gh = if dv > 0.0001f32 { dv * aspect_h } else { line_height }
+        glyphs.push(FontGlyph {
+            u0,
+            v0,
+            u1,
+            v1,
+            width: gw,
+            height: gh,
+        })
+    }
+
+    BitmapFontMetrics {
+        num_chars: count.to_u32(),
+        line_height,
+        baseline_height,
+        spacing_r,
+        spacing_b,
+        filter_nearest,
+        glyphs,
+    }
+}
+
+/// Measure pixel width of a single line of text at `scale`.
+pub fn measure_font_line(metrics: BitmapFontMetrics, text: str, scale: f32) -> f32 {
+    let raw = std.bytes.of_str(text)
+    let w: f32 = 0.0f32
+    let n = metrics.glyphs.len()
+    for b in raw {
+        let idx = b.to_u64()
+        let adv = if idx < n && metrics.glyphs[idx].width > 0.01f32 {
+            metrics.glyphs[idx].width + metrics.spacing_r
+        } else if b == 32u8 {
+            metrics.line_height * 0.35f32
+        } else {
+            metrics.line_height * 0.45f32
+        }
+        w = w + adv * scale
+    }
+    w
+}
+
+/// Word-wrap `text` to fit within `max_width` pixels at `scale`, honoring explicit `\n` newlines.
+pub fn wrap_font_text(metrics: BitmapFontMetrics, text: str, max_width: f32, scale: f32) -> Vec<str> {
+    let out = Vec.new<str>()
+    if text == "" {
+        return out
+    }
+    let eff_max = if max_width < 24.0f32 { 24.0f32 } else { max_width }
+    let raw = std.bytes.of_str(text)
+    let paras = Vec.new<str>()
+    let pcur = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 10u8 {
+            paras.push(pcur.to_str() ?? "")
+            pcur.clear()
+        } else if b != 13u8 {
+            pcur.push_byte(b)
+        }
+    }
+    paras.push(pcur.to_str() ?? "")
+
+    for para in paras {
+        if para == "" {
+            out.push("")
+            continue
+        }
+        let words = font_split_ws(para)
+        if words.is_empty() {
+            out.push("")
+            continue
+        }
+        let line = words[0].clone()
+        for wi in 1u64..words.len() {
+            let cand = "${line} ${words[wi]}"
+            if measure_font_line(metrics, cand, scale) <= eff_max {
+                line = cand
+            } else {
+                out.push(line)
+                line = words[wi].clone()
+            }
+        }
+        out.push(line)
+    }
+    out
+}
