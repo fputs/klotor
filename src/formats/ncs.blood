@@ -1,0 +1,420 @@
+namespace klotor
+
+/// Aurora / Odyssey `NCS V1.0` bytecode opcodes.
+pub const NCS_OP_CPDOWNSP: u8 = 0x01u8
+pub const NCS_OP_RSADD: u8 = 0x02u8
+pub const NCS_OP_CPTOPSP: u8 = 0x03u8
+pub const NCS_OP_CONST: u8 = 0x04u8
+pub const NCS_OP_ACTION: u8 = 0x05u8
+pub const NCS_OP_LOGANDII: u8 = 0x06u8
+pub const NCS_OP_LOGORII: u8 = 0x07u8
+pub const NCS_OP_INCORII: u8 = 0x08u8
+pub const NCS_OP_EXCORII: u8 = 0x09u8
+pub const NCS_OP_BOOLANDII: u8 = 0x0Au8
+pub const NCS_OP_EQUAL: u8 = 0x0Bu8
+pub const NCS_OP_NEQUAL: u8 = 0x0Cu8
+pub const NCS_OP_GEQ: u8 = 0x0Du8
+pub const NCS_OP_GT: u8 = 0x0Eu8
+pub const NCS_OP_LT: u8 = 0x0Fu8
+pub const NCS_OP_LEQ: u8 = 0x10u8
+pub const NCS_OP_SHLEFTII: u8 = 0x11u8
+pub const NCS_OP_SHRIGHTII: u8 = 0x12u8
+pub const NCS_OP_USHRIGHTII: u8 = 0x13u8
+pub const NCS_OP_ADD: u8 = 0x14u8
+pub const NCS_OP_SUB: u8 = 0x15u8
+pub const NCS_OP_MUL: u8 = 0x16u8
+pub const NCS_OP_DIV: u8 = 0x17u8
+pub const NCS_OP_MODII: u8 = 0x18u8
+pub const NCS_OP_NEG: u8 = 0x19u8
+pub const NCS_OP_COMPI: u8 = 0x1Au8
+pub const NCS_OP_MOVSP: u8 = 0x1Bu8
+pub const NCS_OP_STORE_STATEALL: u8 = 0x1Cu8
+pub const NCS_OP_JMP: u8 = 0x1Du8
+pub const NCS_OP_JSR: u8 = 0x1Eu8
+pub const NCS_OP_JZ: u8 = 0x1Fu8
+pub const NCS_OP_RETN: u8 = 0x20u8
+pub const NCS_OP_DESTRUCT: u8 = 0x21u8
+pub const NCS_OP_NOTI: u8 = 0x22u8
+pub const NCS_OP_DECISP: u8 = 0x23u8
+pub const NCS_OP_INCISP: u8 = 0x24u8
+pub const NCS_OP_JNZ: u8 = 0x25u8
+pub const NCS_OP_CPDOWNBP: u8 = 0x26u8
+pub const NCS_OP_CPTOPBP: u8 = 0x27u8
+pub const NCS_OP_DECIBP: u8 = 0x28u8
+pub const NCS_OP_INCIBP: u8 = 0x29u8
+pub const NCS_OP_SAVEBP: u8 = 0x2Au8
+pub const NCS_OP_RESTOREBP: u8 = 0x2Bu8
+pub const NCS_OP_STORE_STATE: u8 = 0x2Cu8
+pub const NCS_OP_NOP: u8 = 0x2Du8
+
+/// Operand payload decoded for a single `NCS V1.0` instruction.
+pub enum NcsOperand {
+    None
+    Int(i32)
+    Float(f32)
+    Str(str)
+    Obj(u32)
+    StackCopy { offset: i32, size: u16 }
+    Action { routine_id: u16, arg_count: u8 }
+    StructSize(u16)
+    Destruct { total_size: u16, keep_offset: i16, keep_size: u16 }
+    StoreState { bp_size: u32, sp_size: u32 }
+}
+
+/// One decoded `NCS V1.0` instruction with byte offsets relative to file byte 0.
+pub struct NcsInstr {
+    pub offset: u32
+    pub next_offset: u32
+    pub opcode: u8
+    pub qual: u8
+    pub operand: NcsOperand
+}
+
+/// Parsed `NCS V1.0` bytecode program with O(1) byte-offset-to-instruction-index lookup.
+pub struct NcsProgram {
+    pub byte_len: u32
+    pub instrs: Vec<NcsInstr>
+    pub offset_to_idx: Map<u32, u64>
+    pub action_call_count: u64
+    pub closure_count: u64
+}
+
+priv fn read_u16_be_at(src: [u8], off: u64) -> u16 fails { FormatError } {
+    if off + 2u64 > src.len() {
+        fail .Truncated
+    }
+    let b0 = src[off].to_u16()
+    let b1 = src[off + 1u64].to_u16()
+    (b0 << 8u16) | b1
+}
+
+priv fn read_i16_be_at(src: [u8], off: u64) -> i16 fails { FormatError } {
+    read_u16_be_at(src, off)?.to_i16()
+}
+
+priv fn read_u32_be_at(src: [u8], off: u64) -> u32 fails { FormatError } {
+    if off + 4u64 > src.len() {
+        fail .Truncated
+    }
+    let b0 = src[off].to_u32()
+    let b1 = src[off + 1u64].to_u32()
+    let b2 = src[off + 2u64].to_u32()
+    let b3 = src[off + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn read_i32_be_at(src: [u8], off: u64) -> i32 fails { FormatError } {
+    read_u32_be_at(src, off)?.to_i32()
+}
+
+priv fn read_f32_be_at(src: [u8], off: u64) -> f32 fails { FormatError } {
+    let bits = read_u32_be_at(src, off)?
+    std.f32.from_bits(bits)
+}
+
+/// Parse an Aurora / Odyssey `NCS V1.0` compiled NWScript binary purely from borrowed bytes.
+pub fn parse_ncs(data: [u8]) -> NcsProgram fails { FormatError } {
+    if data.len() < 13u64 {
+        fail .Truncated
+    }
+    if !match_magic4(data, 0u64, b"NCS ") {
+        fail .BadMagic
+    }
+    if !match_magic4(data, 4u64, b"V1.0") {
+        fail .BadVersion
+    }
+    if data[8] != 0x42u8 {
+        fail .BadMagic
+    }
+
+    let declared_len = read_u32_be_at(data, 9u64)?
+    if declared_len < 13u32 || declared_len.to_u64() > data.len() {
+        fail .InvalidOffset
+    }
+
+    let end = declared_len.to_u64()
+    let pos: u64 = 13u64
+    let instrs = Vec.new<NcsInstr>()
+    let offset_to_idx = Map.new<u32, u64>()
+    let action_call_count: u64 = 0u64
+    let closure_count: u64 = 0u64
+
+    while pos < end {
+        if pos + 2u64 > end {
+            fail .Truncated
+        }
+        let start = pos.to_u32()
+        let opcode = data[pos]
+        let qual = data[pos + 1u64]
+        pos = pos + 2u64
+
+        let operand: NcsOperand = match opcode {
+            0x01u8 | 0x03u8 | 0x26u8 | 0x27u8 => {
+                if pos + 6u64 > end { fail .Truncated }
+                let offset = read_i32_be_at(data, pos)?
+                let size = read_u16_be_at(data, pos + 4u64)?
+                pos = pos + 6u64
+                .StackCopy { offset, size }
+            }
+            0x04u8 => {
+                match qual {
+                    0x03u8 => {
+                        if pos + 4u64 > end { fail .Truncated }
+                        let v = read_i32_be_at(data, pos)?
+                        pos = pos + 4u64
+                        .Int(v)
+                    }
+                    0x04u8 => {
+                        if pos + 4u64 > end { fail .Truncated }
+                        let v = read_f32_be_at(data, pos)?
+                        pos = pos + 4u64
+                        .Float(v)
+                    }
+                    0x05u8 => {
+                        if pos + 2u64 > end { fail .Truncated }
+                        let slen = read_u16_be_at(data, pos)?.to_u64()
+                        pos = pos + 2u64
+                        if pos + slen > end { fail .Truncated }
+                        let s = std.text.from_utf8_lossy(data[pos..pos + slen])
+                        pos = pos + slen
+                        .Str(s)
+                    }
+                    0x06u8 => {
+                        if pos + 4u64 > end { fail .Truncated }
+                        let v = read_u32_be_at(data, pos)?
+                        pos = pos + 4u64
+                        .Obj(v)
+                    }
+                    _ => fail .UnsupportedField
+                }
+            }
+            0x05u8 => {
+                if pos + 3u64 > end { fail .Truncated }
+                let routine_id = read_u16_be_at(data, pos)?
+                let arg_count = data[pos + 2u64]
+                pos = pos + 3u64
+                action_call_count = action_call_count + 1u64
+                .Action { routine_id, arg_count }
+            }
+            0x0Bu8 | 0x0Cu8 => {
+                if qual == 0x24u8 {
+                    if pos + 2u64 > end { fail .Truncated }
+                    let sz = read_u16_be_at(data, pos)?
+                    pos = pos + 2u64
+                    .StructSize(sz)
+                } else {
+                    .None
+                }
+            }
+            0x1Bu8 | 0x1Du8 | 0x1Eu8 | 0x1Fu8 | 0x23u8 | 0x24u8 | 0x25u8 | 0x28u8 | 0x29u8 => {
+                if pos + 4u64 > end { fail .Truncated }
+                let v = read_i32_be_at(data, pos)?
+                pos = pos + 4u64
+                .Int(v)
+            }
+            0x21u8 => {
+                if pos + 6u64 > end { fail .Truncated }
+                let total_size = read_u16_be_at(data, pos)?
+                let keep_offset = read_i16_be_at(data, pos + 2u64)?
+                let keep_size = read_u16_be_at(data, pos + 4u64)?
+                pos = pos + 6u64
+                .Destruct { total_size, keep_offset, keep_size }
+            }
+            0x2Cu8 => {
+                if pos + 8u64 > end { fail .Truncated }
+                let bp_size = read_u32_be_at(data, pos)?
+                let sp_size = read_u32_be_at(data, pos + 4u64)?
+                pos = pos + 8u64
+                closure_count = closure_count + 1u64
+                .StoreState { bp_size, sp_size }
+            }
+            0x02u8 | 0x06u8 | 0x07u8 | 0x08u8 | 0x09u8 | 0x0Au8
+            | 0x0Du8 | 0x0Eu8 | 0x0Fu8 | 0x10u8 | 0x11u8 | 0x12u8 | 0x13u8
+            | 0x14u8 | 0x15u8 | 0x16u8 | 0x17u8 | 0x18u8 | 0x19u8 | 0x1Au8
+            | 0x1Cu8 | 0x20u8 | 0x22u8 | 0x2Au8 | 0x2Bu8 | 0x2Du8 => {
+                .None
+            }
+            _ => fail .UnsupportedField
+        }
+
+        let idx = instrs.len()
+        offset_to_idx.insert(start, idx)
+        instrs.push(NcsInstr {
+            offset: start,
+            next_offset: pos.to_u32(),
+            opcode,
+            qual,
+            operand: move operand,
+        })
+    }
+
+    NcsProgram {
+        byte_len: declared_len,
+        instrs,
+        offset_to_idx,
+        action_call_count,
+        closure_count,
+    }
+}
+
+/// Human-readable mnemonic for an `(opcode, qual)` pair.
+pub fn ncs_opcode_name(opcode: u8, qual: u8) -> str {
+    match opcode {
+        0x01u8 => "CPDOWNSP"
+        0x02u8 => match qual {
+            0x03u8 => "RSADDI"
+            0x04u8 => "RSADDF"
+            0x05u8 => "RSADDS"
+            0x06u8 => "RSADDO"
+            0x10u8 => "RSADDEFF"
+            0x11u8 => "RSADDEVT"
+            0x12u8 => "RSADDLOC"
+            0x13u8 => "RSADDTAL"
+            _ => "RSADD"
+        }
+        0x03u8 => "CPTOPSP"
+        0x04u8 => match qual {
+            0x03u8 => "CONSTI"
+            0x04u8 => "CONSTF"
+            0x05u8 => "CONSTS"
+            0x06u8 => "CONSTO"
+            _ => "CONST"
+        }
+        0x05u8 => "ACTION"
+        0x06u8 => "LOGANDII"
+        0x07u8 => "LOGORII"
+        0x08u8 => "INCORII"
+        0x09u8 => "EXCORII"
+        0x0Au8 => "BOOLANDII"
+        0x0Bu8 => match qual {
+            0x20u8 => "EQUALII"
+            0x21u8 => "EQUALFF"
+            0x22u8 => "EQUALOO"
+            0x23u8 => "EQUALSS"
+            0x24u8 => "EQUALTT"
+            _ => "EQUAL"
+        }
+        0x0Cu8 => match qual {
+            0x20u8 => "NEQUALII"
+            0x21u8 => "NEQUALFF"
+            0x22u8 => "NEQUALOO"
+            0x23u8 => "NEQUALSS"
+            0x24u8 => "NEQUALTT"
+            _ => "NEQUAL"
+        }
+        0x0Du8 => if qual == 0x21u8 { "GEQFF" } else { "GEQII" }
+        0x0Eu8 => if qual == 0x21u8 { "GTFF" } else { "GTII" }
+        0x0Fu8 => if qual == 0x21u8 { "LTFF" } else { "LTII" }
+        0x10u8 => if qual == 0x21u8 { "LEQFF" } else { "LEQII" }
+        0x11u8 => "SHLEFTII"
+        0x12u8 => "SHRIGHTII"
+        0x13u8 => "USHRIGHTII"
+        0x14u8 => match qual {
+            0x20u8 => "ADDII"
+            0x21u8 => "ADDFF"
+            0x23u8 => "ADDSS"
+            0x25u8 => "ADDIF"
+            0x26u8 => "ADDFI"
+            0x3Au8 => "ADDVV"
+            _ => "ADD"
+        }
+        0x15u8 => match qual {
+            0x20u8 => "SUBII"
+            0x21u8 => "SUBFF"
+            0x25u8 => "SUBIF"
+            0x26u8 => "SUBFI"
+            0x3Au8 => "SUBVV"
+            _ => "SUB"
+        }
+        0x16u8 => match qual {
+            0x20u8 => "MULII"
+            0x21u8 => "MULFF"
+            0x25u8 => "MULIF"
+            0x26u8 => "MULFI"
+            0x3Bu8 => "MULVF"
+            0x3Cu8 => "MULFV"
+            _ => "MUL"
+        }
+        0x17u8 => match qual {
+            0x20u8 => "DIVII"
+            0x21u8 => "DIVFF"
+            0x25u8 => "DIVIF"
+            0x26u8 => "DIVFI"
+            0x3Bu8 => "DIVVF"
+            _ => "DIV"
+        }
+        0x18u8 => "MODII"
+        0x19u8 => if qual == 0x04u8 { "NEGF" } else { "NEGI" }
+        0x1Au8 => "COMPI"
+        0x1Bu8 => "MOVSP"
+        0x1Cu8 => "STORE_STATEALL"
+        0x1Du8 => "JMP"
+        0x1Eu8 => "JSR"
+        0x1Fu8 => "JZ"
+        0x20u8 => "RETN"
+        0x21u8 => "DESTRUCT"
+        0x22u8 => "NOTI"
+        0x23u8 => "DECISP"
+        0x24u8 => "INCISP"
+        0x25u8 => "JNZ"
+        0x26u8 => "CPDOWNBP"
+        0x27u8 => "CPTOPBP"
+        0x28u8 => "DECIBP"
+        0x29u8 => "INCIBP"
+        0x2Au8 => "SAVEBP"
+        0x2Bu8 => "RESTOREBP"
+        0x2Cu8 => "STORE_STATE"
+        0x2Du8 => "NOP"
+        _ => "UNKNOWN"
+    }
+}
+
+/// Format a single decoded instruction line for disassembly or VM trace output.
+pub fn format_ncs_instr(ins: NcsInstr, profile: GameProfile) -> str {
+    let mnem = ncs_opcode_name(ins.opcode, ins.qual)
+    match ins.operand {
+        .None => "${ins.offset}: $mnem"
+        .Int(v) => {
+            if ins.opcode == NCS_OP_JMP || ins.opcode == NCS_OP_JSR || ins.opcode == NCS_OP_JZ || ins.opcode == NCS_OP_JNZ {
+                let target = ins.offset.to_i64() + v.to_i64()
+                "${ins.offset}: $mnem $v (-> $target)"
+            } else {
+                "${ins.offset}: $mnem $v"
+            }
+        }
+        .Float(v) => "${ins.offset}: $mnem $v"
+        .Str(s) => "${ins.offset}: $mnem \"$s\""
+        .Obj(o) => {
+            let lbl = if o == 0u32 { "OBJECT_SELF" } else if o == 1u32 { "OBJECT_INVALID" } else { "$o" }
+            "${ins.offset}: $mnem $lbl"
+        }
+        .StackCopy { offset, size } => "${ins.offset}: $mnem off=$offset size=$size"
+        .Action { routine_id, arg_count } => {
+            let aname = action_name(profile, routine_id)
+            "${ins.offset}: ACTION $aname(#$routine_id) argc=$arg_count"
+        }
+        .StructSize(sz) => "${ins.offset}: $mnem size=$sz"
+        .Destruct { total_size, keep_offset, keep_size } => {
+            "${ins.offset}: DESTRUCT total=$total_size keep_off=$keep_offset keep_size=$keep_size"
+        }
+        .StoreState { bp_size, sp_size } => {
+            let entry = ins.next_offset + 6u32
+            "${ins.offset}: STORE_STATE bp=$bp_size sp=$sp_size (closure->$entry)"
+        }
+    }
+}
+
+/// Disassemble an entire `NcsProgram` into a newline-delimited listing (capped at `max_lines`, `0` = all).
+pub fn disassemble_ncs(prog: NcsProgram, profile: GameProfile, max_lines: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(prog.instrs.len() * 32u64)
+    let lim = if max_lines > 0u64 && max_lines < prog.instrs.len() { max_lines } else { prog.instrs.len() }
+    for i in 0u64..lim {
+        out.push_str(format_ncs_instr(prog.instrs[i], profile))
+        out.push_byte(10u8)
+    }
+    if lim < prog.instrs.len() {
+        let rem = prog.instrs.len() - lim
+        out.push_str("... ($rem more instructions)\n")
+    }
+    out.to_str() ?? ""
+}

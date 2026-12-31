@@ -1,0 +1,210 @@
+namespace klotor
+
+/// Canonical invalid Odyssey NWScript object handle (`OBJECT_INVALID`).
+pub const OBJECT_INVALID: u32 = 0x7F000000u32
+
+/// Odyssey engine `location` value (area object handle + 3D Z-up position + facing in degrees).
+@derive(Copy, Eq, Show)
+pub struct ScriptLocation {
+    pub area: u32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub facing_deg: f32
+}
+
+/// Default empty `ScriptLocation`.
+pub fn ScriptLocation.empty() -> ScriptLocation {
+    ScriptLocation {
+        area: OBJECT_INVALID,
+        x: 0.0f32,
+        y: 0.0f32,
+        z: 0.0f32,
+        facing_deg: 0.0f32,
+    }
+}
+
+/// Typed campaign global variable store seeded from `globalcat.2da` (with dynamic mod global support).
+pub struct GlobalVarStore {
+    pub bools: Map<str, bool>
+    pub numbers: Map<str, i32>
+    pub strings: Map<str, str>
+    pub locations: Map<str, ScriptLocation>
+    /// Tracks globals modified at runtime (`lower_name -> "bool:..." | "num:..." | "str:..." | "loc:..."`)
+    /// so `klotor-debug` and `klotor run-script` can display mutated state concisely.
+    pub mutated: Map<str, str>
+}
+
+pub fn GlobalVarStore.new() -> GlobalVarStore {
+    GlobalVarStore {
+        bools: Map.new<str, bool>(),
+        numbers: Map.new<str, i32>(),
+        strings: Map.new<str, str>(),
+        locations: Map.new<str, ScriptLocation>(),
+        mutated: Map.new<str, str>(),
+    }
+}
+
+/// Seed global variable declarations from KotOR 2 `globalcat.2da` (`name`, `type` columns).
+pub fn GlobalVarStore.from_globalcat(tbl: TwoDaTable) -> GlobalVarStore {
+    let store = GlobalVarStore.new()
+    for row in 0u64..tbl.row_labels.len() {
+        let .Some(raw_name) = tbl.cell(row, "name") else { continue }
+        let key = ascii_lower(raw_name)
+        if key == "" {
+            continue
+        }
+        let kind = ascii_lower(tbl.cell(row, "type") ?? "")
+        if kind == "boolean" || kind == "bool" {
+            store.bools.insert(move key, false)
+        } else if kind == "number" || kind == "num" || kind == "int" {
+            store.numbers.insert(move key, 0i32)
+        } else if kind == "string" || kind == "str" {
+            store.strings.insert(move key, "")
+        } else if kind == "location" || kind == "loc" {
+            store.locations.insert(move key, ScriptLocation.empty())
+        }
+    }
+    store
+}
+
+pub fn GlobalVarStore.get_bool(store: GlobalVarStore, name: str) -> bool {
+    let key = ascii_lower(name)
+    if store.bools.get_view(key) is .Some(v) {
+        v.to_owned()
+    } else {
+        false
+    }
+}
+
+pub fn GlobalVarStore.set_bool(mut store: GlobalVarStore, name: str, val: bool) {
+    let key = ascii_lower(name)
+    let mkey = key.clone()
+    let mval = if val { "true" } else { "false" }
+    store.bools.insert(move key, val)
+    store.mutated.insert(move mkey, mval)
+}
+
+pub fn GlobalVarStore.get_number(store: GlobalVarStore, name: str) -> i32 {
+    let key = ascii_lower(name)
+    if store.numbers.get_view(key) is .Some(v) {
+        v.to_owned()
+    } else {
+        0i32
+    }
+}
+
+pub fn GlobalVarStore.set_number(mut store: GlobalVarStore, name: str, val: i32) {
+    let key = ascii_lower(name)
+    let mkey = key.clone()
+    store.numbers.insert(move key, val)
+    store.mutated.insert(move mkey, "$val")
+}
+
+pub fn GlobalVarStore.get_string(store: GlobalVarStore, name: str) -> str {
+    let key = ascii_lower(name)
+    if store.strings.get_view(key) is .Some(v) {
+        v.to_owned()
+    } else {
+        ""
+    }
+}
+
+pub fn GlobalVarStore.set_string(mut store: GlobalVarStore, name: str, val: str) {
+    let key = ascii_lower(name)
+    let mkey = key.clone()
+    let mval = "\"$val\""
+    store.strings.insert(move key, val.clone())
+    store.mutated.insert(move mkey, move mval)
+}
+
+pub fn GlobalVarStore.get_location(store: GlobalVarStore, name: str) -> ScriptLocation {
+    let key = ascii_lower(name)
+    if store.locations.get_view(key) is .Some(v) {
+        v.to_owned()
+    } else {
+        ScriptLocation.empty()
+    }
+}
+
+pub fn GlobalVarStore.set_location(mut store: GlobalVarStore, name: str, val: ScriptLocation) {
+    let key = ascii_lower(name)
+    let mkey = key.clone()
+    let mval = "loc(${val.x},${val.y},${val.z})"
+    store.locations.insert(move key, val)
+    store.mutated.insert(move mkey, move mval)
+}
+
+/// Persistent cross-module session state (globals, journal, companion influence, party roster, clock).
+pub struct SessionState {
+    pub globals: GlobalVarStore
+    pub journal: Map<str, i32>
+    pub influence: Map<i32, i32>
+    pub available_npcs: Map<i32, str>
+    pub party_members: Vec<i32>
+    pub party_leader_npc: i32
+    pub game_time_sec: f32
+    pub rng_state: u32
+}
+
+pub fn SessionState.new(move globals: GlobalVarStore) -> SessionState {
+    SessionState {
+        globals,
+        journal: Map.new<str, i32>(),
+        influence: Map.new<i32, i32>(),
+        available_npcs: Map.new<i32, str>(),
+        party_members: Vec.new<i32>(),
+        party_leader_npc: -1i32,
+        game_time_sec: 0.0f32,
+        rng_state: 0x13579BDFu32,
+    }
+}
+
+/// Deterministic xorshift32 PRNG step used by NWScript `Random(n)` and `d2`..`d100`.
+pub fn SessionState.next_rand(mut sess: SessionState, bound: i32) -> i32 {
+    if bound <= 1i32 {
+        return 0i32
+    }
+    let x = if sess.rng_state == 0u32 { 0x13579BDFu32 } else { sess.rng_state }
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    sess.rng_state = x
+    (x % bound.to_u32()).to_i32()
+}
+
+pub fn SessionState.get_influence(sess: SessionState, npc_id: i32) -> i32 {
+    if sess.influence.get_view(npc_id) is .Some(v) {
+        v.to_owned()
+    } else {
+        50i32
+    }
+}
+
+pub fn SessionState.modify_influence(mut sess: SessionState, npc_id: i32, delta: i32) {
+    let cur = sess.get_influence(npc_id)
+    let next = cur + delta
+    let clamped = if next < 0i32 { 0i32 } else if next > 100i32 { 100i32 } else { next }
+    sess.influence.insert(npc_id, clamped)
+}
+
+pub fn SessionState.set_journal(mut sess: SessionState, plot_id: str, state: i32) {
+    let key = ascii_lower(plot_id)
+    if key != "" {
+        sess.journal.insert(move key, state)
+    }
+}
+
+pub fn SessionState.remove_journal(mut sess: SessionState, plot_id: str) {
+    let key = ascii_lower(plot_id)
+    let _old = sess.journal.remove(key)
+}
+
+pub fn SessionState.get_journal(sess: SessionState, plot_id: str) -> i32 {
+    let key = ascii_lower(plot_id)
+    if sess.journal.get_view(key) is .Some(v) {
+        v.to_owned()
+    } else {
+        0i32
+    }
+}

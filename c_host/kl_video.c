@@ -205,9 +205,9 @@ uint32_t kl_video_open(const uint8_t *path_ptr, size_t path_len, uint32_t headle
                 v->audio_rate = (v->adec->sample_rate > 0) ? v->adec->sample_rate : 44100;
                 v->audio_channels = 2;
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
-                AVChannelLayout out_layout;
+                AVChannelLayout out_layout = {0};
                 av_channel_layout_default(&out_layout, v->audio_channels);
-                AVChannelLayout in_layout;
+                AVChannelLayout in_layout = {0};
                 if (v->adec->ch_layout.nb_channels > 0) {
                     av_channel_layout_copy(&in_layout, &v->adec->ch_layout);
                 } else {

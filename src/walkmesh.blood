@@ -56,10 +56,11 @@ pub struct CameraColliderMesh {
     pub tris: Vec<f32>
 }
 
-/// Combined walkmesh & camera collision world for an active module (room `.wok`s, door `.dwk`s, and opaque geometry).
+/// Combined walkmesh & camera collision world for an active module (room `.wok`s, door `.dwk`s, placeable `.pwk`s, and opaque geometry).
 pub struct WalkmeshWorld {
     pub rooms: Vec<WalkRoom>
     pub door_blockers: Vec<WalkDoorBlocker>
+    pub placeable_blockers: Vec<WalkDoorBlocker>
     pub camera_colliders: Vec<CameraColliderMesh>
 }
 
@@ -67,6 +68,7 @@ pub fn WalkmeshWorld.new() -> WalkmeshWorld {
     WalkmeshWorld {
         rooms: Vec.new<WalkRoom>(),
         door_blockers: Vec.new<WalkDoorBlocker>(),
+        placeable_blockers: Vec.new<WalkDoorBlocker>(),
         camera_colliders: Vec.new<CameraColliderMesh>(),
     }
 }
@@ -271,6 +273,65 @@ pub fn WalkmeshWorld.add_door_blocker(
 pub fn WalkmeshWorld.set_door_active(mut world: WalkmeshWorld, blocker_idx: i32, active: bool) {
     if blocker_idx >= 0i32 && blocker_idx.to_u64() < world.door_blockers.len() {
         world.door_blockers[blocker_idx.to_u64()].active = active
+    }
+}
+
+/// Add a placeable `.pwk` oriented bounding blocker and return its blocker index.
+pub fn WalkmeshWorld.add_placeable_blocker(
+    mut world: WalkmeshWorld,
+    placeable_idx: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    pwk: WokMesh,
+) -> u32 {
+    let min_lx: f32 = 1_000_000.0f32
+    let max_lx: f32 = -1_000_000.0f32
+    let min_ly: f32 = 1_000_000.0f32
+    let max_ly: f32 = -1_000_000.0f32
+    let min_lz: f32 = 1_000_000.0f32
+    let max_lz: f32 = -1_000_000.0f32
+
+    let vcnt = pwk.vertices.len() / 3u64
+    for i in 0u64..vcnt {
+        let vx = pwk.vertices[i * 3u64]
+        let vy = pwk.vertices[i * 3u64 + 1u64]
+        let vz = pwk.vertices[i * 3u64 + 2u64]
+        if vx < min_lx { min_lx = vx }
+        if vx > max_lx { max_lx = vx }
+        if vy < min_ly { min_ly = vy }
+        if vy > max_ly { max_ly = vy }
+        if vz < min_lz { min_lz = vz }
+        if vz > max_lz { max_lz = vz }
+    }
+    if vcnt == 0u64 {
+        return 0xFFFF_FFFFu32
+    }
+
+    let idx = world.placeable_blockers.len().to_u32()
+    world.placeable_blockers.push(WalkDoorBlocker {
+        door_idx: placeable_idx,
+        active: true,
+        x,
+        y,
+        z,
+        cos_y: std.f64.cos(yaw.to_f64()).to_f32(),
+        sin_y: std.f64.sin(yaw.to_f64()).to_f32(),
+        min_lx,
+        max_lx,
+        min_ly,
+        max_ly,
+        min_lz,
+        max_lz,
+    })
+    idx
+}
+
+/// Enable or disable a placeable's `.pwk` walkmesh blocker (disabled when destroyed).
+pub fn WalkmeshWorld.set_placeable_active(mut world: WalkmeshWorld, blocker_idx: i32, active: bool) {
+    if blocker_idx >= 0i32 && blocker_idx.to_u64() < world.placeable_blockers.len() {
+        world.placeable_blockers[blocker_idx.to_u64()].active = active
     }
 }
 
@@ -501,7 +562,8 @@ pub fn WalkmeshWorld.is_inside_room(world: WalkmeshWorld, x: f32, y: f32, hint_z
     false
 }
 
-/// Test whether world position `(x, y, z)` with actor `radius` collides with an active closed door `.dwk`.
+/// Test whether world position `(x, y, z)` with actor `radius` collides with an active closed door `.dwk`
+/// or solid placeable `.pwk` obstacle.
 pub fn WalkmeshWorld.is_blocked_by_door(world: WalkmeshWorld, x: f32, y: f32, z: f32, radius: f32) -> bool {
     for b in world.door_blockers {
         if !b.active {
@@ -513,7 +575,24 @@ pub fn WalkmeshWorld.is_blocked_by_door(world: WalkmeshWorld, x: f32, y: f32, z:
         if dz < b.min_lz - 1.5f32 || dz > b.max_lz + 0.5f32 {
             continue
         }
-        // Transform into door-local XY space via inverse yaw rotation.
+        let lx = dx * b.cos_y + dy * b.sin_y
+        let ly = -dx * b.sin_y + dy * b.cos_y
+        if lx >= b.min_lx - radius && lx <= b.max_lx + radius
+            && ly >= b.min_ly - radius && ly <= b.max_ly + radius
+        {
+            return true
+        }
+    }
+    for b in world.placeable_blockers {
+        if !b.active {
+            continue
+        }
+        let dx = x - b.x
+        let dy = y - b.y
+        let dz = z - b.z
+        if dz < b.min_lz - 1.5f32 || dz > b.max_lz + 1.5f32 {
+            continue
+        }
         let lx = dx * b.cos_y + dy * b.sin_y
         let ly = -dx * b.sin_y + dy * b.cos_y
         if lx >= b.min_lx - radius && lx <= b.max_lx + radius
@@ -572,8 +651,8 @@ pub fn WalkmeshWorld.resolve_door_overlap(
     .Some((wx1, wy1, z))
 }
 
-/// Measure minimum squared distance from `(x, y, z)` to any active door blocker that currently overlaps it,
-/// or `-1.0` if unobstructed. Used to guarantee an actor already inside a closing door can always step out.
+/// Measure minimum squared distance from `(x, y, z)` to any active door or placeable blocker
+/// that currently overlaps it, or `-1.0` if unobstructed. Guarantees actors can always escape outward.
 priv fn active_door_overlap_dist2(world: WalkmeshWorld, x: f32, y: f32, z: f32, radius: f32) -> f32 {
     let best = -1.0f32
     for b in world.door_blockers {
@@ -584,6 +663,27 @@ priv fn active_door_overlap_dist2(world: WalkmeshWorld, x: f32, y: f32, z: f32, 
         let dy = y - b.y
         let dz = z - b.z
         if dz < b.min_lz - 1.5f32 || dz > b.max_lz + 0.5f32 {
+            continue
+        }
+        let lx = dx * b.cos_y + dy * b.sin_y
+        let ly = -dx * b.sin_y + dy * b.cos_y
+        if lx >= b.min_lx - radius && lx <= b.max_lx + radius
+            && ly >= b.min_ly - radius && ly <= b.max_ly + radius
+        {
+            let d2 = dx * dx + dy * dy
+            if best < 0.0f32 || d2 < best {
+                best = d2
+            }
+        }
+    }
+    for b in world.placeable_blockers {
+        if !b.active {
+            continue
+        }
+        let dx = x - b.x
+        let dy = y - b.y
+        let dz = z - b.z
+        if dz < b.min_lz - 1.5f32 || dz > b.max_lz + 1.5f32 {
             continue
         }
         let lx = dx * b.cos_y + dy * b.sin_y

@@ -8,21 +8,27 @@ Loads an entire KotOR 2 module from the layered `Vfs` into GPU buffers/textures 
 
 - `SceneDrawItem`: Static GPU-uploaded draw call (`mesh_id`, `diffuse_tex`, `lightmap_tex`, 4×4 `model_mat`, bitmask `flags`, `is_walkmesh`).
 - `SceneLoadOptions`: `{ module_name, spawn_party, pc_appearance }`.
-- `LoadedScene`: Holds `module_name`, camera/PC spawn coordinates, asset counts (`room_count`, `placeable_count`, `door_count`, `npc_count`, `trigger_count`, `sound_emitter_count`, `texture_count`), static `draw_items`, and live `world: WorldState`.
+- `LoadedScene`: Holds `module_name`, camera/PC spawn coordinates, asset counts (`room_count`, `placeable_count`, `door_count`, `npc_count`, `trigger_count`, `waypoint_count`, `sound_emitter_count`, `texture_count`), static `draw_items`, and live `world: WorldState` (including `ObjectRegistry`).
 
 ## Loading Pipeline (`load_module_scene`)
 
-1. **Fallback textures & spawn point:** Uploads 1×1 white and neutral grey RGBA8 fallbacks; parses `module.ifo` for `Mod_Entry_{X,Y,Z,Dir_X,Dir_Y}` (falling back to the first room's origin).
+1. **Module, Area & spawn point:** Uploads 1×1 white and neutral grey RGBA8 fallbacks; parses `module.ifo` (`Mod_Entry_*`, `Mod_OnModLoad`, `Mod_OnClientEntr`, `Mod_OnModStart`, `Mod_OnHeartbeat`, `Mod_OnUsrDefined`) and `<module>.are` (`Tag`, `OnEnter`, `OnExit`, `OnHeartbeat`, `OnUserDefined`) and registers both as first-class objects in `ObjectRegistry`.
 2. **Rooms & walkmeshes:** Parses `<module>.lyt`; uploads static room meshes from `<room>.mdl`/`.mdx`, builds optional wireframe meshes from `<room>.wok`, registers every room walkmesh in `WalkmeshWorld` (keeping area `.wok` `walkmesh_type == 1` in its pre-transformed world coordinates without re-applying `.lyt` room translation), and snaps spawn `Z` onto the walkmesh.
 3. **2DA reference tables:** Loads `placeables.2da`, `genericdoors.2da`, `placeableobjsnds.2da`, `appearance.2da`, `heads.2da`, `ambientmusic.2da`, and `ambientsound.2da`.
-4. **Player Character & party companions:** Spawns the PC (default Jedi Exile `pfbbl` + `pfhc01` or `--pc` row from `appearance.2da` + `heads.2da`) and, when `spawn_party` is enabled, up to 2 party companions (`Kreia` and `Atton`) behind the PC on the walkmesh, registering their supermodel animation chains in `AnimLibrary`.
+4. **Player Character & party companions:** Registers PC and optional party companions (`Kreia`, `Atton`) in `ObjectRegistry` and spawns their animated/skinned models on the walkmesh, registering supermodel animation chains in `AnimLibrary`.
 5. **Module `.git` entities & audio:**
-   - `Placeable List` → `<TemplateResRef>.utp` → `placeables.2da` static draw items.
-   - `Door List` → `<TemplateResRef>.utd` → `genericdoors.2da` + `placeableobjsnds.2da` dynamic animated `WorldDoor`s with `<model>0.dwk` collision blockers and 3D open/close SFX.
-   - `Creature List` → `<TemplateResRef>.utc` → `appearance.2da` + `heads.2da` animated/skinned NPCs (`WorldActor`).
-   - `TriggerList` → `<TemplateResRef>.utt` → 2D/3D polygon `WorldTrigger`s.
-   - `AreaProperties` → starts looping background music (`ambientmusic.2da`) and ambient sound bed (`ambientsound.2da`).
-   - `SoundList` → `<TemplateResRef>.uts` → 3D positional or ambient OpenAL `WorldSoundEmitter`s.
+   - `Placeable List` → `<TemplateResRef>.utp` → `placeables.2da`: registers every placeable in `ObjectRegistry` (including invisible script proxy placeables such as `KolTank` and `inv_talker` that have no renderable triangles) with `Locked`/`Useable`/`Plot`/`Min1HP` flags and `ScriptHooks`; uploads renderable placeables into `world.placeables` (`WorldPlaceable`), registers `<model>.pwk` walkmesh blockers in `WalkmeshWorld`, and preserves opaque camera colliders.
+   - `Door List` → `<TemplateResRef>.utd` → `genericdoors.2da` + `placeableobjsnds.2da`: registers in `ObjectRegistry` and spawns dynamic animated `WorldDoor`s with `Locked`/`KeyRequired` flags, `<model>0.dwk` collision blockers, `ScriptHooks`, and 3D open/close/locked SFX.
+   - `Creature List` → `<TemplateResRef>.utc` → `appearance.2da` + `heads.2da`: registers with `ScriptHooks`/`Conversation` and spawns animated/skinned NPCs (`WorldActor`).
+   - `WaypointList` → registers `WorldWaypoint`s in `ObjectRegistry` and `world.waypoints`.
+   - `TriggerList` → `<TemplateResRef>.utt` → registers with `ScriptHooks` and builds 2D/3D polygon `WorldTrigger`s.
+   - `AreaProperties` → starts looping background music (`ambientmusic.2da`) and ambient sound bed (`ambientsound.2da`), retaining buffer handles for NWScript audio controls.
+   - `SoundList` → `<TemplateResRef>.uts` → registers in `ObjectRegistry` and spawns 3D positional or ambient OpenAL `WorldSoundEmitter`s.
+
+## Session & Headless Script Loaders
+
+- `init_session_from_vfs(vfs)`: Seeds `GlobalVarStore` from `globalcat.2da` and parses active `dialog.tlk` into `TlkTable`.
+- `load_headless_world_for_scripts(vfs, module_name)`: Populates a GPU-free, audio-free `WorldState` (`ObjectRegistry`, Module, Area, PC, Placeables, Doors, Creatures, Waypoints, Triggers, Sounds) for deterministic headless `klotor run-script` execution.
 
 ## Texture & Audio Caching
 

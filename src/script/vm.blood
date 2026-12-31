@@ -1,0 +1,1257 @@
+namespace klotor
+
+/// Runtime value stored on the NWScript VM stack or passed to native engine actions.
+/// Note: on the VM stack, NWScript `vector` values occupy 3 consecutive `.Float` slots `(x, y, z)`;
+/// `.Vector` is used only when marshaling decoded arguments/returns across `dispatch_action`.
+pub enum ScriptValue {
+    Int(i32)
+    Float(f32)
+    Str(str)
+    Object(u32)
+    Vector { x: f32, y: f32, z: f32 }
+    Effect(u32)
+    Event(u32)
+    Location(ScriptLocation)
+    Talent(u32)
+}
+
+/// Deep-clone a `ScriptValue` (needed for stack copy opcodes `CPTOPSP`/`CPDOWNSP`/`STORE_STATE`).
+pub fn clone_script_val(v: ScriptValue) -> ScriptValue {
+    match v {
+        .Int(x) => .Int(x)
+        .Float(x) => .Float(x)
+        .Str(s) => .Str(s.clone())
+        .Object(o) => .Object(o)
+        .Vector { x, y, z } => .Vector { x, y, z }
+        .Effect(e) => .Effect(e)
+        .Event(e) => .Event(e)
+        .Location(l) => .Location(l)
+        .Talent(t) => .Talent(t)
+    }
+}
+
+/// Default zero/invalid `ScriptValue` for an `ActionValKind` (used for stack-safe stubs & `RSADD`).
+pub fn default_val_for_kind(kind: ActionValKind) -> ScriptValue {
+    match kind {
+        .Void => .Int(0i32)
+        .Int => .Int(0i32)
+        .Float => .Float(0.0f32)
+        .Str => .Str("")
+        .Object => .Object(OBJECT_INVALID)
+        .Vector => .Vector { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+        .Effect => .Effect(0u32)
+        .Event => .Event(0u32)
+        .Location => .Location(ScriptLocation.empty())
+        .Talent => .Talent(0u32)
+        .Action => .Int(0i32)
+    }
+}
+
+/// Extract an integer from a `ScriptValue` (default `0`).
+pub fn sv_as_int(v: ScriptValue) -> i32 {
+    match v {
+        .Int(x) => x
+        .Float(x) => x.to_i32()
+        .Object(o) => o.to_i32()
+        .Str(_) | .Vector { .. } | .Effect(_) | .Event(_) | .Location(_) | .Talent(_) => 0i32
+    }
+}
+
+/// Extract a float from a `ScriptValue` (default `0.0`).
+pub fn sv_as_float(v: ScriptValue) -> f32 {
+    match v {
+        .Float(x) => x
+        .Int(x) => x.to_f32()
+        .Str(_) | .Object(_) | .Vector { .. } | .Effect(_) | .Event(_) | .Location(_) | .Talent(_) => 0.0f32
+    }
+}
+
+/// Extract a string from a `ScriptValue` (default `""`).
+pub fn sv_as_str(v: ScriptValue) -> str {
+    match v {
+        .Str(s) => s.clone()
+        .Int(_) | .Float(_) | .Object(_) | .Vector { .. } | .Effect(_) | .Event(_) | .Location(_) | .Talent(_) => ""
+    }
+}
+
+/// Extract an object ID from a `ScriptValue` (default `OBJECT_INVALID`).
+pub fn sv_as_obj(v: ScriptValue) -> u32 {
+    match v {
+        .Object(o) => o
+        .Int(x) => x.to_u32()
+        .Float(_) | .Str(_) | .Vector { .. } | .Effect(_) | .Event(_) | .Location(_) | .Talent(_) => OBJECT_INVALID
+    }
+}
+
+/// Extract a location from a `ScriptValue` (default empty).
+pub fn sv_as_loc(v: ScriptValue) -> ScriptLocation {
+    match v {
+        .Location(l) => l
+        .Int(_) | .Float(_) | .Str(_) | .Object(_) | .Vector { .. } | .Effect(_) | .Event(_) | .Talent(_) => ScriptLocation.empty()
+    }
+}
+
+/// Extract a 3D vector from a `ScriptValue`.
+pub fn sv_as_vec(v: ScriptValue) -> (f32, f32, f32) {
+    match v {
+        .Vector { x, y, z } => (x, y, z)
+        .Int(_) | .Float(_) | .Str(_) | .Object(_) | .Effect(_) | .Event(_) | .Location(_) | .Talent(_) => (0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+/// Extract an event handle from a `ScriptValue`.
+pub fn sv_as_event(v: ScriptValue) -> u32 {
+    match v {
+        .Event(e) => e
+        .Int(x) => x.to_u32()
+        .Float(_) | .Str(_) | .Object(_) | .Vector { .. } | .Effect(_) | .Location(_) | .Talent(_) => 0u32
+    }
+}
+
+/// Captured NWScript `STORE_STATE` closure for `DelayCommand`, `AssignCommand`, and `ActionDoCommand`.
+pub struct SavedClosure {
+    pub script_name: str
+    pub entry_offset: u32
+    pub bp_slots: Vec<ScriptValue>
+    pub sp_slots: Vec<ScriptValue>
+}
+
+pub fn clone_closure(c: SavedClosure) -> SavedClosure {
+    let bp = Vec.with_capacity<ScriptValue>(c.bp_slots.len())
+    for v in c.bp_slots {
+        bp.push(clone_script_val(v))
+    }
+    let sp = Vec.with_capacity<ScriptValue>(c.sp_slots.len())
+    for v in c.sp_slots {
+        sp.push(clone_script_val(v))
+    }
+    SavedClosure {
+        script_name: c.script_name.clone(),
+        entry_offset: c.entry_offset,
+        bp_slots: bp,
+        sp_slots: sp,
+    }
+}
+
+/// Execution context for a single NWScript invocation.
+pub struct ScriptContext {
+    pub script_name: str
+    pub self_id: u32
+    pub caller_id: u32
+    pub run_script_var: i32
+    pub int_params: [i32; 5]
+    pub str_param: str
+    pub user_event_num: i32
+    pub entering_obj: u32
+    pub exiting_obj: u32
+    pub last_used_by: u32
+    pub last_opened_by: u32
+    pub last_closed_by: u32
+    pub trace: bool
+    pub max_instructions: u64
+    pub call_depth: u32
+}
+
+pub fn ScriptContext.for_object(script_name: str, self_id: u32) -> ScriptContext {
+    ScriptContext {
+        script_name: ascii_lower(script_name),
+        self_id,
+        caller_id: OBJECT_INVALID,
+        run_script_var: -1i32,
+        int_params: [0i32, 0i32, 0i32, 0i32, 0i32],
+        str_param: "",
+        user_event_num: 0i32,
+        entering_obj: OBJECT_INVALID,
+        exiting_obj: OBJECT_INVALID,
+        last_used_by: OBJECT_INVALID,
+        last_opened_by: OBJECT_INVALID,
+        last_closed_by: OBJECT_INVALID,
+        trace: false,
+        max_instructions: 250_000u64,
+        call_depth: 0u32,
+    }
+}
+
+/// Result of running a compiled NWScript program or closure.
+pub enum ScriptOutcome {
+    Void
+    Cond(bool)
+    Error(str)
+}
+
+/// Scheduled `DelayCommand` / `AssignCommand` task awaiting execution.
+pub struct DelayedTask {
+    pub due_time: f32
+    pub owner_id: u32
+    pub closure: SavedClosure
+}
+
+/// Queued `SignalEvent(..., EventUserDefined(n))` notification.
+@derive(Copy, Show)
+pub struct PendingEvent {
+    pub target_id: u32
+    pub event_num: i32
+}
+
+/// Deferred `DestroyObject(oObj, fDelay)` removal.
+@derive(Copy, Show)
+pub struct PendingDestroy {
+    pub due_time: f32
+    pub object_id: u32
+}
+
+/// Queued `StartNewModule(...)` transition request.
+pub struct PendingTransition {
+    pub module_name: str
+    pub waypoint: str
+    pub movie1: str
+    pub movie2: str
+}
+
+/// Aggregate execution telemetry exposed to `klotor-debug` (`latest_state.json`) and `klotor run-script`.
+@derive(Copy, Show)
+pub struct ScriptStats {
+    pub executed_count: u64
+    pub closure_count: u64
+    pub instruction_total: u64
+    pub unimplemented_hits: u64
+    pub error_count: u64
+}
+
+/// Persistent module-scoped NWScript runtime (bytecode cache, schedulers, cursors, telemetry).
+pub struct ScriptRuntime {
+    pub enabled: bool
+    pub ncs_cache: Map<str, NcsProgram>
+    pub twoda_cache: Map<str, TwoDaTable>
+    pub tlk: Option<TlkTable>
+    pub delayed_tasks: Vec<DelayedTask>
+    pub pending_events: Vec<PendingEvent>
+    pub pending_destroys: Vec<PendingDestroy>
+    pub pending_movies: Vec<str>
+    pub pending_transition: Option<PendingTransition>
+    pub event_pool: Vec<i32>
+    pub unimpl_logged: Map<str, bool>
+    pub printed_lines: Vec<str>
+    pub trace_lines: Vec<str>
+    pub iter_area_ids: Vec<u32>
+    pub iter_area_pos: u64
+    pub iter_shape_ids: Vec<u32>
+    pub iter_shape_pos: u64
+    pub iter_inv_owner: u32
+    pub iter_inv_pos: u64
+    pub heartbeat_accum: f32
+    pub stats: ScriptStats
+}
+
+pub fn ScriptRuntime.new(enabled: bool, move tlk: Option<TlkTable>) -> ScriptRuntime {
+    ScriptRuntime {
+        enabled,
+        ncs_cache: Map.new<str, NcsProgram>(),
+        twoda_cache: Map.new<str, TwoDaTable>(),
+        tlk,
+        delayed_tasks: Vec.new<DelayedTask>(),
+        pending_events: Vec.new<PendingEvent>(),
+        pending_destroys: Vec.new<PendingDestroy>(),
+        pending_movies: Vec.new<str>(),
+        pending_transition: .None,
+        event_pool: Vec.new<i32>(),
+        unimpl_logged: Map.new<str, bool>(),
+        printed_lines: Vec.new<str>(),
+        trace_lines: Vec.new<str>(),
+        iter_area_ids: Vec.new<u32>(),
+        iter_area_pos: 0u64,
+        iter_shape_ids: Vec.new<u32>(),
+        iter_shape_pos: 0u64,
+        iter_inv_owner: OBJECT_INVALID,
+        iter_inv_pos: 0u64,
+        heartbeat_accum: 0.0f32,
+        stats: ScriptStats {
+            executed_count: 0u64,
+            closure_count: 0u64,
+            instruction_total: 0u64,
+            unimplemented_hits: 0u64,
+            error_count: 0u64,
+        },
+    }
+}
+
+/// Reset per-module schedulers & caches when transitioning to a new module (preserving `tlk`).
+pub fn ScriptRuntime.reset_for_module(mut rt: ScriptRuntime) {
+    rt.ncs_cache.clear()
+    rt.delayed_tasks.clear()
+    rt.pending_events.clear()
+    rt.pending_destroys.clear()
+    rt.pending_transition = .None
+    rt.event_pool.clear()
+    rt.iter_area_ids.clear()
+    rt.iter_area_pos = 0u64
+    rt.iter_shape_ids.clear()
+    rt.iter_shape_pos = 0u64
+    rt.iter_inv_owner = OBJECT_INVALID
+    rt.iter_inv_pos = 0u64
+    rt.heartbeat_accum = 0.0f32
+}
+
+/// Register a user-defined event number and return its 1-based handle.
+pub fn ScriptRuntime.alloc_event(mut rt: ScriptRuntime, event_num: i32) -> u32 {
+    rt.event_pool.push(event_num)
+    rt.event_pool.len().to_u32()
+}
+
+/// Resolve an event handle to its user-defined event number.
+pub fn ScriptRuntime.get_event_num(rt: ScriptRuntime, handle: u32) -> i32 {
+    if handle == 0u32 {
+        return 0i32
+    }
+    let idx = (handle - 1u32).to_u64()
+    if idx < rt.event_pool.len() {
+        rt.event_pool[idx]
+    } else {
+        0i32
+    }
+}
+
+priv fn sv_equal(a: ScriptValue, b: ScriptValue) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x == y
+        (.Float(x), .Float(y)) => x == y
+        (.Str(x), .Str(y)) => x == y
+        (.Object(x), .Object(y)) => x == y
+        (.Effect(x), .Effect(y)) => x == y
+        (.Event(x), .Event(y)) => x == y
+        (.Talent(x), .Talent(y)) => x == y
+        (.Location(x), .Location(y)) => {
+            x.area == y.area && x.x == y.x && x.y == y.y && x.z == y.z && x.facing_deg == y.facing_deg
+        }
+        _ => false
+    }
+}
+
+priv fn pop_val(mut stack: Vec<ScriptValue>) -> ScriptValue {
+    if stack.is_empty() {
+        return .Int(0i32)
+    }
+    try {
+        stack.pop()?
+    } catch {
+        std.NotFound { .. } => .Int(0i32)
+    }
+}
+
+priv fn rsadd_default(qual: u8) -> ScriptValue {
+    match qual {
+        0x03u8 => .Int(0i32)
+        0x04u8 => .Float(0.0f32)
+        0x05u8 => .Str("")
+        0x06u8 => .Object(OBJECT_INVALID)
+        0x10u8 => .Effect(0u32)
+        0x11u8 => .Event(0u32)
+        0x12u8 => .Location(ScriptLocation.empty())
+        0x13u8 => .Talent(0u32)
+        _ => .Int(0i32)
+    }
+}
+
+/// Core NWScript bytecode interpreter loop (runs either from entry IP 0 or from a `SavedClosure`).
+pub fn execute_ncs_program(
+    prog: NcsProgram,
+    vfs: Vfs,
+    profile: GameProfile,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+    ctx: ScriptContext,
+    closure: Option<SavedClosure>,
+) -> ScriptOutcome needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if prog.instrs.is_empty() {
+        return .Void
+    }
+
+    let stack = Vec.with_capacity<ScriptValue>(64u64)
+    let bp_stack = Vec.new<u64>()
+    let ret_stack = Vec.new<u64>()
+    let bp: u64 = 0u64
+    let ip: u64 = 0u64
+
+    if closure is .Some(cl) {
+        for v in cl.bp_slots {
+            stack.push(clone_script_val(v))
+        }
+        bp = stack.len()
+        for v in cl.sp_slots {
+            stack.push(clone_script_val(v))
+        }
+        if prog.offset_to_idx.get_view(cl.entry_offset) is .Some(start_idx) {
+            ip = start_idx.to_owned()
+        } else {
+            rt.stats.error_count = rt.stats.error_count + 1u64
+            let msg = "invalid STORE_STATE entry offset ${cl.entry_offset} in ${ctx.script_name}"
+            kl_log_error("script.error", msg, [.Str { key: "script", val: ctx.script_name.clone() }])
+            return .Error(msg)
+        }
+    }
+
+    let pending_closure: Option<SavedClosure> = .None
+    let steps: u64 = 0u64
+    let max_steps = if ctx.max_instructions > 0u64 { ctx.max_instructions } else { 250_000u64 }
+
+    while ip < prog.instrs.len() {
+        if steps >= max_steps {
+            rt.stats.error_count = rt.stats.error_count + 1u64
+            let msg = "instruction limit ($max_steps) exceeded in ${ctx.script_name}"
+            kl_log_error("script.error", msg, [.Str { key: "script", val: ctx.script_name.clone() }])
+            return .Error(msg)
+        }
+        steps = steps + 1u64
+        rt.stats.instruction_total = rt.stats.instruction_total + 1u64
+
+        let ins = prog.instrs[ip]
+        if ctx.trace {
+            let line = "[sp=${stack.len()} bp=$bp] ${format_ncs_instr(ins, profile)}"
+            rt.trace_lines.push(move line)
+        }
+        let next_ip = ip + 1u64
+
+        match ins.opcode {
+            0x01u8 => {
+                // CPDOWNSP: copy `size/4` slots from top of stack down to `SP + offset/4`.
+                if ins.operand is .StackCopy { offset, size } {
+                    let slots = (size / 4u16).to_u64()
+                    let dst_i = stack.len().to_i64() + (offset / 4i32).to_i64()
+                    if dst_i >= 0i64 && slots <= stack.len() {
+                        let dst = dst_i.to_u64()
+                        let src = stack.len() - slots
+                        for k in 0u64..slots {
+                            if dst + k < stack.len() {
+                                stack[dst + k] = clone_script_val(stack[src + k])
+                            }
+                        }
+                    }
+                }
+            }
+            0x02u8 => {
+                // RSADD
+                stack.push(rsadd_default(ins.qual))
+            }
+            0x03u8 => {
+                // CPTOPSP: copy `size/4` slots from `SP + offset/4` onto top of stack.
+                if ins.operand is .StackCopy { offset, size } {
+                    let slots = (size / 4u16).to_u64()
+                    let src_i = stack.len().to_i64() + (offset / 4i32).to_i64()
+                    if src_i >= 0i64 {
+                        let src = src_i.to_u64()
+                        for k in 0u64..slots {
+                            if src + k < stack.len() {
+                                stack.push(clone_script_val(stack[src + k]))
+                            } else {
+                                stack.push(.Int(0i32))
+                            }
+                        }
+                    }
+                }
+            }
+            0x04u8 => {
+                // CONST
+                match ins.operand {
+                    .Int(v) => stack.push(.Int(v))
+                    .Float(v) => stack.push(.Float(v))
+                    .Str(s) => stack.push(.Str(s.clone()))
+                    .Obj(o) => {
+                        let resolved = if o == 0u32 { ctx.self_id } else if o == 1u32 { OBJECT_INVALID } else { o }
+                        stack.push(.Object(resolved))
+                    }
+                    .None | .StackCopy { .. } | .Action { .. } | .StructSize(_) | .Destruct { .. } | .StoreState { .. } => {}
+                }
+            }
+            0x05u8 => {
+                // ACTION <routine_id> <arg_count>
+                if ins.operand is .Action { routine_id, arg_count } {
+                    let sig_opt = lookup_action_sig(profile, routine_id)
+                    let .Some(sig) = sig_opt else {
+                        rt.stats.error_count = rt.stats.error_count + 1u64
+                        let msg = "unknown action id #$routine_id in ${ctx.script_name}"
+                        kl_log_error("script.error", msg, [.Str { key: "script", val: ctx.script_name.clone() }, .UInt { key: "action_id", val: routine_id.to_u64() }])
+                        return .Error(msg)
+                    }
+
+                    let param_bytes = std.bytes.of_str(sig.params)
+                    let argc = arg_count.to_u64()
+                    let args = Vec.with_capacity<ScriptValue>(argc)
+                    let act_closure: Option<SavedClosure> = .None
+
+                    // Pop arguments left-to-right from top of stack (NWScript pushes args right-to-left).
+                    for ai in 0u64..argc {
+                        let pkind = if ai < param_bytes.len() {
+                            action_param_kind(param_bytes[ai])
+                        } else {
+                            ActionValKind.Int
+                        }
+                        match pkind {
+                            .Action => {
+                                act_closure = std.mem.replace(mut pending_closure, Option.None)
+                                args.push(.Int(0i32))
+                            }
+                            .Vector => {
+                                let vz = sv_as_float(pop_val(mut stack))
+                                let vy = sv_as_float(pop_val(mut stack))
+                                let vx = sv_as_float(pop_val(mut stack))
+                                args.push(.Vector { x: vx, y: vy, z: vz })
+                            }
+                            .Void | .Int | .Float | .Str | .Object | .Effect | .Event | .Location | .Talent => {
+                                args.push(pop_val(mut stack))
+                            }
+                        }
+                    }
+
+                    let res_opt = dispatch_action(
+                        sig,
+                        args.view_of(),
+                        move act_closure,
+                        vfs,
+                        profile,
+                        mut world,
+                        mut session,
+                        mut rt,
+                        ctx,
+                    )
+
+                    match sig.ret {
+                        .Void | .Action => {}
+                        .Vector => {
+                            let (rx, ry, rz) = if res_opt is .Some(rv) { sv_as_vec(rv) } else { (0.0f32, 0.0f32, 0.0f32) }
+                            stack.push(.Float(rx))
+                            stack.push(.Float(ry))
+                            stack.push(.Float(rz))
+                        }
+                        .Int | .Float | .Str | .Object | .Effect | .Event | .Location | .Talent => {
+                            if res_opt is .Some(rv) {
+                                stack.push(move rv)
+                            } else {
+                                stack.push(default_val_for_kind(sig.ret))
+                            }
+                        }
+                    }
+                }
+            }
+            0x06u8 => {
+                // LOGANDII
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                stack.push(.Int(if a != 0i32 && b != 0i32 { 1i32 } else { 0i32 }))
+            }
+            0x07u8 => {
+                // LOGORII
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                stack.push(.Int(if a != 0i32 || b != 0i32 { 1i32 } else { 0i32 }))
+            }
+            0x08u8 => {
+                // INCORII (bitwise OR)
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                stack.push(.Int(a | b))
+            }
+            0x09u8 => {
+                // EXCORII (bitwise XOR)
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                stack.push(.Int(a ^ b))
+            }
+            0x0Au8 => {
+                // BOOLANDII (bitwise AND)
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                stack.push(.Int(a & b))
+            }
+            0x0Bu8 | 0x0Cu8 => {
+                // EQUAL / NEQUAL (scalars & 0x24 struct equality)
+                let is_eq = ins.opcode == 0x0Bu8
+                let matched = if ins.qual == 0x24u8 {
+                    let sz_bytes = if ins.operand is .StructSize(sz) { sz } else { 4u16 }
+                    let slots = (sz_bytes / 4u16).to_u64()
+                    let rhs = Vec.with_capacity<ScriptValue>(slots)
+                    let lhs = Vec.with_capacity<ScriptValue>(slots)
+                    for _i in 0u64..slots { rhs.push(pop_val(mut stack)) }
+                    for _i in 0u64..slots { lhs.push(pop_val(mut stack)) }
+                    let all_ok = for i in 0u64..slots {
+                        if !sv_equal(lhs[i], rhs[i]) {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    all_ok
+                } else {
+                    let b = pop_val(mut stack)
+                    let a = pop_val(mut stack)
+                    sv_equal(a, b)
+                }
+                let out_b = if is_eq { matched } else { !matched }
+                stack.push(.Int(if out_b { 1i32 } else { 0i32 }))
+            }
+            0x0Du8 | 0x0Eu8 | 0x0Fu8 | 0x10u8 => {
+                // GEQ / GT / LT / LEQ
+                let b = pop_val(mut stack)
+                let a = pop_val(mut stack)
+                let ok = if ins.qual == 0x21u8 {
+                    let fa = sv_as_float(a)
+                    let fb = sv_as_float(b)
+                    match ins.opcode {
+                        0x0Du8 => fa >= fb
+                        0x0Eu8 => fa > fb
+                        0x0Fu8 => fa < fb
+                        _ => fa <= fb
+                    }
+                } else {
+                    let ia = sv_as_int(a)
+                    let ib = sv_as_int(b)
+                    match ins.opcode {
+                        0x0Du8 => ia >= ib
+                        0x0Eu8 => ia > ib
+                        0x0Fu8 => ia < ib
+                        _ => ia <= ib
+                    }
+                }
+                stack.push(.Int(if ok { 1i32 } else { 0i32 }))
+            }
+            0x11u8 => {
+                // SHLEFTII
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                let sh = (b & 31i32).to_u32()
+                stack.push(.Int((a.to_u32() << sh).to_i32()))
+            }
+            0x12u8 => {
+                // SHRIGHTII (arithmetic)
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                let sh = (b & 31i32).to_u32()
+                stack.push(.Int(a >> sh.to_i32()))
+            }
+            0x13u8 => {
+                // USHRIGHTII (logical)
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                let sh = (b & 31i32).to_u32()
+                stack.push(.Int((a.to_u32() >> sh).to_i32()))
+            }
+            0x14u8 => {
+                // ADD (II, FF, SS, IF, FI, VV)
+                match ins.qual {
+                    0x20u8 => {
+                        let b = sv_as_int(pop_val(mut stack))
+                        let a = sv_as_int(pop_val(mut stack))
+                        stack.push(.Int(a + b))
+                    }
+                    0x21u8 | 0x25u8 | 0x26u8 => {
+                        let b = sv_as_float(pop_val(mut stack))
+                        let a = sv_as_float(pop_val(mut stack))
+                        stack.push(.Float(a + b))
+                    }
+                    0x23u8 => {
+                        let b = sv_as_str(pop_val(mut stack))
+                        let a = sv_as_str(pop_val(mut stack))
+                        stack.push(.Str("${a}${b}"))
+                    }
+                    0x3Au8 => {
+                        let bz = sv_as_float(pop_val(mut stack))
+                        let by = sv_as_float(pop_val(mut stack))
+                        let bx = sv_as_float(pop_val(mut stack))
+                        let az = sv_as_float(pop_val(mut stack))
+                        let ay = sv_as_float(pop_val(mut stack))
+                        let ax = sv_as_float(pop_val(mut stack))
+                        stack.push(.Float(ax + bx))
+                        stack.push(.Float(ay + by))
+                        stack.push(.Float(az + bz))
+                    }
+                    _ => {}
+                }
+            }
+            0x15u8 => {
+                // SUB (II, FF, IF, FI, VV)
+                match ins.qual {
+                    0x20u8 => {
+                        let b = sv_as_int(pop_val(mut stack))
+                        let a = sv_as_int(pop_val(mut stack))
+                        stack.push(.Int(a - b))
+                    }
+                    0x21u8 | 0x25u8 | 0x26u8 => {
+                        let b = sv_as_float(pop_val(mut stack))
+                        let a = sv_as_float(pop_val(mut stack))
+                        stack.push(.Float(a - b))
+                    }
+                    0x3Au8 => {
+                        let bz = sv_as_float(pop_val(mut stack))
+                        let by = sv_as_float(pop_val(mut stack))
+                        let bx = sv_as_float(pop_val(mut stack))
+                        let az = sv_as_float(pop_val(mut stack))
+                        let ay = sv_as_float(pop_val(mut stack))
+                        let ax = sv_as_float(pop_val(mut stack))
+                        stack.push(.Float(ax - bx))
+                        stack.push(.Float(ay - by))
+                        stack.push(.Float(az - bz))
+                    }
+                    _ => {}
+                }
+            }
+            0x16u8 => {
+                // MUL (II, FF, IF, FI, VF, FV)
+                match ins.qual {
+                    0x20u8 => {
+                        let b = sv_as_int(pop_val(mut stack))
+                        let a = sv_as_int(pop_val(mut stack))
+                        stack.push(.Int(a * b))
+                    }
+                    0x21u8 | 0x25u8 | 0x26u8 => {
+                        let b = sv_as_float(pop_val(mut stack))
+                        let a = sv_as_float(pop_val(mut stack))
+                        stack.push(.Float(a * b))
+                    }
+                    0x3Bu8 => {
+                        let s = sv_as_float(pop_val(mut stack))
+                        let vz = sv_as_float(pop_val(mut stack))
+                        let vy = sv_as_float(pop_val(mut stack))
+                        let vx = sv_as_float(pop_val(mut stack))
+                        stack.push(.Float(vx * s))
+                        stack.push(.Float(vy * s))
+                        stack.push(.Float(vz * s))
+                    }
+                    0x3Cu8 => {
+                        let vz = sv_as_float(pop_val(mut stack))
+                        let vy = sv_as_float(pop_val(mut stack))
+                        let vx = sv_as_float(pop_val(mut stack))
+                        let s = sv_as_float(pop_val(mut stack))
+                        stack.push(.Float(vx * s))
+                        stack.push(.Float(vy * s))
+                        stack.push(.Float(vz * s))
+                    }
+                    _ => {}
+                }
+            }
+            0x17u8 => {
+                // DIV (II, FF, IF, FI, VF)
+                match ins.qual {
+                    0x20u8 => {
+                        let b = sv_as_int(pop_val(mut stack))
+                        let a = sv_as_int(pop_val(mut stack))
+                        stack.push(.Int(if b != 0i32 { a / b } else { 0i32 }))
+                    }
+                    0x21u8 | 0x25u8 | 0x26u8 => {
+                        let b = sv_as_float(pop_val(mut stack))
+                        let a = sv_as_float(pop_val(mut stack))
+                        stack.push(.Float(if b != 0.0f32 { a / b } else { 0.0f32 }))
+                    }
+                    0x3Bu8 => {
+                        let s = sv_as_float(pop_val(mut stack))
+                        let vz = sv_as_float(pop_val(mut stack))
+                        let vy = sv_as_float(pop_val(mut stack))
+                        let vx = sv_as_float(pop_val(mut stack))
+                        if s != 0.0f32 {
+                            stack.push(.Float(vx / s))
+                            stack.push(.Float(vy / s))
+                            stack.push(.Float(vz / s))
+                        } else {
+                            stack.push(.Float(0.0f32))
+                            stack.push(.Float(0.0f32))
+                            stack.push(.Float(0.0f32))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0x18u8 => {
+                // MODII
+                let b = sv_as_int(pop_val(mut stack))
+                let a = sv_as_int(pop_val(mut stack))
+                stack.push(.Int(if b != 0i32 { a % b } else { 0i32 }))
+            }
+            0x19u8 => {
+                // NEG
+                let a = pop_val(mut stack)
+                if ins.qual == 0x04u8 {
+                    stack.push(.Float(-sv_as_float(a)))
+                } else {
+                    stack.push(.Int(-sv_as_int(a)))
+                }
+            }
+            0x1Au8 => {
+                // COMPI (bitwise NOT)
+                let a = sv_as_int(pop_val(mut stack))
+                stack.push(.Int(a ^ -1i32))
+            }
+            0x1Bu8 => {
+                // MOVSP
+                if ins.operand is .Int(off) {
+                    if off < 0i32 {
+                        let drop_n = ((-off) / 4i32).to_u64()
+                        for _i in 0u64..drop_n {
+                            let _v = pop_val(mut stack)
+                        }
+                    } else if off > 0i32 {
+                        let add_n = (off / 4i32).to_u64()
+                        for _i in 0u64..add_n {
+                            stack.push(.Int(0i32))
+                        }
+                    }
+                }
+            }
+            0x1Cu8 => {
+                // STORE_STATEALL (legacy no-op)
+            }
+            0x1Du8 => {
+                // JMP
+                if ins.operand is .Int(rel) {
+                    let target = (ins.offset.to_i64() + rel.to_i64()).to_u32()
+                    if prog.offset_to_idx.get_view(target) is .Some(tidx) {
+                        next_ip = tidx.to_owned()
+                    } else {
+                        return .Error("invalid JMP target $target in ${ctx.script_name}")
+                    }
+                }
+            }
+            0x1Eu8 => {
+                // JSR
+                if ins.operand is .Int(rel) {
+                    let target = (ins.offset.to_i64() + rel.to_i64()).to_u32()
+                    if prog.offset_to_idx.get_view(target) is .Some(tidx) {
+                        ret_stack.push(next_ip)
+                        next_ip = tidx.to_owned()
+                    } else {
+                        return .Error("invalid JSR target $target in ${ctx.script_name}")
+                    }
+                }
+            }
+            0x1Fu8 => {
+                // JZ
+                let cond = sv_as_int(pop_val(mut stack))
+                if cond == 0i32 {
+                    if ins.operand is .Int(rel) {
+                        let target = (ins.offset.to_i64() + rel.to_i64()).to_u32()
+                        if prog.offset_to_idx.get_view(target) is .Some(tidx) {
+                            next_ip = tidx.to_owned()
+                        } else {
+                            return .Error("invalid JZ target $target in ${ctx.script_name}")
+                        }
+                    }
+                }
+            }
+            0x20u8 => {
+                // RETN
+                if ret_stack.is_empty() {
+                    break
+                }
+                next_ip = try { ret_stack.pop()? } catch { std.NotFound { .. } => prog.instrs.len() }
+            }
+            0x21u8 => {
+                // DESTRUCT: remove `total_size/4` top slots except `[keep_offset/4 .. keep_offset/4 + keep_size/4]`
+                if ins.operand is .Destruct { total_size, keep_offset, keep_size } {
+                    let tot = (total_size / 4u16).to_u64()
+                    let koff = if keep_offset >= 0i16 { (keep_offset / 4i16).to_u64() } else { 0u64 }
+                    let ksz = (keep_size / 4u16).to_u64()
+                    if tot <= stack.len() {
+                        let base = stack.len() - tot
+                        let kept = Vec.with_capacity<ScriptValue>(ksz)
+                        for k in 0u64..ksz {
+                            if base + koff + k < stack.len() {
+                                kept.push(clone_script_val(stack[base + koff + k]))
+                            }
+                        }
+                        for _i in 0u64..tot {
+                            let _v = pop_val(mut stack)
+                        }
+                        for kv in move kept {
+                            stack.push(move kv)
+                        }
+                    }
+                }
+            }
+            0x22u8 => {
+                // NOTI
+                let a = sv_as_int(pop_val(mut stack))
+                stack.push(.Int(if a == 0i32 { 1i32 } else { 0i32 }))
+            }
+            0x23u8 => {
+                // DECISP
+                if ins.operand is .Int(off) {
+                    let idx_i = stack.len().to_i64() + (off / 4i32).to_i64()
+                    if idx_i >= 0i64 && idx_i.to_u64() < stack.len() {
+                        let idx = idx_i.to_u64()
+                        let cur = sv_as_int(stack[idx])
+                        stack[idx] = .Int(cur - 1i32)
+                    }
+                }
+            }
+            0x24u8 => {
+                // INCISP
+                if ins.operand is .Int(off) {
+                    let idx_i = stack.len().to_i64() + (off / 4i32).to_i64()
+                    if idx_i >= 0i64 && idx_i.to_u64() < stack.len() {
+                        let idx = idx_i.to_u64()
+                        let cur = sv_as_int(stack[idx])
+                        stack[idx] = .Int(cur + 1i32)
+                    }
+                }
+            }
+            0x25u8 => {
+                // JNZ
+                let cond = sv_as_int(pop_val(mut stack))
+                if cond != 0i32 {
+                    if ins.operand is .Int(rel) {
+                        let target = (ins.offset.to_i64() + rel.to_i64()).to_u32()
+                        if prog.offset_to_idx.get_view(target) is .Some(tidx) {
+                            next_ip = tidx.to_owned()
+                        } else {
+                            return .Error("invalid JNZ target $target in ${ctx.script_name}")
+                        }
+                    }
+                }
+            }
+            0x26u8 => {
+                // CPDOWNBP
+                if ins.operand is .StackCopy { offset, size } {
+                    let slots = (size / 4u16).to_u64()
+                    let dst_i = bp.to_i64() + (offset / 4i32).to_i64()
+                    if dst_i >= 0i64 && slots <= stack.len() {
+                        let dst = dst_i.to_u64()
+                        let src = stack.len() - slots
+                        for k in 0u64..slots {
+                            if dst + k < stack.len() {
+                                stack[dst + k] = clone_script_val(stack[src + k])
+                            }
+                        }
+                    }
+                }
+            }
+            0x27u8 => {
+                // CPTOPBP
+                if ins.operand is .StackCopy { offset, size } {
+                    let slots = (size / 4u16).to_u64()
+                    let src_i = bp.to_i64() + (offset / 4i32).to_i64()
+                    if src_i >= 0i64 {
+                        let src = src_i.to_u64()
+                        for k in 0u64..slots {
+                            if src + k < stack.len() {
+                                stack.push(clone_script_val(stack[src + k]))
+                            } else {
+                                stack.push(.Int(0i32))
+                            }
+                        }
+                    }
+                }
+            }
+            0x28u8 => {
+                // DECIBP
+                if ins.operand is .Int(off) {
+                    let idx_i = bp.to_i64() + (off / 4i32).to_i64()
+                    if idx_i >= 0i64 && idx_i.to_u64() < stack.len() {
+                        let idx = idx_i.to_u64()
+                        let cur = sv_as_int(stack[idx])
+                        stack[idx] = .Int(cur - 1i32)
+                    }
+                }
+            }
+            0x29u8 => {
+                // INCIBP
+                if ins.operand is .Int(off) {
+                    let idx_i = bp.to_i64() + (off / 4i32).to_i64()
+                    if idx_i >= 0i64 && idx_i.to_u64() < stack.len() {
+                        let idx = idx_i.to_u64()
+                        let cur = sv_as_int(stack[idx])
+                        stack[idx] = .Int(cur + 1i32)
+                    }
+                }
+            }
+            0x2Au8 => {
+                // SAVEBP
+                bp_stack.push(bp)
+                bp = stack.len()
+            }
+            0x2Bu8 => {
+                // RESTOREBP
+                bp = if !bp_stack.is_empty() {
+                    try { bp_stack.pop()? } catch { std.NotFound { .. } => 0u64 }
+                } else {
+                    0u64
+                }
+            }
+            0x2Cu8 => {
+                // STORE_STATE: capture top `bp_size/4` from BP region and top `sp_size/4` from stack top.
+                if ins.operand is .StoreState { bp_size, sp_size } {
+                    let bp_cnt = (bp_size / 4u32).to_u64()
+                    let sp_cnt = (sp_size / 4u32).to_u64()
+                    let saved_bp = Vec.with_capacity<ScriptValue>(bp_cnt)
+                    let bp_start = if bp >= bp_cnt { bp - bp_cnt } else { 0u64 }
+                    for k in bp_start..bp {
+                        if k < stack.len() {
+                            saved_bp.push(clone_script_val(stack[k]))
+                        }
+                    }
+                    let saved_sp = Vec.with_capacity<ScriptValue>(sp_cnt)
+                    let sp_start = if stack.len() >= sp_cnt { stack.len() - sp_cnt } else { 0u64 }
+                    for k in sp_start..stack.len() {
+                        saved_sp.push(clone_script_val(stack[k]))
+                    }
+                    // The instruction immediately after STORE_STATE is a 6-byte JMP over the closure body.
+                    let entry_offset = ins.next_offset + 6u32
+                    pending_closure = .Some(SavedClosure {
+                        script_name: ctx.script_name.clone(),
+                        entry_offset,
+                        bp_slots: saved_bp,
+                        sp_slots: saved_sp,
+                    })
+                }
+            }
+            0x2Du8 => {
+                // NOP
+            }
+            _ => {}
+        }
+
+        ip = next_ip
+    }
+
+    if !stack.is_empty() {
+        let top = pop_val(mut stack)
+        if top is .Int(v) {
+            return .Cond(v != 0i32)
+        }
+    }
+    .Void
+}
+
+/// Ensure a compiled `.ncs` script is parsed and cached in `rt.ncs_cache`.
+priv fn ensure_ncs_cached(
+    vfs: Vfs,
+    script_name: str,
+    mut rt: ScriptRuntime,
+) -> bool needs { std.sys.Fs, KlLog } {
+    let key = ascii_lower(script_name)
+    if key == "" {
+        return false
+    }
+    if rt.ncs_cache.get_view(key) is .Some(_) {
+        return true
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        vfs.read_resource("${key}.ncs")?
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(bytes) = bytes_opt else {
+        return false
+    }
+    let parsed: Option<NcsProgram> = try {
+        Option.Some(parse_ncs(bytes)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+    let .Some(prog) = parsed else {
+        kl_log_warn("script.error", "failed to parse .ncs bytecode", [.Str { key: "script", val: key }])
+        return false
+    }
+    rt.ncs_cache.insert(move key, move prog)
+    true
+}
+
+/// Execute a named `.ncs` script from VFS (caching parsed bytecode in `rt.ncs_cache`).
+pub fn ScriptRuntime.run_script(
+    mut rt: ScriptRuntime,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    script_name: str,
+    ctx: ScriptContext,
+) -> ScriptOutcome needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if !rt.enabled {
+        return .Void
+    }
+    let key = ascii_lower(script_name)
+    if key == "" {
+        return .Void
+    }
+    if ctx.call_depth >= 32u32 {
+        rt.stats.error_count = rt.stats.error_count + 1u64
+        let msg = "max ExecuteScript recursion depth (32) exceeded calling $key"
+        kl_log_error("script.error", msg, [.Str { key: "script", val: key }])
+        return .Error(msg)
+    }
+    if !ensure_ncs_cached(vfs, key, mut rt) {
+        return .Void
+    }
+    let .Some(prog) = rt.ncs_cache.remove(key) else {
+        return .Void
+    }
+    rt.stats.executed_count = rt.stats.executed_count + 1u64
+    kl_log_debug(
+        "script.exec",
+        "running script",
+        [
+            .Str { key: "script", val: key.clone() },
+            .UInt { key: "self_id", val: ctx.self_id.to_u64() },
+            .UInt { key: "depth", val: ctx.call_depth.to_u64() },
+        ],
+    )
+    let outcome = execute_ncs_program(
+        prog,
+        vfs,
+        vfs.profile,
+        mut world,
+        mut session,
+        mut rt,
+        ctx,
+        .None,
+    )
+    rt.ncs_cache.insert(move key, move prog)
+    outcome
+}
+
+/// Execute a captured `STORE_STATE` closure on its target object.
+pub fn ScriptRuntime.run_closure(
+    mut rt: ScriptRuntime,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    owner_id: u32,
+    move cl: SavedClosure,
+    trace: bool,
+) -> ScriptOutcome needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if !rt.enabled {
+        return .Void
+    }
+    let key = ascii_lower(cl.script_name)
+    if !ensure_ncs_cached(vfs, key, mut rt) {
+        return .Void
+    }
+    let .Some(prog) = rt.ncs_cache.remove(key) else {
+        return .Void
+    }
+    rt.stats.closure_count = rt.stats.closure_count + 1u64
+    let ctx = ScriptContext.for_object(key, owner_id)
+    ctx.trace = trace
+    let outcome = execute_ncs_program(
+        prog,
+        vfs,
+        vfs.profile,
+        mut world,
+        mut session,
+        mut rt,
+        ctx,
+        .Some(move cl),
+    )
+    rt.ncs_cache.insert(move key, move prog)
+    outcome
+}
+
+/// Flush ready `DelayCommand`/`AssignCommand` closures, `SignalEvent` (`OnUserDefined`),
+/// deferred `DestroyObject` removals, object action queues, and the 6-second Odyssey heartbeat cycle.
+pub fn ScriptRuntime.step_runtime(
+    mut rt: ScriptRuntime,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    dt: f32,
+    trace: bool,
+) needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if !rt.enabled {
+        return
+    }
+    session.game_time_sec = session.game_time_sec + dt
+    let now = session.game_time_sec
+
+    // 1. Run ready delayed / assigned tasks (bounded passes to avoid infinite 0-delay loops per frame)
+    let pass: u32 = 0u32
+    while pass < 8u32 && !rt.delayed_tasks.is_empty() {
+        pass = pass + 1u32
+        let ready = Vec.new<DelayedTask>()
+        let keep = Vec.new<DelayedTask>()
+        while !rt.delayed_tasks.is_empty() {
+            let t = try { rt.delayed_tasks.pop()? } catch { std.NotFound { .. } => break }
+            if t.due_time <= now {
+                ready.push(move t)
+            } else {
+                keep.push(move t)
+            }
+        }
+        // Restore remaining tasks preserving FIFO order
+        while !keep.is_empty() {
+            let k = try { keep.pop()? } catch { std.NotFound { .. } => break }
+            rt.delayed_tasks.push(move k)
+        }
+        if ready.is_empty() {
+            break
+        }
+        // Execute ready tasks in original FIFO order (reverse of pop)
+        while !ready.is_empty() {
+            let task = try { ready.pop()? } catch { std.NotFound { .. } => break }
+            if task.owner_id == OBJECT_INVALID || world.registry.is_valid(task.owner_id) {
+                let _o = rt.run_closure(vfs, mut world, mut session, task.owner_id, move task.closure, trace)
+            }
+        }
+    }
+
+    // 2. Dispatch pending `SignalEvent(..., EventUserDefined(n))`
+    let ev_batch = Vec.new<PendingEvent>()
+    while !rt.pending_events.is_empty() {
+        let pe = try { rt.pending_events.pop()? } catch { std.NotFound { .. } => break }
+        ev_batch.push(move pe)
+    }
+    while !ev_batch.is_empty() {
+        let pe = try { ev_batch.pop()? } catch { std.NotFound { .. } => break }
+        let script = if world.registry.get_entry(pe.target_id) is .Some(e) {
+            e.hooks.on_user_defined.clone()
+        } else {
+            ""
+        }
+        if script != "" {
+            kl_log_debug(
+                "script.event",
+                "dispatching OnUserDefined",
+                [.Str { key: "script", val: script.clone() }, .UInt { key: "target", val: pe.target_id.to_u64() }, .Int { key: "event_num", val: pe.event_num.to_i64() }],
+            )
+            let ctx = ScriptContext.for_object(script, pe.target_id)
+            ctx.user_event_num = pe.event_num
+            ctx.trace = trace
+            let _o = rt.run_script(vfs, mut world, mut session, script, ctx)
+        }
+    }
+
+    // 3. Step per-object FIFO action queues and execute any `DoCommand` closures popped this tick
+    let due_closures = world.step_object_actions(dt)
+    for dc in move due_closures {
+        let _o = rt.run_closure(vfs, mut world, mut session, dc.0, move dc.1, trace)
+    }
+
+    // 4. Execute deferred `DestroyObject` removals
+    if !rt.pending_destroys.is_empty() {
+        let remain = Vec.new<PendingDestroy>()
+        while !rt.pending_destroys.is_empty() {
+            let pd = try { rt.pending_destroys.pop()? } catch { std.NotFound { .. } => break }
+            if pd.due_time <= now {
+                world.destroy_object(pd.object_id)
+            } else {
+                remain.push(move pd)
+            }
+        }
+        while !remain.is_empty() {
+            let r = try { remain.pop()? } catch { std.NotFound { .. } => break }
+            rt.pending_destroys.push(move r)
+        }
+    }
+
+    // 5. Standard Odyssey 6.0-second OnHeartbeat cycle
+    rt.heartbeat_accum = rt.heartbeat_accum + dt
+    if rt.heartbeat_accum >= 6.0f32 {
+        rt.heartbeat_accum = rt.heartbeat_accum - 6.0f32
+        let hb_targets = Vec.new<(u32, str)>()
+        for e in world.registry.entries {
+            if e.alive && e.hooks.on_heartbeat != "" {
+                hb_targets.push((e.id, e.hooks.on_heartbeat.clone()))
+            }
+        }
+        for pair in hb_targets {
+            let ctx = ScriptContext.for_object(pair.1, pair.0)
+            ctx.trace = trace
+            let _o = rt.run_script(vfs, mut world, mut session, pair.1, ctx)
+        }
+    }
+}

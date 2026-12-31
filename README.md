@@ -68,6 +68,7 @@ By default, KlotOR auto-detects KotOR 2 installs on Linux (Steam) and Windows (S
 ```sh
 ./klotor inspect 101per.lyt
 ./klotor inspect 101per.are
+./klotor inspect a_106perjump.ncs
 ./klotor inspect pfbbl.mdl
 ./klotor inspect s_female02.mdl
 ./klotor inspect 003000hk50001.lip
@@ -88,8 +89,12 @@ By default, KlotOR auto-detects KotOR 2 installs on Linux (Steam) and Windows (S
 ./klotor view --module 301nar
 ./klotor view --module 003ebo
 
-# Custom PC appearance row, solo (no party), or launch directly with a .lip test line
-./klotor view --module 101per --pc 91 --no-party
+# Execute any compiled KotOR 2 / TSLRCM NWScript (.ncs) headlessly with globals & trace
+./klotor run-script a_106perjump --module 101per
+./klotor run-script k_003start --module 003ebo --trace
+
+# Custom PC appearance row, solo (no party), disable live scripts, or launch with a .lip test line
+./klotor view --module 101per --pc 91 --no-party --no-scripts
 ./klotor view --module 101per --lip 003000hk50001
 
 # Deterministic headless screenshots (free-fly or third-person skinned character framing)
@@ -119,7 +124,8 @@ By default, KlotOR auto-detects KotOR 2 installs on Linux (Steam) and Windows (S
 - **W / A / S / D:** Walk along walkmesh (third-person, smooth character turning) or fly horizontally (free-fly)
 - **Q / E:** Orbit camera left / right (third-person) or move down / up (free-fly, with `Space` / `C`)
 - **Shift:** Run (third-person) or `3.5×` speed boost (free-fly)
-- **F:** Open/close nearest door (animates door, plays 3D SFX, toggles `.dwk` walkmesh) or confirm area transition inside a transition trigger
+- **F / Shift+F:** Interact with nearest transition, door (`Locked` enforced authentically, firing `OnFailToOpen`), usable placeable (`OnUsed`), or NPC (`OnDialogue`); hold **Shift+F** to force-unlock & open a locked door/placeable
+- **Space (during inline Bink cutscene):** Skip script-queued movie without quitting the viewer
 - **T:** Play a `.lip` facial sync + voice demo on the Player Character head
 - **G:** Drop the Player Character + party onto the walkable floor under the camera (handy in intro cutscene spawns like `101per`'s sealed Kolto tank)
 - **F10 (`klotor-debug` only):** Save QA snapshot (`latest_frame.png` + `latest_state.json`) to `/tmp/klotor_debug` (`%TEMP%\klotor_debug` on Windows)
@@ -140,9 +146,10 @@ Every module is documented in [docs/README.md](docs/README.md) as a live context
 - [docs/install.md](docs/install.md) — Cross-platform ownership verification, case-insensitive path resolution, and Workshop TSLRCM detection
 - [docs/vfs.md](docs/vfs.md) — OpenMW-style layered read-only VFS, `lips/`, stream audio, and movie resolution
 - [docs/formats/archives.md](docs/formats/archives.md) — `KEY`/`BIF`, `ERF`/`MOD`/`SAV`, and `RIM` parsers
-- [docs/formats/data.md](docs/formats/data.md) — `GFF V3.2`, `TLK V3.0`, `2DA V2.b`, `LYT`, and `VIS` parsers
+- [docs/formats/data.md](docs/formats/data.md) — `GFF V3.2`, `TLK V3.0`, `2DA V2.b`, `LYT`, `VIS`, and `NCS V1.0` bytecode parsers
 - [docs/formats/assets.md](docs/formats/assets.md) — `TPC`/`TGA`, binary `MDL`/`MDX` (skeletal animation & skinning), `BWM`/`WOK` AABB, `LIP V1.0`, and Miles audio normalization
-- [docs/world.md](docs/world.md) — Supermodel animation evaluator, `.lip` viseme blending, walkmesh collision/wall-sliding, doors, triggers, and party AI
+- [docs/script.md](docs/script.md) — NWScript stack VM, `STORE_STATE` closures, 877-action KotOR 2 dispatcher, and cross-module `SessionState`
+- [docs/world.md](docs/world.md) — Supermodel animation evaluator, `.lip` viseme blending, walkmesh collision/wall-sliding, hybrid `ObjectRegistry`, doors, placeables, waypoints, triggers, and party AI
 - [docs/scene.md](docs/scene.md) — Module loader, animated actors/doors, triggers, 3D audio emitters, and texture/audio caches
 - [docs/viewer.md](docs/viewer.md) — CLI subcommands, third-person & free-fly cameras, multi-pass renderer, and movie/audio players
 - [docs/gpu_host.md](docs/gpu_host.md) — `GpuHostSys` FFI boundary, cross-platform SDL3 `SDL_GPU` C host, and SPIR-V/DXIL shaders
@@ -153,13 +160,15 @@ Every module is documented in [docs/README.md](docs/README.md) as a live context
 
 ## Roadmap
 
-- [x] **Milestone 1 — Foundation, VFS & 3D Module Viewer:** Ownership verification, layered read-only VFS (base + TSLRCM), core Odyssey parsers (`KEY/BIF`, `ERF/RIM/MOD`, `GFF`, `TLK`, `2DA`, `LYT/VIS`, `TPC/TGA`, `MDL/MDX`, `WOK`), SDL3 `SDL_GPU` renderer, headless screenshot verification, and hermetic unit tests.
-- [x] **Milestone 2 — Animation, Movement & Audio/Video:** Skeletal MDL animation, supermodel chains & GPU skinning, `.lip` facial sync, walkmesh-constrained player/party movement with wall-sliding, interactive animated doors & `.dwk` blockers, polygon triggers, OpenAL Soft 3D audio, FFmpeg Miles audio & Bink `.bik` cutscenes, and Windows + Linux portability.
-- [ ] **Phase 3 — NWScript Bytecode VM:** Complete `NCS` decoder & stack VM, KotOR 2 `GameProfile` action dispatcher, script event queues, and global variable store.
-- [ ] **Phase 4 — Dialogue & Odyssey `.gui` System:** DPI/widescreen-scaled `.gui` renderer, `.dlg` conversation evaluator (with TSL `P1`–`P5`/`S1` script params), Main Menu, Character Creation, HUD, Journal, and Inventory.
-- [ ] **Phase 5 — d20 Combat, Force Powers, AI, Crafting & Influence:** Real-time-with-pause combat queue, KotOR 2 d20 rules, Lightsaber/Force Forms, companion AI, Influence, and Workbench/Lab crafting.
-- [ ] **Phase 6 — Saves & Full TSLRCM Playthrough:** Versioned KlotOR save format + read-only original KotOR 2 save folder importer (`GLOBALVARS.res`, `PARTYTABLE.res`, `SAVEGAME.sav`), module transitions, galaxy map, and minigames.
-- [ ] **Phase 7 — Virtual TSLPatcher & Polish:** Non-destructive virtual `changes.ini` patching (`2DA`/`TLK`/`GFF`), mod load-order UI/CLI, and optional visual enhancements.
+KlotOR follows a multi-track plan documented in [ROADMAP.md](ROADMAP.md):
+
+1. **Track A — Dual-Game Parity (Milestones 1–7):** Accurate KotOR 2 + TSLRCM recreation (Milestones 1–3 complete; Milestones 4–6 in progress) followed immediately by full KotOR 1 (`GameProfile.Kotor1`) parity and the adaptive in-game Engine Shell.
+2. **Track B — Core Experience (Milestones 8–10):** Widescreen/HiDPI UI, high-refresh-rate simulation, native controller/Steam Deck mode, and opt-in QoL + in-game save inspector across both games.
+3. **Track C — Offline In-Game Modding (Milestones 11–13):** Virtual TSLPatcher/HoloPatcher (`changes.ini`), lifted legacy limits, K1/K2-themed in-game Mod Manager (Workshop & local auto-detection), and native modding SDK.
+4. **Track D — Visual & Audio Enhancements (Milestones 14–16):** Dedicated fidelity, dynamic lighting/shadows/post-FX, optional PBR/shader hooks, and 3D spatial audio track.
+5. **Track E — Platform Expansion (Milestone 17):** macOS (Apple Silicon & Intel) Metal support.
+
+See [ROADMAP.md](ROADMAP.md) for the full milestone checklist.
 
 ---
 

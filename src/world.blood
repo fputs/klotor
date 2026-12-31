@@ -18,8 +18,423 @@ pub struct UploadedDynamicModel {
     pub gpu_meshes: Vec<DynamicSubMesh>
 }
 
+/// Odyssey engine object classification used by `ObjectRegistry` and `GetObjectType`.
+@derive(Copy, Eq, Show)
+pub enum ObjectKind {
+    Module
+    Area
+    Creature
+    Door
+    Placeable
+    Trigger
+    Waypoint
+    Sound
+    Item
+    Store
+    Encounter
+}
+
+/// Map `ObjectKind` to NWScript `OBJECT_TYPE_*` bitmask constants.
+pub fn object_kind_nwscript_type(kind: ObjectKind) -> i32 {
+    match kind {
+        .Creature => 1i32
+        .Item => 2i32
+        .Trigger => 4i32
+        .Door => 8i32
+        .Area => 16i32
+        .Waypoint => 32i32
+        .Placeable => 64i32
+        .Store => 128i32
+        .Encounter => 256i32
+        .Sound => 512i32
+        .Module => 0i32
+    }
+}
+
+/// Map an NWScript `OBJECT_TYPE_*` integer to `ObjectKind`.
+pub fn nwscript_type_to_kind(otype: i32) -> ObjectKind {
+    match otype {
+        1i32 => .Creature
+        2i32 => .Item
+        4i32 => .Trigger
+        8i32 => .Door
+        16i32 => .Area
+        32i32 => .Waypoint
+        64i32 => .Placeable
+        128i32 => .Store
+        256i32 => .Encounter
+        512i32 => .Sound
+        _ => .Creature
+    }
+}
+
+/// Script event hooks extracted from `.ifo`, `.are`, `.utc`, `.utd`, `.utp`, `.utt`, `.uts`, `.utw`.
+pub struct ScriptHooks {
+    pub on_enter: str
+    pub on_exit: str
+    pub on_heartbeat: str
+    pub on_user_defined: str
+    pub on_open: str
+    pub on_close: str
+    pub on_used: str
+    pub on_unlock: str
+    pub on_lock: str
+    pub on_fail_to_open: str
+    pub on_spawn: str
+    pub on_dialogue: str
+    pub on_module_load: str
+    pub on_module_start: str
+    pub on_click: str
+}
+
+pub fn ScriptHooks.empty() -> ScriptHooks {
+    ScriptHooks {
+        on_enter: "",
+        on_exit: "",
+        on_heartbeat: "",
+        on_user_defined: "",
+        on_open: "",
+        on_close: "",
+        on_used: "",
+        on_unlock: "",
+        on_lock: "",
+        on_fail_to_open: "",
+        on_spawn: "",
+        on_dialogue: "",
+        on_module_load: "",
+        on_module_start: "",
+        on_click: "",
+    }
+}
+
+/// Queued per-object NWScript action executed FIFO by `WorldState.step_object_actions`.
+pub enum ObjectAction {
+    Wait { remaining: f32 }
+    MoveTo { x: f32, y: f32, z: f32, run: bool, range: f32 }
+    JumpTo { x: f32, y: f32, z: f32, yaw: f32 }
+    OpenDoor { door_id: u32 }
+    CloseDoor { door_id: u32 }
+    PlayAnim { anim: str, speed: f32, duration: f32, elapsed: f32, started: bool }
+    DoCommand { closure: SavedClosure }
+    StartConversation { target_id: u32, dlg_resref: str }
+}
+
+/// Central scriptable object metadata entry stored in `ObjectRegistry`.
+pub struct ObjectEntry {
+    pub id: u32
+    pub kind: ObjectKind
+    pub alive: bool
+    pub tag: str
+    pub tag_lower: str
+    pub resref: str
+    pub name: str
+    pub pool_idx: u64
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw: f32
+    pub locked: bool
+    pub key_required: bool
+    pub key_tag: str
+    pub plot: bool
+    pub min_1_hp: bool
+    pub usable: bool
+    pub conversation: str
+    pub hooks: ScriptHooks
+    pub local_bools: Map<i32, bool>
+    pub local_nums: Map<i32, i32>
+    pub inventory: Vec<u32>
+    pub stack_size: i32
+    pub action_queue: Vec<ObjectAction>
+    pub current_action_id: i32
+}
+
+/// Initialization parameters for registering a new object in `ObjectRegistry`.
+pub struct ObjectInit {
+    pub kind: ObjectKind
+    pub tag: str
+    pub resref: str
+    pub name: str
+    pub pool_idx: u64
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw: f32
+    pub locked: bool
+    pub key_required: bool
+    pub key_tag: str
+    pub plot: bool
+    pub min_1_hp: bool
+    pub usable: bool
+    pub conversation: str
+    pub hooks: ScriptHooks
+}
+
+/// Hybrid object registry mapping stable 1-based `ObjectId`s (`u32`) to script metadata & typed world pools.
+pub struct ObjectRegistry {
+    pub entries: Vec<ObjectEntry>
+    pub tag_index: Map<str, Vec<u32>>
+}
+
+pub fn ObjectRegistry.new() -> ObjectRegistry {
+    ObjectRegistry {
+        entries: Vec.new<ObjectEntry>(),
+        tag_index: Map.new<str, Vec<u32>>(),
+    }
+}
+
+/// Register a new object and return its stable 1-based `ObjectId`.
+pub fn ObjectRegistry.register(mut reg: ObjectRegistry, move init: ObjectInit) -> u32 {
+    let id = (reg.entries.len() + 1u64).to_u32()
+    let tag_lower = ascii_lower(init.tag)
+    if tag_lower != "" {
+        if reg.tag_index.get_view(tag_lower).is_some() {
+            if reg.tag_index.remove(tag_lower) is .Some(list) {
+                list.push(id)
+                reg.tag_index.insert(tag_lower.clone(), move list)
+            }
+        } else {
+            let list = Vec.new<u32>()
+            list.push(id)
+            reg.tag_index.insert(tag_lower.clone(), move list)
+        }
+    }
+    reg.entries.push(ObjectEntry {
+        id,
+        kind: init.kind,
+        alive: true,
+        tag: init.tag,
+        tag_lower,
+        resref: ascii_lower(init.resref),
+        name: init.name,
+        pool_idx: init.pool_idx,
+        x: init.x,
+        y: init.y,
+        z: init.z,
+        yaw: init.yaw,
+        locked: init.locked,
+        key_required: init.key_required,
+        key_tag: init.key_tag,
+        plot: init.plot,
+        min_1_hp: init.min_1_hp,
+        usable: init.usable,
+        conversation: ascii_lower(init.conversation),
+        hooks: init.hooks,
+        local_bools: Map.new<i32, bool>(),
+        local_nums: Map.new<i32, i32>(),
+        inventory: Vec.new<u32>(),
+        stack_size: 1i32,
+        action_queue: Vec.new<ObjectAction>(),
+        current_action_id: 65535i32,
+    })
+    id
+}
+
+/// Allocate a logical script-created object (`CreateObject`).
+pub fn ObjectRegistry.alloc_simple_object(
+    mut reg: ObjectRegistry,
+    kind: ObjectKind,
+    resref: str,
+    tag: str,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+) -> u32 {
+    reg.register(ObjectInit {
+        kind,
+        tag: tag.clone(),
+        resref: resref.clone(),
+        name: tag.clone(),
+        pool_idx: 0u64,
+        x,
+        y,
+        z,
+        yaw,
+        locked: false,
+        key_required: false,
+        key_tag: "",
+        plot: false,
+        min_1_hp: false,
+        usable: kind == .Placeable,
+        conversation: "",
+        hooks: ScriptHooks.empty(),
+    })
+}
+
+/// Allocate an inventory item object (`CreateItemOnObject`).
+pub fn ObjectRegistry.alloc_item(mut reg: ObjectRegistry, resref: str, tag: str, stack_size: i32) -> u32 {
+    let id = reg.alloc_simple_object(.Item, resref, tag, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    if reg.slot_of(id) is .Some(slot) {
+        reg.entries[slot].stack_size = stack_size
+    }
+    id
+}
+
+/// Return the 0-based `entries` slot for `id` if it refers to an existing, alive object.
+pub fn ObjectRegistry.slot_of(reg: ObjectRegistry, id: u32) -> Option<u64> {
+    if id == 0u32 || id == OBJECT_INVALID {
+        return .None
+    }
+    let idx = (id - 1u32).to_u64()
+    if idx < reg.entries.len() && reg.entries[idx].alive {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+pub fn ObjectRegistry.is_valid(reg: ObjectRegistry, id: u32) -> bool {
+    reg.slot_of(id).is_some()
+}
+
+pub fn ObjectRegistry.get_entry(reg: ObjectRegistry, id: u32) -> Option<view ObjectEntry> {
+    if reg.slot_of(id) is .Some(slot) {
+        .Some(reg.entries[slot])
+    } else {
+        .None
+    }
+}
+
+/// Find the `nth` (0-based) alive object matching `tag` case-insensitively.
+pub fn ObjectRegistry.find_by_tag(reg: ObjectRegistry, tag: str, nth: u64) -> u32 {
+    let key = ascii_lower(tag)
+    if key == "" {
+        return OBJECT_INVALID
+    }
+    let .Some(ids) = reg.tag_index.get_view(key) else {
+        return OBJECT_INVALID
+    }
+    let seen: u64 = 0u64
+    for id in ids.view_of() {
+        if reg.is_valid(id) {
+            if seen == nth {
+                return id
+            }
+            seen = seen + 1u64
+        }
+    }
+    OBJECT_INVALID
+}
+
+/// Find the first alive waypoint object matching `tag` case-insensitively.
+pub fn ObjectRegistry.find_waypoint_by_tag(reg: ObjectRegistry, tag: str) -> u32 {
+    let key = ascii_lower(tag)
+    if key == "" {
+        return OBJECT_INVALID
+    }
+    let .Some(ids) = reg.tag_index.get_view(key) else {
+        return OBJECT_INVALID
+    }
+    for id in ids.view_of() {
+        if reg.slot_of(id) is .Some(slot) {
+            if reg.entries[slot].kind == .Waypoint {
+                return id
+            }
+        }
+    }
+    OBJECT_INVALID
+}
+
+/// Find the `nth` (0-based) nearest alive object to `ref_id` matching `kind_mask` and optional `tag_filter`.
+pub fn ObjectRegistry.find_nearest(
+    reg: ObjectRegistry,
+    ref_id: u32,
+    kind_mask: u32,
+    tag_filter: str,
+    nth: u64,
+) -> u32 {
+    let .Some(rslot) = reg.slot_of(ref_id) else {
+        return OBJECT_INVALID
+    }
+    let rx = reg.entries[rslot].x
+    let ry = reg.entries[rslot].y
+    let rz = reg.entries[rslot].z
+    let tag_low = ascii_lower(tag_filter)
+
+    let cands = Vec.new<(u32, f32)>()
+    for e in reg.entries {
+        if !e.alive || e.id == ref_id || e.kind == .Module || e.kind == .Area || e.kind == .Item {
+            continue
+        }
+        let kbit = object_kind_nwscript_type(e.kind).to_u32()
+        if (kbit & kind_mask) == 0u32 {
+            continue
+        }
+        if tag_low != "" && e.tag_lower != tag_low {
+            continue
+        }
+        let dx = e.x - rx
+        let dy = e.y - ry
+        let dz = e.z - rz
+        let d2 = dx * dx + dy * dy + dz * dz
+        cands.push((e.id, d2))
+    }
+
+    if nth >= cands.len() {
+        return OBJECT_INVALID
+    }
+    // Partial selection sort up to `nth`
+    for i in 0u64..(nth + 1u64) {
+        let best = i
+        for j in (i + 1u64)..cands.len() {
+            if cands[j].1 < cands[best].1 {
+                best = j
+            }
+        }
+        if best != i {
+            let tmp = cands[i]
+            cands[i] = cands[best]
+            cands[best] = tmp
+        }
+    }
+    cands[nth].0
+}
+
+/// Collect all alive area-resident object IDs for `GetFirstObjectInArea` / `GetNextObjectInArea`.
+pub fn ObjectRegistry.collect_in_area(reg: ObjectRegistry) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for e in reg.entries {
+        if e.alive && e.kind != .Module && e.kind != .Area && e.kind != .Item {
+            out.push(e.id)
+        }
+    }
+    out
+}
+
+/// Collect alive area-resident objects within sphere `(cx, cy, cz, radius)` matching `kind_mask`.
+pub fn ObjectRegistry.collect_in_sphere(
+    reg: ObjectRegistry,
+    cx: f32,
+    cy: f32,
+    cz: f32,
+    radius: f32,
+    kind_mask: u32,
+) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let r2 = radius * radius
+    for e in reg.entries {
+        if !e.alive || e.kind == .Module || e.kind == .Area || e.kind == .Item {
+            continue
+        }
+        let kbit = object_kind_nwscript_type(e.kind).to_u32()
+        if (kbit & kind_mask) == 0u32 {
+            continue
+        }
+        let dx = e.x - cx
+        let dy = e.y - cy
+        let dz = e.z - cz
+        if dx * dx + dy * dy + dz * dz <= r2 {
+            out.push(e.id)
+        }
+    }
+    out
+}
+
 /// An animated character/creature instance (Player Character, party companion, or module NPC).
 pub struct WorldActor {
+    pub object_id: u32
+    pub alive: bool
     pub name: str
     pub is_player: bool
     pub is_party: bool
@@ -51,11 +466,14 @@ pub enum DoorState {
 
 /// Interactive module door parsed from `.git` `Door List` + `.utd` + `genericdoors.2da`.
 pub struct WorldDoor {
+    pub object_id: u32
+    pub alive: bool
     pub tag: str
     pub model_name: str
     pub model: UploadedDynamicModel
     pub anim: AnimPlayer
     pub state: DoorState
+    pub locked: bool
     pub x: f32
     pub y: f32
     pub z: f32
@@ -65,10 +483,42 @@ pub struct WorldDoor {
     pub linked_to_module: str
     pub open_sound_buf: u32
     pub close_sound_buf: u32
+    pub locked_sound_buf: u32
+}
+
+/// Promoted interactive module placeable parsed from `.git` `Placeable List` + `.utp` + `placeables.2da`.
+pub struct WorldPlaceable {
+    pub object_id: u32
+    pub alive: bool
+    pub tag: str
+    pub model_name: str
+    pub model: UploadedDynamicModel
+    pub anim: AnimPlayer
+    pub is_open: bool
+    pub usable: bool
+    pub locked: bool
+    pub blocker_idx: i32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw: f32
+}
+
+/// Module waypoint parsed from `.git` `WaypointList` + `.utw`.
+pub struct WorldWaypoint {
+    pub object_id: u32
+    pub tag: str
+    pub resref: str
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw: f32
+    pub map_note: str
 }
 
 /// Polygon trigger parsed from `.git` `TriggerList` + `.utt`.
 pub struct WorldTrigger {
+    pub object_id: u32
     pub tag: str
     /// `0` = generic, `1` = area transition, `2` = trap.
     pub trigger_type: u32
@@ -84,12 +534,14 @@ pub struct WorldTrigger {
 
 /// 3D or ambient sound emitter parsed from `.git` `SoundList` + `.uts`.
 pub struct WorldSoundEmitter {
+    pub object_id: u32
     pub tag: str
     pub x: f32
     pub y: f32
     pub z: f32
     pub positional: bool
     pub looping: bool
+    pub active: bool
     pub gain: f32
     pub min_dist: f32
     pub max_dist: f32
@@ -100,26 +552,49 @@ pub struct WorldSoundEmitter {
     pub active_src: u32
 }
 
-/// Runtime events emitted during `WorldState.step` for logging/UI feedback.
+/// Runtime events emitted during `WorldState.step` for logging/UI and NWScript trigger dispatch.
 pub enum WorldEvent {
     DoorToggled(str)
-    TriggerEntered(str)
-    TriggerExited(str)
+    TriggerEntered { object_id: u32, tag: str, script: str }
+    TriggerExited { object_id: u32, tag: str, script: str }
     TransitionPrompt(str)
     LipStarted(str)
 }
 
+/// Outcome of an interactive `F` (or `Shift+F` force-unlock) action in `klotor view`.
+pub enum InteractionResult {
+    None
+    Transition { tag: str, target_module: str, waypoint: str }
+    DoorOpened { object_id: u32, tag: str, script: str, force_unlocked: bool }
+    DoorClosed { object_id: u32, tag: str, script: str }
+    DoorLocked { object_id: u32, tag: str, script: str }
+    PlaceableUsed { object_id: u32, tag: str, script: str, opened: bool }
+    PlaceableLocked { object_id: u32, tag: str, script: str }
+    NpcDialogue { object_id: u32, tag: str, script: str, dlg: str }
+}
+
 /// Live simulation state for an active KotOR 2 module.
 pub struct WorldState {
+    pub module_name: str
+    pub module_obj_id: u32
+    pub area_obj_id: u32
+    pub player_obj_id: u32
+    pub registry: ObjectRegistry
     pub actors: Vec<WorldActor>
     pub doors: Vec<WorldDoor>
+    pub placeables: Vec<WorldPlaceable>
+    pub waypoints: Vec<WorldWaypoint>
     pub triggers: Vec<WorldTrigger>
     pub sound_emitters: Vec<WorldSoundEmitter>
     pub walkmesh: WalkmeshWorld
     pub anim_lib: AnimLibrary
     pub music_src: u32
+    pub music_buf: u32
     pub ambient_src: u32
+    pub ambient_buf: u32
+    pub ambient_gain: f32
     pub active_transition_module: str
+    pub active_transition_waypoint: str
 }
 
 /// Smoothly turn `current` yaw toward `target` yaw along the shortest arc by at most `max_step` radians.
@@ -164,8 +639,18 @@ pub fn resolve_first_anim(lib: AnimLibrary, model_name: str, candidates: [str], 
     fallback.clone()
 }
 
+priv fn sync_registry_pose(mut reg: ObjectRegistry, oid: u32, x: f32, y: f32, z: f32, yaw: f32) {
+    if reg.slot_of(oid) is .Some(slot) {
+        reg.entries[slot].x = x
+        reg.entries[slot].y = y
+        reg.entries[slot].z = z
+        reg.entries[slot].yaw = yaw
+    }
+}
+
 priv fn step_actors(
     mut actors: Vec<WorldActor>,
+    mut registry: ObjectRegistry,
     anim_lib: AnimLibrary,
     walkmesh: WalkmeshWorld,
     dt: f32,
@@ -175,10 +660,18 @@ priv fn step_actors(
     pyaw: f32,
 ) needs { AudioHostSys } {
     for actor in mut actors {
-        if has_player && actor.is_party {
+        if !actor.alive {
+            continue
+        }
+        let has_script_queue = if registry.slot_of(actor.object_id) is .Some(slot) {
+            !registry.entries[slot].action_queue.is_empty()
+        } else {
+            false
+        }
+
+        if has_player && actor.is_party && !has_script_queue {
             let side: f32 = if actor.party_slot % 2u32 == 0u32 { -1.15f32 } else { 1.15f32 }
             let back: f32 = 1.65f32 + (actor.party_slot / 2u32).to_f32() * 1.1f32
-            // Player forward unit vector (local +Y rotated by pyaw -> (-sin, cos)).
             let pfx = -std.f64.sin(pyaw.to_f64()).to_f32()
             let pfy = std.f64.cos(pyaw.to_f64()).to_f32()
             let prx = pfy
@@ -223,6 +716,7 @@ priv fn step_actors(
                 actor.anim.play(idle, true, 0.22f32)
             }
         }
+        sync_registry_pose(mut registry, actor.object_id, actor.x, actor.y, actor.z, actor.yaw)
 
         // Advance body animation clip
         let body_len = if anim_lib.find_clip(actor.body.model.name, actor.anim.current_anim) is .Some(c) {
@@ -265,6 +759,9 @@ priv fn step_doors(
     dt: f32,
 ) needs { KlLog } {
     for door in mut doors {
+        if !door.alive {
+            continue
+        }
         let clip_len = if anim_lib.find_clip(door.model.model.name, door.anim.current_anim) is .Some(c) {
             c.2
         } else {
@@ -287,14 +784,33 @@ priv fn step_doors(
     }
 }
 
+priv fn step_placeables(
+    mut placeables: Vec<WorldPlaceable>,
+    anim_lib: AnimLibrary,
+    dt: f32,
+) {
+    for pl in mut placeables {
+        if !pl.alive {
+            continue
+        }
+        let clip_len = if anim_lib.find_clip(pl.model.model.name, pl.anim.current_anim) is .Some(c) {
+            c.2
+        } else {
+            1.0f32
+        }
+        let _done = pl.anim.advance(dt, clip_len)
+    }
+}
+
 priv fn step_triggers(
     mut triggers: Vec<WorldTrigger>,
     px: f32,
     py: f32,
     pz: f32,
     mut events: Vec<WorldEvent>,
-) -> str needs { KlLog } {
+) -> (str, str) needs { KlLog } {
     let active_mod = ""
+    let active_wp = ""
     for trig in mut triggers {
         let z_ok = pz >= trig.min_z - 2.0f32 && pz <= trig.max_z + 2.5f32
         let inside = z_ok && point_in_polygon_2d(px, py, trig.poly.view_of())
@@ -316,21 +832,30 @@ priv fn step_triggers(
                     "entered trigger",
                     [.Str { key: "tag", val: tname.clone() }, .Str { key: "script", val: trig.script_on_enter.clone() }],
                 )
-                events.push(.TriggerEntered("Entered trigger '$tname' (script=${trig.script_on_enter})"))
+                events.push(.TriggerEntered {
+                    object_id: trig.object_id,
+                    tag: tname,
+                    script: trig.script_on_enter.clone(),
+                })
             }
         } else if !inside && was {
             let tname = trig.tag.clone()
             kl_log_info("trigger.exit", "exited trigger", [.Str { key: "tag", val: tname.clone() }])
-            events.push(.TriggerExited("Exited trigger '$tname'"))
+            events.push(.TriggerExited {
+                object_id: trig.object_id,
+                tag: tname,
+                script: trig.script_on_exit.clone(),
+            })
         }
         if inside && trig.trigger_type == 1u32 && trig.linked_to_module != "" {
             active_mod = trig.linked_to_module.clone()
+            active_wp = trig.linked_to.clone()
         }
     }
-    active_mod
+    (active_mod, active_wp)
 }
 
-/// Advance player movement, party follow AI, door animations, trigger checks, `.lip` timers, and 3D emitters.
+/// Advance player movement, party follow AI, door/placeable animations, trigger checks, `.lip` timers, and 3D emitters.
 pub fn WorldState.step(
     mut world: WorldState,
     dt: f32,
@@ -340,18 +865,19 @@ pub fn WorldState.step(
 ) -> Vec<WorldEvent> needs { AudioHostSys, KlLog } {
     let events = Vec.new<WorldEvent>()
 
-    // 1. Move player (actor 0 if `is_player`) on the walkmesh and drive walk/run/idle animations.
     let px = 0.0f32
     let py = 0.0f32
     let pz = 0.0f32
     let pyaw = 0.0f32
     let has_player = false
 
-    if !world.actors.is_empty() && world.actors[0].is_player {
+    if !world.actors.is_empty() && world.actors[0].is_player && world.actors[0].alive {
         has_player = true
         let prev_anim = world.actors[0].anim.current_anim.clone()
         let move_mag = std.f32.sqrt(player_move_dx * player_move_dx + player_move_dy * player_move_dy)
         if move_mag > 0.001f32 {
+            // Manual player movement interrupts queued script actions on the PC.
+            world.clear_actions(world.actors[0].object_id)
             let speed = if running { world.actors[0].run_speed } else { world.actors[0].walk_speed }
             let scale = if move_mag > 1.0f32 { 1.0f32 / move_mag } else { 1.0f32 }
             let dx = player_move_dx * scale * speed * dt
@@ -367,7 +893,6 @@ pub fn WorldState.step(
             world.actors[0].x = res.x
             world.actors[0].y = res.y
             world.actors[0].z = res.z
-            // Odyssey characters face +Y in local bind pose, so heading yaw is atan2(dy, dx) - pi/2.
             let target_yaw = (std.f64.atan2(player_move_dy.to_f64(), player_move_dx.to_f64()) - 1.57079632679).to_f32()
             world.actors[0].yaw = turn_toward_yaw(world.actors[0].yaw, target_yaw, 10.5f32 * dt)
             if res.moved {
@@ -393,8 +918,15 @@ pub fn WorldState.step(
                 world.actors[0].anim.play(idle, true, 0.22f32)
             }
         } else {
-            let idle = resolve_first_anim(world.anim_lib, world.actors[0].body.model.name, ["pause1", "cpause1"], "pause1")
-            world.actors[0].anim.play(idle, true, 0.22f32)
+            let has_pc_actions = if world.registry.slot_of(world.actors[0].object_id) is .Some(pslot) {
+                !world.registry.entries[pslot].action_queue.is_empty()
+            } else {
+                false
+            }
+            if !has_pc_actions {
+                let idle = resolve_first_anim(world.anim_lib, world.actors[0].body.model.name, ["pause1", "cpause1"], "pause1")
+                world.actors[0].anim.play(idle, true, 0.22f32)
+            }
         }
         if world.actors[0].anim.current_anim != prev_anim {
             kl_log_debug(
@@ -414,21 +946,25 @@ pub fn WorldState.step(
     }
 
     // 2. Party companion follow AI + advance all actor animations & lip-sync clocks.
-    step_actors(mut world.actors, world.anim_lib, world.walkmesh, dt, has_player, px, py, pyaw)
+    step_actors(mut world.actors, mut world.registry, world.anim_lib, world.walkmesh, dt, has_player, px, py, pyaw)
 
-    // 3. Advance interactive door animations & toggle `.dwk` collision blockers
+    // 3. Advance interactive door & placeable animations & `.dwk` collision blockers
     step_doors(mut world.doors, world.anim_lib, mut world.walkmesh, dt)
+    step_placeables(mut world.placeables, world.anim_lib, dt)
 
     // 4. Evaluate `.git` TriggerList polygons against player position
-    world.active_transition_module = if has_player {
-        step_triggers(mut world.triggers, px, py, pz, mut events)
+    if has_player {
+        let tr = step_triggers(mut world.triggers, px, py, pz, mut events)
+        world.active_transition_module = tr.0
+        world.active_transition_waypoint = tr.1
     } else {
-        ""
+        world.active_transition_module = ""
+        world.active_transition_waypoint = ""
     }
 
     // 5. Step interval-based 3D sound emitters
     for em in mut world.sound_emitters {
-        if em.looping || em.buf_ids.is_empty() {
+        if !em.active || em.looping || em.buf_ids.is_empty() {
             continue
         }
         if em.active_src != 0u32 && AudioHostSys.is_playing(em.active_src) != 0u32 {
@@ -440,16 +976,7 @@ pub fn WorldState.step(
             em.next_idx = idx + 1u64
             let bid = em.buf_ids[idx]
             let src = if em.positional {
-                AudioHostSys.play_3d(
-                    bid,
-                    em.x,
-                    em.y,
-                    em.z,
-                    em.gain,
-                    em.min_dist,
-                    em.max_dist,
-                    0u32,
-                )
+                AudioHostSys.play_3d(bid, em.x, em.y, em.z, em.gain, em.min_dist, em.max_dist, 0u32)
             } else {
                 AudioHostSys.play_2d(bid, em.gain, 0u32)
             }
@@ -461,16 +988,518 @@ pub fn WorldState.step(
     events
 }
 
-/// Return the destination `LinkedToModule` if the nearest door within `3.5m` of `(px, py, pz)` is an area-transition door.
+// =========================================================================
+// NWScript-facing Object & Action Queue API on `WorldState`
+// =========================================================================
+
+pub fn WorldState.get_object_pos(world: WorldState, id: u32) -> (f32, f32, f32, f32) {
+    if world.registry.slot_of(id) is .Some(slot) {
+        let e = world.registry.entries[slot]
+        (e.x, e.y, e.z, e.yaw)
+    } else {
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+pub fn WorldState.set_object_pos(mut world: WorldState, id: u32, x: f32, y: f32, z: f32, yaw: f32) {
+    let .Some(slot) = world.registry.slot_of(id) else {
+        return
+    }
+    let final_z = if world.walkmesh.sample_floor(x, y, z) is .Some(hit) { hit.z } else { z }
+    let kind = world.registry.entries[slot].kind
+    let pidx = world.registry.entries[slot].pool_idx
+    world.registry.entries[slot].x = x
+    world.registry.entries[slot].y = y
+    world.registry.entries[slot].z = final_z
+    world.registry.entries[slot].yaw = yaw
+
+    match kind {
+        .Creature => {
+            if pidx < world.actors.len() && world.actors[pidx].object_id == id {
+                world.actors[pidx].x = x
+                world.actors[pidx].y = y
+                world.actors[pidx].z = final_z
+                world.actors[pidx].yaw = yaw
+            }
+        }
+        .Door => {
+            if pidx < world.doors.len() && world.doors[pidx].object_id == id {
+                world.doors[pidx].x = x
+                world.doors[pidx].y = y
+                world.doors[pidx].z = final_z
+                world.doors[pidx].yaw = yaw
+            }
+        }
+        .Placeable => {
+            if pidx < world.placeables.len() && world.placeables[pidx].object_id == id {
+                world.placeables[pidx].x = x
+                world.placeables[pidx].y = y
+                world.placeables[pidx].z = final_z
+                world.placeables[pidx].yaw = yaw
+            }
+        }
+        .Waypoint => {
+            if pidx < world.waypoints.len() && world.waypoints[pidx].object_id == id {
+                world.waypoints[pidx].x = x
+                world.waypoints[pidx].y = y
+                world.waypoints[pidx].z = final_z
+                world.waypoints[pidx].yaw = yaw
+            }
+        }
+        .Module | .Area | .Trigger | .Sound | .Item | .Store | .Encounter => {}
+    }
+}
+
+pub fn WorldState.set_object_yaw(mut world: WorldState, id: u32, yaw: f32) {
+    let .Some(slot) = world.registry.slot_of(id) else {
+        return
+    }
+    let kind = world.registry.entries[slot].kind
+    let pidx = world.registry.entries[slot].pool_idx
+    world.registry.entries[slot].yaw = yaw
+    if kind == .Creature && pidx < world.actors.len() && world.actors[pidx].object_id == id {
+        world.actors[pidx].yaw = yaw
+    }
+}
+
+pub fn WorldState.set_object_locked(mut world: WorldState, id: u32, locked: bool) {
+    let .Some(slot) = world.registry.slot_of(id) else {
+        return
+    }
+    let kind = world.registry.entries[slot].kind
+    let pidx = world.registry.entries[slot].pool_idx
+    world.registry.entries[slot].locked = locked
+    if kind == .Door && pidx < world.doors.len() && world.doors[pidx].object_id == id {
+        world.doors[pidx].locked = locked
+    } else if kind == .Placeable && pidx < world.placeables.len() && world.placeables[pidx].object_id == id {
+        world.placeables[pidx].locked = locked
+    }
+}
+
+pub fn WorldState.get_object_is_open(world: WorldState, id: u32) -> bool {
+    let .Some(slot) = world.registry.slot_of(id) else {
+        return false
+    }
+    let kind = world.registry.entries[slot].kind
+    let pidx = world.registry.entries[slot].pool_idx
+    if kind == .Door && pidx < world.doors.len() && world.doors[pidx].object_id == id {
+        world.doors[pidx].state == .Open || world.doors[pidx].state == .Opening
+    } else if kind == .Placeable && pidx < world.placeables.len() && world.placeables[pidx].object_id == id {
+        world.placeables[pidx].is_open
+    } else {
+        false
+    }
+}
+
+pub fn WorldState.open_door_by_id(mut world: WorldState, id: u32) needs { AudioHostSys, KlLog } {
+    let .Some(slot) = world.registry.slot_of(id) else { return }
+    if world.registry.entries[slot].kind != .Door { return }
+    let idx = world.registry.entries[slot].pool_idx
+    if idx >= world.doors.len() || world.doors[idx].object_id != id { return }
+    if world.doors[idx].state == .Open || world.doors[idx].state == .Opening { return }
+    let mname = world.doors[idx].model.model.name.clone()
+    let tag = world.doors[idx].tag.clone()
+    world.doors[idx].state = .Opening
+    let clip = resolve_first_anim(world.anim_lib, mname, ["opening1", "opening2", "opened1"], "opening1")
+    world.doors[idx].anim.play(clip, false, 0.05f32)
+    if world.doors[idx].open_sound_buf != 0u32 {
+        let _s = AudioHostSys.play_3d(
+            world.doors[idx].open_sound_buf,
+            world.doors[idx].x,
+            world.doors[idx].y,
+            world.doors[idx].z,
+            0.85f32,
+            3.0f32,
+            25.0f32,
+            0u32,
+        )
+    }
+    kl_log_info("door.toggle", "script opening door", [.Str { key: "tag", val: tag }])
+}
+
+pub fn WorldState.close_door_by_id(mut world: WorldState, id: u32) needs { AudioHostSys, KlLog } {
+    let .Some(slot) = world.registry.slot_of(id) else { return }
+    if world.registry.entries[slot].kind != .Door { return }
+    let idx = world.registry.entries[slot].pool_idx
+    if idx >= world.doors.len() || world.doors[idx].object_id != id { return }
+    if world.doors[idx].state == .Closed || world.doors[idx].state == .Closing { return }
+    let mname = world.doors[idx].model.model.name.clone()
+    let tag = world.doors[idx].tag.clone()
+    world.doors[idx].state = .Closing
+    let clip = resolve_first_anim(world.anim_lib, mname, ["closing1", "closing2", "closed"], "closing1")
+    world.doors[idx].anim.play(clip, false, 0.05f32)
+    let bidx = world.doors[idx].blocker_idx
+    for a in mut world.actors {
+        if a.alive {
+            if world.walkmesh.resolve_door_overlap(bidx, a.x, a.y, a.z, a.radius) is .Some(pushed) {
+                a.x = pushed.0
+                a.y = pushed.1
+                a.z = pushed.2
+            }
+        }
+    }
+    world.walkmesh.set_door_active(bidx, true)
+    if world.doors[idx].close_sound_buf != 0u32 {
+        let _s = AudioHostSys.play_3d(
+            world.doors[idx].close_sound_buf,
+            world.doors[idx].x,
+            world.doors[idx].y,
+            world.doors[idx].z,
+            0.85f32,
+            3.0f32,
+            25.0f32,
+            0u32,
+        )
+    }
+    kl_log_info("door.toggle", "script closing door", [.Str { key: "tag", val: tag }])
+}
+
+pub fn WorldState.play_actor_anim_by_id(mut world: WorldState, id: u32, anim_name: str, looping: bool) {
+    let .Some(slot) = world.registry.slot_of(id) else { return }
+    let kind = world.registry.entries[slot].kind
+    let pidx = world.registry.entries[slot].pool_idx
+    if kind == .Creature && pidx < world.actors.len() && world.actors[pidx].object_id == id {
+        let resolved = resolve_first_anim(world.anim_lib, world.actors[pidx].body.model.name, [anim_name.clone(), "pause1"], "pause1")
+        world.actors[pidx].anim.play(resolved, looping, 0.15f32)
+    } else if kind == .Placeable && pidx < world.placeables.len() && world.placeables[pidx].object_id == id {
+        let resolved = resolve_first_anim(world.anim_lib, world.placeables[pidx].model.model.name, [anim_name.clone(), "default"], "default")
+        world.placeables[pidx].anim.play(resolved, looping, 0.1f32)
+    }
+}
+
+pub fn WorldState.set_sound_playing_by_id(
+    mut world: WorldState,
+    id: u32,
+    playing: bool,
+    volume_opt: Option<f32>,
+) needs { AudioHostSys } {
+    let .Some(slot) = world.registry.slot_of(id) else { return }
+    if world.registry.entries[slot].kind != .Sound { return }
+    let pidx = world.registry.entries[slot].pool_idx
+    if pidx >= world.sound_emitters.len() || world.sound_emitters[pidx].object_id != id { return }
+    if volume_opt is .Some(g) {
+        world.sound_emitters[pidx].gain = g
+    }
+    world.sound_emitters[pidx].active = playing
+    if !playing && world.sound_emitters[pidx].active_src != 0u32 {
+        AudioHostSys.stop(world.sound_emitters[pidx].active_src)
+        world.sound_emitters[pidx].active_src = 0u32
+    } else if playing && world.sound_emitters[pidx].looping && world.sound_emitters[pidx].active_src == 0u32 && !world.sound_emitters[pidx].buf_ids.is_empty() {
+        let em = world.sound_emitters[pidx]
+        let src = if em.positional {
+            AudioHostSys.play_3d(em.buf_ids[0], em.x, em.y, em.z, em.gain, em.min_dist, em.max_dist, 1u32)
+        } else {
+            AudioHostSys.play_2d(em.buf_ids[0], em.gain, 1u32)
+        }
+        world.sound_emitters[pidx].active_src = src
+    }
+}
+
+pub fn WorldState.set_music_playing(mut world: WorldState, playing: bool) needs { AudioHostSys } {
+    if !playing && world.music_src != 0u32 {
+        AudioHostSys.stop(world.music_src)
+        world.music_src = 0u32
+    } else if playing && world.music_src == 0u32 && world.music_buf != 0u32 {
+        world.music_src = AudioHostSys.play_2d(world.music_buf, 0.42f32, 1u32)
+    }
+}
+
+pub fn WorldState.set_ambient_playing(mut world: WorldState, playing: bool) needs { AudioHostSys } {
+    if !playing && world.ambient_src != 0u32 {
+        AudioHostSys.stop(world.ambient_src)
+        world.ambient_src = 0u32
+    } else if playing && world.ambient_src == 0u32 && world.ambient_buf != 0u32 {
+        world.ambient_src = AudioHostSys.play_2d(world.ambient_buf, world.ambient_gain, 1u32)
+    }
+}
+
+pub fn WorldState.queue_action(mut world: WorldState, owner_id: u32, move action: ObjectAction) {
+    if world.registry.slot_of(owner_id) is .Some(slot) {
+        world.registry.entries[slot].action_queue.push(move action)
+    }
+}
+
+pub fn WorldState.clear_actions(mut world: WorldState, owner_id: u32) {
+    if world.registry.slot_of(owner_id) is .Some(slot) {
+        world.registry.entries[slot].action_queue.clear()
+        world.registry.entries[slot].current_action_id = 65535i32
+    }
+}
+
+pub fn WorldState.party_member_by_index(world: WorldState, idx: i32) -> u32 {
+    if idx < 0i32 {
+        return OBJECT_INVALID
+    }
+    let count: i32 = 0i32
+    for a in world.actors {
+        if a.alive && (a.is_player || a.is_party) {
+            if count == idx {
+                return a.object_id
+            }
+            count = count + 1i32
+        }
+    }
+    OBJECT_INVALID
+}
+
+pub fn WorldState.party_member_count(world: WorldState) -> i32 {
+    let count: i32 = 0i32
+    for a in world.actors {
+        if a.alive && (a.is_player || a.is_party) {
+            count = count + 1i32
+        }
+    }
+    count
+}
+
+pub fn WorldState.is_party_member(world: WorldState, id: u32) -> bool {
+    if id == OBJECT_INVALID {
+        return false
+    }
+    for a in world.actors {
+        if a.alive && a.object_id == id && (a.is_player || a.is_party) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn WorldState.get_transition_target_tag(world: WorldState, id: u32) -> str {
+    let .Some(slot) = world.registry.slot_of(id) else { return "" }
+    let kind = world.registry.entries[slot].kind
+    let pidx = world.registry.entries[slot].pool_idx
+    if kind == .Door && pidx < world.doors.len() && world.doors[pidx].object_id == id {
+        world.doors[pidx].linked_to.clone()
+    } else if kind == .Trigger && pidx < world.triggers.len() && world.triggers[pidx].object_id == id {
+        world.triggers[pidx].linked_to.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn WorldState.destroy_object(mut world: WorldState, id: u32) needs { AudioHostSys } {
+    let .Some(slot) = world.registry.slot_of(id) else { return }
+    let kind = world.registry.entries[slot].kind
+    if kind == .Module || kind == .Area || id == world.player_obj_id {
+        return
+    }
+    let pidx = world.registry.entries[slot].pool_idx
+    world.registry.entries[slot].alive = false
+    world.registry.entries[slot].action_queue.clear()
+    match kind {
+        .Creature => {
+            if pidx < world.actors.len() && world.actors[pidx].object_id == id {
+                world.actors[pidx].alive = false
+            }
+        }
+        .Door => {
+            if pidx < world.doors.len() && world.doors[pidx].object_id == id {
+                world.doors[pidx].alive = false
+                world.walkmesh.set_door_active(world.doors[pidx].blocker_idx, false)
+            }
+        }
+        .Placeable => {
+            if pidx < world.placeables.len() && world.placeables[pidx].object_id == id {
+                world.placeables[pidx].alive = false
+                world.walkmesh.set_placeable_active(world.placeables[pidx].blocker_idx, false)
+            }
+        }
+        .Sound => {
+            if pidx < world.sound_emitters.len() && world.sound_emitters[pidx].object_id == id {
+                world.sound_emitters[pidx].active = false
+                if world.sound_emitters[pidx].active_src != 0u32 {
+                    AudioHostSys.stop(world.sound_emitters[pidx].active_src)
+                    world.sound_emitters[pidx].active_src = 0u32
+                }
+            }
+        }
+        .Module | .Area | .Trigger | .Waypoint | .Item | .Store | .Encounter => {}
+    }
+}
+
+/// Pop the head action from an object's FIFO queue (preserving order of remaining actions).
+priv fn pop_front_action(mut q: Vec<ObjectAction>) -> Option<ObjectAction> {
+    if q.is_empty() {
+        return .None
+    }
+    let rest = Vec.with_capacity<ObjectAction>(q.len() - 1u64)
+    while q.len() > 1u64 {
+        let a = try { q.pop()? } catch { std.NotFound { .. } => break }
+        rest.push(move a)
+    }
+    let head = try { Option.Some(q.pop()?) } catch { std.NotFound { .. } => Option.None }
+    while !rest.is_empty() {
+        let r = try { rest.pop()? } catch { std.NotFound { .. } => break }
+        q.push(move r)
+    }
+    head
+}
+
+/// Advance per-object FIFO `ObjectAction` queues and return any `DoCommand` closures ready to execute.
+pub fn WorldState.step_object_actions(
+    mut world: WorldState,
+    dt: f32,
+) -> Vec<(u32, SavedClosure)> needs { AudioHostSys, KlLog } {
+    let due_closures = Vec.new<(u32, SavedClosure)>()
+    let entry_count = world.registry.entries.len()
+
+    for ei in 0u64..entry_count {
+        if !world.registry.entries[ei].alive || world.registry.entries[ei].action_queue.is_empty() {
+            world.registry.entries[ei].current_action_id = 65535i32
+            continue
+        }
+        let oid = world.registry.entries[ei].id
+        let kind = world.registry.entries[ei].kind
+        let pidx = world.registry.entries[ei].pool_idx
+
+        // Peek front action and advance or complete it
+        let finished = false
+        let do_jump: Option<(f32, f32, f32, f32)> = .None
+        let do_open_door: u32 = 0u32
+        let do_close_door: u32 = 0u32
+        let do_anim_play: str = ""
+        let do_move: Option<(f32, f32, f32, bool, f32)> = .None
+
+        match world.registry.entries[ei].action_queue[0] {
+            .Wait { remaining } => {
+                world.registry.entries[ei].current_action_id = 23i32
+                let next_r = remaining - dt
+                if next_r <= 0.0f32 {
+                    finished = true
+                } else {
+                    world.registry.entries[ei].action_queue[0] = .Wait { remaining: next_r }
+                }
+            }
+            .MoveTo { x, y, z, run, range } => {
+                world.registry.entries[ei].current_action_id = 0i32
+                do_move = .Some((x, y, z, run, range))
+            }
+            .JumpTo { x, y, z, yaw } => {
+                world.registry.entries[ei].current_action_id = 0i32
+                do_jump = .Some((x, y, z, yaw))
+                finished = true
+            }
+            .OpenDoor { door_id } => {
+                world.registry.entries[ei].current_action_id = 5i32
+                do_open_door = door_id
+                finished = true
+            }
+            .CloseDoor { door_id } => {
+                world.registry.entries[ei].current_action_id = 6i32
+                do_close_door = door_id
+                finished = true
+            }
+            .PlayAnim { anim, speed, duration, elapsed, started } => {
+                world.registry.entries[ei].current_action_id = 22i32
+                if !started {
+                    do_anim_play = anim.clone()
+                }
+                let next_el = elapsed + dt * speed
+                if next_el >= duration {
+                    finished = true
+                } else {
+                    world.registry.entries[ei].action_queue[0] = .PlayAnim {
+                        anim: anim.clone(),
+                        speed,
+                        duration,
+                        elapsed: next_el,
+                        started: true,
+                    }
+                }
+            }
+            .DoCommand { .. } => {
+                world.registry.entries[ei].current_action_id = 24i32
+                finished = true
+            }
+            .StartConversation { .. } => {
+                world.registry.entries[ei].current_action_id = 7i32
+                finished = true
+            }
+        }
+
+        if do_jump is .Some(j) {
+            world.set_object_pos(oid, j.0, j.1, j.2, j.3)
+        }
+        if do_open_door != 0u32 {
+            world.open_door_by_id(do_open_door)
+        }
+        if do_close_door != 0u32 {
+            world.close_door_by_id(do_close_door)
+        }
+        if do_anim_play != "" {
+            world.play_actor_anim_by_id(oid, do_anim_play, false)
+        }
+        if do_move is .Some(mv) {
+            if kind == .Creature && pidx < world.actors.len() && world.actors[pidx].object_id == oid {
+                let to_x = mv.0 - world.actors[pidx].x
+                let to_y = mv.1 - world.actors[pidx].y
+                let dist = std.f32.sqrt(to_x * to_x + to_y * to_y)
+                let stop_r = if mv.4 > 0.35f32 { mv.4 } else { 0.35f32 }
+                if dist <= stop_r {
+                    let idle = resolve_first_anim(world.anim_lib, world.actors[pidx].body.model.name, ["pause1", "cpause1"], "pause1")
+                    world.actors[pidx].anim.play(idle, true, 0.2f32)
+                    finished = true
+                } else {
+                    let spd = if mv.3 { world.actors[pidx].run_speed } else { world.actors[pidx].walk_speed }
+                    let step = spd * dt
+                    let frac = if step < dist { step / dist } else { 1.0f32 }
+                    let res = world.walkmesh.move_constrained(
+                        world.actors[pidx].x,
+                        world.actors[pidx].y,
+                        world.actors[pidx].z,
+                        to_x * frac,
+                        to_y * frac,
+                        world.actors[pidx].radius,
+                    )
+                    world.actors[pidx].x = res.x
+                    world.actors[pidx].y = res.y
+                    world.actors[pidx].z = res.z
+                    let tyaw = (std.f64.atan2(to_y.to_f64(), to_x.to_f64()) - 1.57079632679).to_f32()
+                    world.actors[pidx].yaw = turn_toward_yaw(world.actors[pidx].yaw, tyaw, 9.0f32 * dt)
+                    let aname = if mv.3 {
+                        resolve_first_anim(world.anim_lib, world.actors[pidx].body.model.name, ["run", "walk"], "pause1")
+                    } else {
+                        resolve_first_anim(world.anim_lib, world.actors[pidx].body.model.name, ["walk", "run"], "pause1")
+                    }
+                    world.actors[pidx].anim.play(aname, true, 0.18f32)
+                    sync_registry_pose(mut world.registry, oid, res.x, res.y, res.z, world.actors[pidx].yaw)
+                    if !res.moved {
+                        finished = true
+                    }
+                }
+            } else {
+                finished = true
+            }
+        }
+
+        if finished {
+            if pop_front_action(mut world.registry.entries[ei].action_queue) is .Some(done_act) {
+                if done_act is .DoCommand { closure } {
+                    due_closures.push((oid, move closure))
+                }
+            }
+            if world.registry.entries[ei].action_queue.is_empty() {
+                world.registry.entries[ei].current_action_id = 65535i32
+            }
+        }
+    }
+
+    due_closures
+}
+
+/// Return `(tag, linked_to_module, linked_to_waypoint)` if the nearest unlocked door within `3.5m` is a transition door.
 pub fn WorldState.nearest_transition_door(
     world: WorldState,
     px: f32,
     py: f32,
     pz: f32,
-) -> Option<(str, str)> {
+) -> Option<(str, str, str)> {
     let best_idx: i64 = -1i64
     let best_d2: f32 = 3.5f32 * 3.5f32
     for i in 0u64..world.doors.len() {
+        if !world.doors[i].alive {
+            continue
+        }
         let dx = world.doors[i].x - px
         let dy = world.doors[i].y - py
         let dz = world.doors[i].z - pz
@@ -484,87 +1513,178 @@ pub fn WorldState.nearest_transition_door(
         return .None
     }
     let d = world.doors[best_idx.to_u64()]
-    if d.linked_to_module != "" {
-        return .Some((d.tag.clone(), d.linked_to_module.clone()))
+    if d.linked_to_module != "" && !d.locked {
+        return .Some((d.tag.clone(), d.linked_to_module.clone(), d.linked_to.clone()))
     }
     .None
 }
 
-/// Toggle the nearest door within `3.5m` of `(px, py, pz)` open or closed, playing its animation and 3D SFX.
-pub fn WorldState.toggle_nearest_door(
+/// Resolve an interactive `F` (or `Shift+F` when `force_unlock == true`) press against the nearest
+/// transition, door, usable placeable, or NPC within `3.5m`, enforcing `Locked` unless `force_unlock`.
+pub fn WorldState.interact_nearest(
     mut world: WorldState,
     px: f32,
     py: f32,
     pz: f32,
-) -> Option<WorldEvent> needs { AudioHostSys, KlLog } {
-    let best_idx: i64 = -1i64
+    force_unlock: bool,
+) -> InteractionResult needs { AudioHostSys, KlLog } {
+    if !force_unlock && world.active_transition_module != "" {
+        return .Transition {
+            tag: "trigger",
+            target_module: world.active_transition_module.clone(),
+            waypoint: world.active_transition_waypoint.clone(),
+        }
+    }
+
+    // Find closest candidate across doors, usable placeables, and non-party NPCs within 3.5m
+    let best_kind: u32 = 0u32 // 1=door, 2=placeable, 3=npc
+    let best_idx: u64 = 0u64
     let best_d2: f32 = 3.5f32 * 3.5f32
 
     for i in 0u64..world.doors.len() {
+        if !world.doors[i].alive { continue }
         let dx = world.doors[i].x - px
         let dy = world.doors[i].y - py
         let dz = world.doors[i].z - pz
         let d2 = dx * dx + dy * dy + dz * dz
         if d2 < best_d2 {
             best_d2 = d2
-            best_idx = i.to_i64()
+            best_kind = 1u32
+            best_idx = i
+        }
+    }
+    for i in 0u64..world.placeables.len() {
+        if !world.placeables[i].alive || !world.placeables[i].usable { continue }
+        let dx = world.placeables[i].x - px
+        let dy = world.placeables[i].y - py
+        let dz = world.placeables[i].z - pz
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_kind = 2u32
+            best_idx = i
+        }
+    }
+    if !force_unlock {
+        for i in 0u64..world.actors.len() {
+            if !world.actors[i].alive || world.actors[i].is_player || world.actors[i].is_party { continue }
+            let dx = world.actors[i].x - px
+            let dy = world.actors[i].y - py
+            let dz = world.actors[i].z - pz
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_kind = 3u32
+                best_idx = i
+            }
         }
     }
 
-    if best_idx < 0i64 {
-        return .None
-    }
-    let idx = best_idx.to_u64()
-    let tag = world.doors[idx].tag.clone()
-    let mname = world.doors[idx].model.model.name.clone()
-    if world.doors[idx].state == .Closed || world.doors[idx].state == .Closing {
-        world.doors[idx].state = .Opening
-        let clip = resolve_first_anim(world.anim_lib, mname, ["opening1", "opening2", "opened1"], "opening1")
-        world.doors[idx].anim.play(clip, false, 0.05f32)
-        // KotOR 2 keeps the door solid until the opening animation finishes (`step_doors` clears the blocker on `.Open`).
-        if world.doors[idx].open_sound_buf != 0u32 {
-            let _s = AudioHostSys.play_3d(
-                world.doors[idx].open_sound_buf,
-                world.doors[idx].x,
-                world.doors[idx].y,
-                world.doors[idx].z,
-                0.85f32,
-                3.0f32,
-                25.0f32,
-                0u32,
-            )
+    if best_kind == 1u32 {
+        let oid = world.doors[best_idx].object_id
+        let tag = world.doors[best_idx].tag.clone()
+        let was_locked = world.doors[best_idx].locked
+        if was_locked && !force_unlock {
+            if world.doors[best_idx].locked_sound_buf != 0u32 {
+                let _s = AudioHostSys.play_3d(
+                    world.doors[best_idx].locked_sound_buf,
+                    world.doors[best_idx].x,
+                    world.doors[best_idx].y,
+                    world.doors[best_idx].z,
+                    0.85f32,
+                    3.0f32,
+                    25.0f32,
+                    0u32,
+                )
+            }
+            let fail_script = if world.registry.slot_of(oid) is .Some(s) {
+                world.registry.entries[s].hooks.on_fail_to_open.clone()
+            } else {
+                ""
+            }
+            kl_log_info("door.locked", "door is locked", [.Str { key: "tag", val: tag.clone() }, .Str { key: "script", val: fail_script.clone() }])
+            return .DoorLocked { object_id: oid, tag, script: fail_script }
         }
-        kl_log_info("door.toggle", "opening door", [.Str { key: "tag", val: tag.clone() }])
-        return .Some(.DoorToggled("Opening door '$tag'"))
-    } else {
-        world.doors[idx].state = .Closing
-        let clip = resolve_first_anim(world.anim_lib, mname, ["closing1", "closing2", "closed"], "closing1")
-        world.doors[idx].anim.play(clip, false, 0.05f32)
-        let bidx = world.doors[idx].blocker_idx
-        // Push any actor standing inside the doorway clear before re-enabling the `.dwk` blocker so nobody gets trapped.
-        for a in mut world.actors {
-            if world.walkmesh.resolve_door_overlap(bidx, a.x, a.y, a.z, a.radius) is .Some(pushed) {
-                a.x = pushed.0
-                a.y = pushed.1
-                a.z = pushed.2
+        if was_locked && force_unlock {
+            world.set_object_locked(oid, false)
+            kl_log_info("door.force_unlock", "force-unlocked door via Shift+F", [.Str { key: "tag", val: tag.clone() }])
+        }
+        if world.doors[best_idx].linked_to_module != "" {
+            return .Transition {
+                tag,
+                target_module: world.doors[best_idx].linked_to_module.clone(),
+                waypoint: world.doors[best_idx].linked_to.clone(),
             }
         }
-        world.walkmesh.set_door_active(bidx, true)
-        if world.doors[idx].close_sound_buf != 0u32 {
-            let _s = AudioHostSys.play_3d(
-                world.doors[idx].close_sound_buf,
-                world.doors[idx].x,
-                world.doors[idx].y,
-                world.doors[idx].z,
-                0.85f32,
-                3.0f32,
-                25.0f32,
-                0u32,
-            )
+        if world.doors[best_idx].state == .Closed || world.doors[best_idx].state == .Closing {
+            world.open_door_by_id(oid)
+            let on_open = if world.registry.slot_of(oid) is .Some(s) {
+                world.registry.entries[s].hooks.on_open.clone()
+            } else {
+                ""
+            }
+            return .DoorOpened { object_id: oid, tag, script: on_open, force_unlocked: was_locked && force_unlock }
+        } else {
+            world.close_door_by_id(oid)
+            let on_close = if world.registry.slot_of(oid) is .Some(s) {
+                world.registry.entries[s].hooks.on_close.clone()
+            } else {
+                ""
+            }
+            return .DoorClosed { object_id: oid, tag, script: on_close }
         }
-        kl_log_info("door.toggle", "closing door", [.Str { key: "tag", val: tag.clone() }])
-        return .Some(.DoorToggled("Closing door '$tag'"))
+    } else if best_kind == 2u32 {
+        let oid = world.placeables[best_idx].object_id
+        let tag = world.placeables[best_idx].tag.clone()
+        let was_locked = world.placeables[best_idx].locked
+        if was_locked && !force_unlock {
+            let fail_script = if world.registry.slot_of(oid) is .Some(s) {
+                world.registry.entries[s].hooks.on_fail_to_open.clone()
+            } else {
+                ""
+            }
+            kl_log_info("placeable.locked", "placeable is locked", [.Str { key: "tag", val: tag.clone() }])
+            return .PlaceableLocked { object_id: oid, tag, script: fail_script }
+        }
+        if was_locked && force_unlock {
+            world.set_object_locked(oid, false)
+        }
+        let next_open = !world.placeables[best_idx].is_open
+        world.placeables[best_idx].is_open = next_open
+        let mname = world.placeables[best_idx].model.model.name.clone()
+        let clip = if next_open {
+            resolve_first_anim(world.anim_lib, mname, ["open", "on", "activated", "default"], "default")
+        } else {
+            resolve_first_anim(world.anim_lib, mname, ["close", "off", "closed", "default"], "default")
+        }
+        world.placeables[best_idx].anim.play(clip, false, 0.08f32)
+        let script = if world.registry.slot_of(oid) is .Some(s) {
+            let h = world.registry.entries[s].hooks
+            if h.on_used != "" {
+                h.on_used.clone()
+            } else if next_open {
+                h.on_open.clone()
+            } else {
+                h.on_close.clone()
+            }
+        } else {
+            ""
+        }
+        kl_log_info("placeable.use", "interacted with placeable", [.Str { key: "tag", val: tag.clone() }, .Bool { key: "open", val: next_open }, .Str { key: "script", val: script.clone() }])
+        return .PlaceableUsed { object_id: oid, tag, script, opened: next_open }
+    } else if best_kind == 3u32 {
+        let oid = world.actors[best_idx].object_id
+        let tag = world.actors[best_idx].name.clone()
+        let (script, dlg) = if world.registry.slot_of(oid) is .Some(s) {
+            (world.registry.entries[s].hooks.on_dialogue.clone(), world.registry.entries[s].conversation.clone())
+        } else {
+            ("", "")
+        }
+        kl_log_info("npc.interact", "interacted with NPC", [.Str { key: "tag", val: tag.clone() }, .Str { key: "script", val: script.clone() }, .Str { key: "dlg", val: dlg.clone() }])
+        return .NpcDialogue { object_id: oid, tag, script, dlg }
     }
+
+    .None
 }
 
 /// Trigger a `.lip` facial animation (and synchronized voice audio if available) on actor `actor_idx`.

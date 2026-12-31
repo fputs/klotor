@@ -217,6 +217,10 @@ pub fn kl_log_warn(target: str, msg: str, fields: [KlField]) needs { KlLog } {
     KlLog.emit(.Warn, target, msg, fields)
 }
 
+pub fn kl_log_error(target: str, msg: str, fields: [KlField]) needs { KlLog } {
+    KlLog.emit(.Error, target, msg, fields)
+}
+
 /// Resolve the default out-of-repo debug directory (`%TEMP%\klotor_debug` on Windows, `/tmp/klotor_debug` on Linux).
 pub fn resolve_debug_dir(explicit: str) -> str needs { std.sys.Env } {
     if explicit != "" {
@@ -270,24 +274,48 @@ pub fn DebugSession.start(opts: DebugOptions, start_ns: u64) -> DebugSession nee
     }
 }
 
-/// Serialize full live engine state (camera, PC, party, NPCs, doors, triggers, walkmesh) as JSON.
+/// Serialize full live engine state (camera, PC, party, NPCs, doors, placeables, triggers, scripts, globals) as JSON.
 pub fn format_state_json(
     scene: LoadedScene,
     cam: CameraSnapshot,
+    session: SessionState,
+    rt: ScriptRuntime,
     frame: u64,
     ts_ms: u64,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let out = std.bytes.Bytes.with_capacity(2560u64)
     let mode_s = if cam.third_person { "third" } else { "free" }
     let lm_s = if cam.disable_lightmaps { "false" } else { "true" }
     let wm_s = if cam.show_walkmesh { "true" } else { "false" }
+    let sc_en = if rt.enabled { "true" } else { "false" }
 
     out.push_str("{\n")
     out.push_str("  \"module\": \"${json_escape(scene.module_name)}\",\n")
     out.push_str("  \"frame\": $frame,\n")
     out.push_str("  \"ts_ms\": $ts_ms,\n")
-    out.push_str("  \"counts\": { \"rooms\": ${scene.room_count}, \"placeables\": ${scene.placeable_count}, \"doors\": ${scene.door_count}, \"npcs\": ${scene.npc_count}, \"triggers\": ${scene.trigger_count}, \"sound_emitters\": ${scene.sound_emitter_count}, \"textures\": ${scene.texture_count} },\n")
+    out.push_str("  \"counts\": { \"rooms\": ${scene.room_count}, \"placeables\": ${scene.placeable_count}, \"doors\": ${scene.door_count}, \"npcs\": ${scene.npc_count}, \"waypoints\": ${scene.waypoint_count}, \"triggers\": ${scene.trigger_count}, \"sound_emitters\": ${scene.sound_emitter_count}, \"objects\": ${scene.world.registry.entries.len()}, \"textures\": ${scene.texture_count} },\n")
+    out.push_str("  \"scripts\": { \"enabled\": $sc_en, \"executed_count\": ${rt.stats.executed_count}, \"closure_count\": ${rt.stats.closure_count}, \"instructions\": ${rt.stats.instruction_total}, \"delayed_tasks\": ${rt.delayed_tasks.len()}, \"pending_events\": ${rt.pending_events.len()}, \"unimplemented_hits\": ${rt.stats.unimplemented_hits}, \"errors\": ${rt.stats.error_count} },\n")
     out.push_str("  \"camera\": { \"mode\": \"$mode_s\", \"pos\": [${cam.x}, ${cam.y}, ${cam.z}], \"yaw\": ${cam.yaw}, \"pitch\": ${cam.pitch}, \"orbit_dist\": ${cam.orbit_dist}, \"safe_dist\": ${cam.safe_dist}, \"viewport\": [${cam.viewport_w}, ${cam.viewport_h}], \"lightmaps\": $lm_s, \"walkmesh_overlay\": $wm_s },\n")
+
+    // Mutated campaign globals
+    out.push_str("  \"mutated_globals\": {")
+    let first_g = true
+    for entry in session.globals.mutated.entries() {
+        if !first_g { out.push_str(", ") }
+        first_g = false
+        out.push_str("\"${json_escape(entry.0)}\": \"${json_escape(entry.1)}\"")
+    }
+    out.push_str("},\n")
+
+    // Active journal quests
+    out.push_str("  \"journal\": {")
+    let first_j = true
+    for entry in session.journal.entries() {
+        if !first_j { out.push_str(", ") }
+        first_j = false
+        out.push_str("\"${json_escape(entry.0)}\": ${entry.1}")
+    }
+    out.push_str("},\n")
 
     // Actors (PC, party, and up to 24 module NPCs)
     out.push_str("  \"actors\": [\n")
@@ -302,7 +330,7 @@ pub fn format_state_json(
         let floor_mat = if floor_hit is .Some(fh) { fh.material } else { 0u32 }
         let comma = if i + 1u64 < max_actors { "," } else { "" }
         out.push_str(
-            "    { \"name\": \"${json_escape(a.name)}\", \"role\": \"$role\", \"pos\": [${a.x}, ${a.y}, ${a.z}], \"yaw\": ${a.yaw}, \"body\": \"${json_escape(a.body.model.name)}\", \"head\": \"${json_escape(head_name)}\", \"anim\": \"${json_escape(a.anim.current_anim)}\", \"anim_t\": ${a.anim.time}, \"lip_active\": $lip_on, \"floor_z\": $floor_z, \"floor_mat\": $floor_mat }$comma\n"
+            "    { \"id\": ${a.object_id}, \"name\": \"${json_escape(a.name)}\", \"role\": \"$role\", \"pos\": [${a.x}, ${a.y}, ${a.z}], \"yaw\": ${a.yaw}, \"body\": \"${json_escape(a.body.model.name)}\", \"head\": \"${json_escape(head_name)}\", \"anim\": \"${json_escape(a.anim.current_anim)}\", \"anim_t\": ${a.anim.time}, \"lip_active\": $lip_on, \"floor_z\": $floor_z, \"floor_mat\": $floor_mat }$comma\n"
         )
     }
     out.push_str("  ],\n")
@@ -318,9 +346,25 @@ pub fn format_state_json(
             .Open => "open"
             .Closing => "closing"
         }
+        let lk_s = if d.locked { "true" } else { "false" }
         let comma = if i + 1u64 < max_doors { "," } else { "" }
         out.push_str(
-            "    { \"tag\": \"${json_escape(d.tag)}\", \"model\": \"${json_escape(d.model_name)}\", \"state\": \"$st_s\", \"pos\": [${d.x}, ${d.y}, ${d.z}], \"linked_module\": \"${json_escape(d.linked_to_module)}\" }$comma\n"
+            "    { \"id\": ${d.object_id}, \"tag\": \"${json_escape(d.tag)}\", \"model\": \"${json_escape(d.model_name)}\", \"state\": \"$st_s\", \"locked\": $lk_s, \"pos\": [${d.x}, ${d.y}, ${d.z}], \"linked_module\": \"${json_escape(d.linked_to_module)}\" }$comma\n"
+        )
+    }
+    out.push_str("  ],\n")
+
+    // Interactive placeables
+    out.push_str("  \"placeables\": [\n")
+    let max_pl = if scene.world.placeables.len() < 24u64 { scene.world.placeables.len() } else { 24u64 }
+    for i in 0u64..max_pl {
+        let pl = scene.world.placeables[i]
+        let op_s = if pl.is_open { "true" } else { "false" }
+        let lk_s = if pl.locked { "true" } else { "false" }
+        let us_s = if pl.usable { "true" } else { "false" }
+        let comma = if i + 1u64 < max_pl { "," } else { "" }
+        out.push_str(
+            "    { \"id\": ${pl.object_id}, \"tag\": \"${json_escape(pl.tag)}\", \"open\": $op_s, \"locked\": $lk_s, \"usable\": $us_s, \"pos\": [${pl.x}, ${pl.y}, ${pl.z}] }$comma\n"
         )
     }
     out.push_str("  ],\n")
@@ -346,6 +390,8 @@ pub fn DebugSession.capture_qa_snapshot(
     mut sess: DebugSession,
     scene: LoadedScene,
     cam: CameraSnapshot,
+    session: SessionState,
+    rt: ScriptRuntime,
     frame: u64,
     now_ns: u64,
 ) -> Option<str> needs { GpuHostSys, KlLog } {
@@ -354,7 +400,7 @@ pub fn DebugSession.capture_qa_snapshot(
     }
     sess.snap_counter = sess.snap_counter + 1u64
     let ts_ms = if now_ns >= sess.start_ns { (now_ns - sess.start_ns) / 1_000_000u64 } else { 0u64 }
-    let json_text = format_state_json(scene, cam, frame, ts_ms)
+    let json_text = format_state_json(scene, cam, session, rt, frame, ts_ms)
 
     let latest_png = std.path.join(sess.debug_dir, "latest_frame.png")
     let latest_json = std.path.join(sess.debug_dir, "latest_state.json")
@@ -386,6 +432,8 @@ pub fn DebugSession.tick_mirror_and_heartbeat(
     mut sess: DebugSession,
     scene: LoadedScene,
     cam: CameraSnapshot,
+    session: SessionState,
+    rt: ScriptRuntime,
     frame: u64,
     now_ns: u64,
 ) needs { GpuHostSys, KlLog } {
@@ -420,7 +468,7 @@ pub fn DebugSession.tick_mirror_and_heartbeat(
         sess.last_mirror_ns = now_ns
         let live_png = std.path.join(sess.debug_dir, "live.png")
         let live_json = std.path.join(sess.debug_dir, "live_state.json")
-        let json_text = format_state_json(scene, cam, frame, ts_ms)
+        let json_text = format_state_json(scene, cam, session, rt, frame, ts_ms)
         let _ok_p = GpuHostSys.save_screenshot_png(std.bytes.of_str(live_png))
         let _ok_j = GpuHostSys.write_file_atomic(std.bytes.of_str(live_json), std.bytes.of_str(json_text))
     }

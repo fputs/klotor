@@ -1,0 +1,1334 @@
+namespace klotor
+
+priv fn arg_int(args: [ScriptValue], idx: u64, def: i32) -> i32 {
+    if idx < args.len() { sv_as_int(args[idx]) } else { def }
+}
+
+priv fn arg_float(args: [ScriptValue], idx: u64, def: f32) -> f32 {
+    if idx < args.len() { sv_as_float(args[idx]) } else { def }
+}
+
+priv fn arg_str(args: [ScriptValue], idx: u64) -> str {
+    if idx < args.len() { sv_as_str(args[idx]) } else { "" }
+}
+
+priv fn arg_obj(args: [ScriptValue], idx: u64, def: u32) -> u32 {
+    if idx < args.len() { sv_as_obj(args[idx]) } else { def }
+}
+
+priv fn arg_loc(args: [ScriptValue], idx: u64) -> ScriptLocation {
+    if idx < args.len() { sv_as_loc(args[idx]) } else { ScriptLocation.empty() }
+}
+
+priv fn arg_vec(args: [ScriptValue], idx: u64) -> (f32, f32, f32) {
+    if idx < args.len() { sv_as_vec(args[idx]) } else { (0.0f32, 0.0f32, 0.0f32) }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn str_slice_bytes(s: str, start: u64, count: u64) -> str {
+    let raw = std.bytes.of_str(s)
+    if start >= raw.len() || count == 0u64 {
+        return ""
+    }
+    let end = if start + count > raw.len() { raw.len() } else { start + count }
+    std.text.from_utf8_lossy(raw[start..end])
+}
+
+priv fn find_substr_index(haystack: str, needle: str) -> i32 {
+    let h = std.bytes.of_str(haystack)
+    let n = std.bytes.of_str(needle)
+    if n.is_empty() {
+        return 0i32
+    }
+    if n.len() > h.len() {
+        return -1i32
+    }
+    let lim = h.len() - n.len() + 1u64
+    for i in 0u64..lim {
+        let matched = for j in 0u64..n.len() {
+            if h[i + j] != n[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+priv fn int_to_hex(n: i32) -> str {
+    let hex = b"0123456789abcdef"
+    let u = n.to_u32()
+    let out = std.bytes.Bytes.with_capacity(10u64)
+    out.push_bytes(b"0x")
+    for k in 0u32..8u32 {
+        let shift = (7u32 - k) * 4u32
+        let nib = ((u >> shift) & 0xFu32).to_u64()
+        out.push_byte(hex[nib])
+    }
+    out.to_str() ?? "0x00000000"
+}
+
+priv fn roll_dice(mut session: SessionState, sides: i32, count: i32) -> i32 {
+    let n = if count < 1i32 { 1i32 } else if count > 100i32 { 100i32 } else { count }
+    let sum: i32 = 0i32
+    for _i in 0i32..n {
+        sum = sum + session.next_rand(sides) + 1i32
+    }
+    sum
+}
+
+priv fn dist_3d(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+priv fn dist_2d(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = ax - bx
+    let dy = ay - by
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// Map KotOR NWScript `ANIMATION_*` integer IDs to Odyssey MDL clip names.
+priv fn nwscript_anim_name(anim_id: i32) -> (str, bool) {
+    match anim_id {
+        0i32 | 1i32 | 2i32 | 3i32 => ("pause1", true)
+        5i32 => ("pause2", true)
+        6i32 => ("talk", true)
+        7i32 => ("listen", true)
+        8i32 => ("meditate", true)
+        9i32 => ("worship", true)
+        11i32 => ("sit", true)
+        12i32 => ("sleep", true)
+        14i32 => ("dead", true)
+        15i32 => ("dead1", true)
+        16i32 => ("choke", true)
+        17i32 => ("flirt", true)
+        20i32 => ("tlknorm", true)
+        21i32 => ("tlkplead", true)
+        22i32 => ("tlkforce", true)
+        23i32 => ("tlklaugh", true)
+        24i32 => ("tlksad", true)
+        100i32 => ("headturnl", false)
+        101i32 => ("headturnr", false)
+        102i32 => ("scratchhead", false)
+        103i32 => ("taunt", false)
+        104i32 => ("greeting", false)
+        105i32 => ("salute", false)
+        106i32 => ("bow", false)
+        107i32 => ("victory", false)
+        108i32 => ("inject", false)
+        109i32 => ("usecomp", false)
+        110i32 => ("usecomp", false)
+        200i32 => ("closed", false)
+        201i32 => ("open", false)
+        202i32 => ("activated", true)
+        203i32 => ("deactivated", false)
+        _ => ("pause1", false)
+    }
+}
+
+priv fn nwscript_kind_mask(obj_type: i32) -> u32 {
+    if obj_type <= 0i32 || obj_type == 32767i32 {
+        return 0xFFFFu32
+    }
+    obj_type.to_u32()
+}
+
+/// Dispatch math, RNG, vector, string, TLK, and logging actions.
+priv fn dispatch_math_str(
+    name: str,
+    args: [ScriptValue],
+    world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+    ctx: ScriptContext,
+) -> Option<Option<ScriptValue>> needs { KlLog } {
+    let deg2rad = 0.017453292519943295
+    let rad2deg = 57.29577951308232
+    match name {
+        "Random" => .Some(.Some(.Int(session.next_rand(arg_int(args, 0u64, 1i32)))))
+        "d2" => .Some(.Some(.Int(roll_dice(mut session, 2i32, arg_int(args, 0u64, 1i32)))))
+        "d3" => .Some(.Some(.Int(roll_dice(mut session, 3i32, arg_int(args, 0u64, 1i32)))))
+        "d4" => .Some(.Some(.Int(roll_dice(mut session, 4i32, arg_int(args, 0u64, 1i32)))))
+        "d6" => .Some(.Some(.Int(roll_dice(mut session, 6i32, arg_int(args, 0u64, 1i32)))))
+        "d8" => .Some(.Some(.Int(roll_dice(mut session, 8i32, arg_int(args, 0u64, 1i32)))))
+        "d10" => .Some(.Some(.Int(roll_dice(mut session, 10i32, arg_int(args, 0u64, 1i32)))))
+        "d12" => .Some(.Some(.Int(roll_dice(mut session, 12i32, arg_int(args, 0u64, 1i32)))))
+        "d20" => .Some(.Some(.Int(roll_dice(mut session, 20i32, arg_int(args, 0u64, 1i32)))))
+        "d100" => .Some(.Some(.Int(roll_dice(mut session, 100i32, arg_int(args, 0u64, 1i32)))))
+        "IntToFloat" => .Some(.Some(.Float(arg_int(args, 0u64, 0i32).to_f32())))
+        "FloatToInt" => .Some(.Some(.Int(arg_float(args, 0u64, 0.0f32).to_i32())))
+        "abs" => {
+            let v = arg_int(args, 0u64, 0i32)
+            .Some(.Some(.Int(if v < 0i32 { -v } else { v })))
+        }
+        "fabs" => {
+            let v = arg_float(args, 0u64, 0.0f32)
+            .Some(.Some(.Float(if v < 0.0f32 { -v } else { v })))
+        }
+        "cos" => .Some(.Some(.Float(std.f64.cos(arg_float(args, 0u64, 0.0f32).to_f64() * deg2rad).to_f32())))
+        "sin" => .Some(.Some(.Float(std.f64.sin(arg_float(args, 0u64, 0.0f32).to_f64() * deg2rad).to_f32())))
+        "tan" => .Some(.Some(.Float(std.f64.tan(arg_float(args, 0u64, 0.0f32).to_f64() * deg2rad).to_f32())))
+        "acos" => .Some(.Some(.Float((std.f64.acos(arg_float(args, 0u64, 0.0f32).to_f64()) * rad2deg).to_f32())))
+        "asin" => .Some(.Some(.Float((std.f64.asin(arg_float(args, 0u64, 0.0f32).to_f64()) * rad2deg).to_f32())))
+        "atan" => .Some(.Some(.Float((std.f64.atan(arg_float(args, 0u64, 0.0f32).to_f64()) * rad2deg).to_f32())))
+        "sqrt" => {
+            let v = arg_float(args, 0u64, 0.0f32)
+            .Some(.Some(.Float(if v > 0.0f32 { std.f32.sqrt(v) } else { 0.0f32 })))
+        }
+        "pow" => {
+            let a = arg_float(args, 0u64, 0.0f32).to_f64()
+            let b = arg_float(args, 1u64, 0.0f32).to_f64()
+            .Some(.Some(.Float(std.f64.pow(a, b).to_f32())))
+        }
+        "log" => {
+            let v = arg_float(args, 0u64, 1.0f32).to_f64()
+            .Some(.Some(.Float(if v > 0.0 { std.f64.ln(v).to_f32() } else { 0.0f32 })))
+        }
+        "Vector" => {
+            .Some(.Some(.Vector {
+                x: arg_float(args, 0u64, 0.0f32),
+                y: arg_float(args, 1u64, 0.0f32),
+                z: arg_float(args, 2u64, 0.0f32),
+            }))
+        }
+        "VectorMagnitude" => {
+            let (vx, vy, vz) = arg_vec(args, 0u64)
+            .Some(.Some(.Float(std.f32.sqrt(vx * vx + vy * vy + vz * vz))))
+        }
+        "VectorNormalize" => {
+            let (vx, vy, vz) = arg_vec(args, 0u64)
+            let len = std.f32.sqrt(vx * vx + vy * vy + vz * vz)
+            if len > 0.00001f32 {
+                .Some(.Some(.Vector { x: vx / len, y: vy / len, z: vz / len }))
+            } else {
+                .Some(.Some(.Vector { x: 0.0f32, y: 0.0f32, z: 0.0f32 }))
+            }
+        }
+        "GetDistanceBetween" => {
+            let a = arg_obj(args, 0u64, OBJECT_INVALID)
+            let b = arg_obj(args, 1u64, OBJECT_INVALID)
+            if !world.registry.is_valid(a) || !world.registry.is_valid(b) {
+                .Some(.Some(.Float(-1.0f32)))
+            } else {
+                let pa = world.get_object_pos(a)
+                let pb = world.get_object_pos(b)
+                .Some(.Some(.Float(dist_3d(pa.0, pa.1, pa.2, pb.0, pb.1, pb.2))))
+            }
+        }
+        "GetDistanceBetween2D" => {
+            let a = arg_obj(args, 0u64, OBJECT_INVALID)
+            let b = arg_obj(args, 1u64, OBJECT_INVALID)
+            if !world.registry.is_valid(a) || !world.registry.is_valid(b) {
+                .Some(.Some(.Float(-1.0f32)))
+            } else {
+                let pa = world.get_object_pos(a)
+                let pb = world.get_object_pos(b)
+                .Some(.Some(.Float(dist_2d(pa.0, pa.1, pb.0, pb.1))))
+            }
+        }
+        "GetDistanceToObject" => {
+            let b = arg_obj(args, 0u64, OBJECT_INVALID)
+            if !world.registry.is_valid(ctx.self_id) || !world.registry.is_valid(b) {
+                .Some(.Some(.Float(-1.0f32)))
+            } else {
+                let pa = world.get_object_pos(ctx.self_id)
+                let pb = world.get_object_pos(b)
+                .Some(.Some(.Float(dist_3d(pa.0, pa.1, pa.2, pb.0, pb.1, pb.2))))
+            }
+        }
+        "GetDistanceToObject2D" => {
+            let b = arg_obj(args, 0u64, OBJECT_INVALID)
+            if !world.registry.is_valid(ctx.self_id) || !world.registry.is_valid(b) {
+                .Some(.Some(.Float(-1.0f32)))
+            } else {
+                let pa = world.get_object_pos(ctx.self_id)
+                let pb = world.get_object_pos(b)
+                .Some(.Some(.Float(dist_2d(pa.0, pa.1, pb.0, pb.1))))
+            }
+        }
+        "GetDistanceBetweenLocations" => {
+            let la = arg_loc(args, 0u64)
+            let lb = arg_loc(args, 1u64)
+            .Some(.Some(.Float(dist_3d(la.x, la.y, la.z, lb.x, lb.y, lb.z))))
+        }
+        "GetDistanceBetweenLocations2D" => {
+            let la = arg_loc(args, 0u64)
+            let lb = arg_loc(args, 1u64)
+            .Some(.Some(.Float(dist_2d(la.x, la.y, lb.x, lb.y))))
+        }
+        "GetStringLength" => .Some(.Some(.Int(std.bytes.of_str(arg_str(args, 0u64)).len().to_i32())))
+        "GetStringUpperCase" => .Some(.Some(.Str(ascii_upper(arg_str(args, 0u64)))))
+        "GetStringLowerCase" => .Some(.Some(.Str(ascii_lower(arg_str(args, 0u64)))))
+        "GetStringLeft" => {
+            let s = arg_str(args, 0u64)
+            let cnt = arg_int(args, 1u64, 0i32)
+            .Some(.Some(.Str(if cnt > 0i32 { str_slice_bytes(s, 0u64, cnt.to_u64()) } else { "" })))
+        }
+        "GetStringRight" => {
+            let s = arg_str(args, 0u64)
+            let cnt = arg_int(args, 1u64, 0i32)
+            let slen = std.bytes.of_str(s).len()
+            if cnt <= 0i32 {
+                .Some(.Some(.Str("")))
+            } else {
+                let c = cnt.to_u64()
+                let st = if c >= slen { 0u64 } else { slen - c }
+                .Some(.Some(.Str(str_slice_bytes(s, st, c))))
+            }
+        }
+        "GetSubString" => {
+            let s = arg_str(args, 0u64)
+            let st = arg_int(args, 1u64, 0i32)
+            let cnt = arg_int(args, 2u64, 0i32)
+            if st < 0i32 || cnt <= 0i32 {
+                .Some(.Some(.Str("")))
+            } else {
+                .Some(.Some(.Str(str_slice_bytes(s, st.to_u64(), cnt.to_u64()))))
+            }
+        }
+        "FindSubString" => .Some(.Some(.Int(find_substr_index(arg_str(args, 0u64), arg_str(args, 1u64)))))
+        "InsertString" => {
+            let dst = arg_str(args, 0u64)
+            let ins = arg_str(args, 1u64)
+            let pos_i = arg_int(args, 2u64, 0i32)
+            let dlen = std.bytes.of_str(dst).len()
+            let pos = if pos_i < 0i32 { 0u64 } else if pos_i.to_u64() > dlen { dlen } else { pos_i.to_u64() }
+            let left = str_slice_bytes(dst, 0u64, pos)
+            let right = str_slice_bytes(dst, pos, dlen - pos)
+            .Some(.Some(.Str("${left}${ins}${right}")))
+        }
+        "IntToString" => .Some(.Some(.Str("${arg_int(args, 0u64, 0i32)}")))
+        "FloatToString" => .Some(.Some(.Str("${arg_float(args, 0u64, 0.0f32)}")))
+        "IntToHexString" => .Some(.Some(.Str(int_to_hex(arg_int(args, 0u64, 0i32)))))
+        "ObjectToString" => .Some(.Some(.Str(int_to_hex(arg_obj(args, 0u64, OBJECT_INVALID).to_i32()))))
+        "StringToInt" => {
+            let s = arg_str(args, 0u64)
+            let parsed = try {
+                std.num.parse_i64(s)?.to_i32()
+            } catch {
+                std.Malformed { .. } => 0i32
+                std.Overflow { .. } => 0i32
+            }
+            .Some(.Some(.Int(parsed)))
+        }
+        "StringToFloat" => {
+            let s = arg_str(args, 0u64)
+            let parsed = try {
+                std.num.parse_f64(s)?.to_f32()
+            } catch {
+                std.Malformed { .. } => 0.0f32
+            }
+            .Some(.Some(.Float(parsed)))
+        }
+        "GetStringByStrRef" => {
+            let sref = arg_int(args, 0u64, -1i32)
+            let txt = if sref >= 0i32 && rt.tlk is .Some(tlk) {
+                tlk.get_text(sref.to_u32()) ?? ""
+            } else {
+                ""
+            }
+            .Some(.Some(.Str(txt)))
+        }
+        "PrintString" => {
+            let s = arg_str(args, 0u64)
+            rt.printed_lines.push(s.clone())
+            kl_log_info("script.action", "PrintString", [.Str { key: "script", val: ctx.script_name.clone() }, .Str { key: "text", val: s }])
+            .Some(.None)
+        }
+        "PrintInteger" => {
+            let v = arg_int(args, 0u64, 0i32)
+            rt.printed_lines.push("$v")
+            kl_log_info("script.action", "PrintInteger", [.Str { key: "script", val: ctx.script_name.clone() }, .Int { key: "val", val: v.to_i64() }])
+            .Some(.None)
+        }
+        "PrintFloat" => {
+            let v = arg_float(args, 0u64, 0.0f32)
+            rt.printed_lines.push("$v")
+            kl_log_info("script.action", "PrintFloat", [.Str { key: "script", val: ctx.script_name.clone() }, .Float { key: "val", val: v }])
+            .Some(.None)
+        }
+        "PrintObject" => {
+            let o = arg_obj(args, 0u64, OBJECT_INVALID)
+            rt.printed_lines.push(int_to_hex(o.to_i32()))
+            kl_log_info("script.action", "PrintObject", [.Str { key: "script", val: ctx.script_name.clone() }, .UInt { key: "obj", val: o.to_u64() }])
+            .Some(.None)
+        }
+        "PrintVector" => {
+            let (vx, vy, vz) = arg_vec(args, 0u64)
+            rt.printed_lines.push("($vx, $vy, $vz)")
+            .Some(.None)
+        }
+        "SendMessageToPC" => {
+            let s = arg_str(args, 1u64)
+            rt.printed_lines.push("[PC] $s")
+            kl_log_info("script.action", "SendMessageToPC", [.Str { key: "script", val: ctx.script_name.clone() }, .Str { key: "text", val: s }])
+            .Some(.None)
+        }
+        "AurPostString" => {
+            let s = arg_str(args, 0u64)
+            rt.printed_lines.push("[HUD] $s")
+            kl_log_debug("script.action", "AurPostString", [.Str { key: "script", val: ctx.script_name.clone() }, .Str { key: "text", val: s }])
+            .Some(.None)
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch global variables, per-object local variables, and KotOR 2 script parameters.
+priv fn dispatch_vars(
+    name: str,
+    args: [ScriptValue],
+    mut world: WorldState,
+    mut session: SessionState,
+    ctx: ScriptContext,
+) -> Option<Option<ScriptValue>> needs { KlLog } {
+    match name {
+        "GetGlobalBoolean" => {
+            let key = arg_str(args, 0u64)
+            let v = session.globals.get_bool(key)
+            .Some(.Some(.Int(if v { 1i32 } else { 0i32 })))
+        }
+        "SetGlobalBoolean" => {
+            let key = arg_str(args, 0u64)
+            let v = arg_int(args, 1u64, 0i32) != 0i32
+            session.globals.set_bool(key, v)
+            kl_log_debug("script.global", "SetGlobalBoolean", [.Str { key: "name", val: key }, .Bool { key: "val", val: v }])
+            .Some(.None)
+        }
+        "GetGlobalNumber" => {
+            let key = arg_str(args, 0u64)
+            .Some(.Some(.Int(session.globals.get_number(key))))
+        }
+        "SetGlobalNumber" => {
+            let key = arg_str(args, 0u64)
+            let v = arg_int(args, 1u64, 0i32)
+            session.globals.set_number(key, v)
+            kl_log_debug("script.global", "SetGlobalNumber", [.Str { key: "name", val: key }, .Int { key: "val", val: v.to_i64() }])
+            .Some(.None)
+        }
+        "IncrementGlobalNumber" => {
+            let key = arg_str(args, 0u64)
+            let delta = arg_int(args, 1u64, 1i32)
+            let next = session.globals.get_number(key) + delta
+            session.globals.set_number(key, next)
+            kl_log_debug("script.global", "IncrementGlobalNumber", [.Str { key: "name", val: key }, .Int { key: "val", val: next.to_i64() }])
+            .Some(.None)
+        }
+        "DecrementGlobalNumber" => {
+            let key = arg_str(args, 0u64)
+            let delta = arg_int(args, 1u64, 1i32)
+            let next = session.globals.get_number(key) - delta
+            session.globals.set_number(key, next)
+            kl_log_debug("script.global", "DecrementGlobalNumber", [.Str { key: "name", val: key }, .Int { key: "val", val: next.to_i64() }])
+            .Some(.None)
+        }
+        "GetGlobalString" => .Some(.Some(.Str(session.globals.get_string(arg_str(args, 0u64)))))
+        "SetGlobalString" => {
+            let key = arg_str(args, 0u64)
+            let val = arg_str(args, 1u64)
+            session.globals.set_string(key, val)
+            kl_log_debug("script.global", "SetGlobalString", [.Str { key: "name", val: key }, .Str { key: "val", val }])
+            .Some(.None)
+        }
+        "GetGlobalLocation" => .Some(.Some(.Location(session.globals.get_location(arg_str(args, 0u64)))))
+        "SetGlobalLocation" => {
+            let key = arg_str(args, 0u64)
+            let loc = arg_loc(args, 1u64)
+            session.globals.set_location(key, loc)
+            kl_log_debug("script.global", "SetGlobalLocation", [.Str { key: "name", val: key }, .Float { key: "x", val: loc.x }, .Float { key: "y", val: loc.y }])
+            .Some(.None)
+        }
+        "GetLocalBoolean" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let idx = arg_int(args, 1u64, 0i32)
+            let res = if world.registry.slot_of(oid) is .Some(slot) {
+                if world.registry.entries[slot].local_bools.get_view(idx) is .Some(b) {
+                    if b.to_owned() { 1i32 } else { 0i32 }
+                } else {
+                    0i32
+                }
+            } else {
+                0i32
+            }
+            .Some(.Some(.Int(res)))
+        }
+        "SetLocalBoolean" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let idx = arg_int(args, 1u64, 0i32)
+            let v = arg_int(args, 2u64, 0i32) != 0i32
+            if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].local_bools.insert(idx, v)
+            }
+            .Some(.None)
+        }
+        "GetLocalNumber" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let idx = arg_int(args, 1u64, 0i32)
+            let res = if world.registry.slot_of(oid) is .Some(slot) {
+                if world.registry.entries[slot].local_nums.get_view(idx) is .Some(n) {
+                    n.to_owned()
+                } else {
+                    0i32
+                }
+            } else {
+                0i32
+            }
+            .Some(.Some(.Int(res)))
+        }
+        "SetLocalNumber" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let idx = arg_int(args, 1u64, 0i32)
+            let v = arg_int(args, 2u64, 0i32)
+            if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].local_nums.insert(idx, v)
+            }
+            .Some(.None)
+        }
+        "GetScriptParameter" => {
+            let p = arg_int(args, 0u64, 1i32)
+            let v = if p >= 1i32 && p <= 5i32 { ctx.int_params[(p - 1i32).to_u64()] } else { 0i32 }
+            .Some(.Some(.Int(v)))
+        }
+        "GetScriptStringParameter" => .Some(.Some(.Str(ctx.str_param.clone())))
+        "GetRunScriptVar" => .Some(.Some(.Int(ctx.run_script_var)))
+        _ => .None
+    }
+}
+
+/// Dispatch object identity, spatial queries, iterators, and party roster actions.
+priv fn dispatch_objects_and_party(
+    name: str,
+    args: [ScriptValue],
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+    ctx: ScriptContext,
+) -> Option<Option<ScriptValue>> {
+    let rad2deg: f32 = 57.29578f32
+    match name {
+        "GetIsObjectValid" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            .Some(.Some(.Int(if world.registry.is_valid(oid) { 1i32 } else { 0i32 })))
+        }
+        "GetObjectType" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let ot = if world.registry.slot_of(oid) is .Some(slot) {
+                object_kind_nwscript_type(world.registry.entries[slot].kind)
+            } else {
+                -1i32
+            }
+            .Some(.Some(.Int(ot)))
+        }
+        "GetTag" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let t = if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].tag.clone()
+            } else {
+                ""
+            }
+            .Some(.Some(.Str(t)))
+        }
+        "GetName" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let n = if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].name.clone()
+            } else {
+                ""
+            }
+            .Some(.Some(.Str(n)))
+        }
+        "GetArea" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            .Some(.Some(.Object(if world.registry.is_valid(oid) { world.area_obj_id } else { OBJECT_INVALID })))
+        }
+        "GetModule" => .Some(.Some(.Object(world.module_obj_id)))
+        "GetModuleName" | "GetModuleFileName" => .Some(.Some(.Str(world.module_name.clone())))
+        "GetPosition" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let p = world.get_object_pos(oid)
+            .Some(.Some(.Vector { x: p.0, y: p.1, z: p.2 }))
+        }
+        "GetFacing" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let p = world.get_object_pos(oid)
+            .Some(.Some(.Float(p.3 * rad2deg)))
+        }
+        "GetLocation" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            if !world.registry.is_valid(oid) {
+                .Some(.Some(.Location(ScriptLocation.empty())))
+            } else {
+                let p = world.get_object_pos(oid)
+                .Some(.Some(.Location(ScriptLocation {
+                    area: world.area_obj_id,
+                    x: p.0,
+                    y: p.1,
+                    z: p.2,
+                    facing_deg: p.3 * rad2deg,
+                })))
+            }
+        }
+        "Location" => {
+            let area = arg_obj(args, 0u64, world.area_obj_id)
+            let (vx, vy, vz) = arg_vec(args, 1u64)
+            let facing_deg = arg_float(args, 2u64, 0.0f32)
+            .Some(.Some(.Location(ScriptLocation { area, x: vx, y: vy, z: vz, facing_deg })))
+        }
+        "GetPositionFromLocation" => {
+            let loc = arg_loc(args, 0u64)
+            .Some(.Some(.Vector { x: loc.x, y: loc.y, z: loc.z }))
+        }
+        "GetFacingFromLocation" => .Some(.Some(.Float(arg_loc(args, 0u64).facing_deg)))
+        "GetAreaFromLocation" => .Some(.Some(.Object(arg_loc(args, 0u64).area)))
+        "GetObjectByTag" => {
+            let tag = arg_str(args, 0u64)
+            let nth = arg_int(args, 1u64, 0i32)
+            let id = if nth >= 0i32 { world.registry.find_by_tag(tag, nth.to_u64()) } else { OBJECT_INVALID }
+            .Some(.Some(.Object(id)))
+        }
+        "GetWaypointByTag" => {
+            let tag = arg_str(args, 0u64)
+            .Some(.Some(.Object(world.registry.find_waypoint_by_tag(tag))))
+        }
+        "GetNearestObject" => {
+            let otype = arg_int(args, 0u64, 32767i32)
+            let target = arg_obj(args, 1u64, ctx.self_id)
+            let nth = arg_int(args, 2u64, 1i32)
+            let n0 = if nth > 0i32 { (nth - 1i32).to_u64() } else { 0u64 }
+            .Some(.Some(.Object(world.registry.find_nearest(target, nwscript_kind_mask(otype), "", n0))))
+        }
+        "GetNearestObjectByTag" => {
+            let tag = arg_str(args, 0u64)
+            let target = arg_obj(args, 1u64, ctx.self_id)
+            let nth = arg_int(args, 2u64, 1i32)
+            let n0 = if nth > 0i32 { (nth - 1i32).to_u64() } else { 0u64 }
+            .Some(.Some(.Object(world.registry.find_nearest(target, 0xFFFFu32, tag, n0))))
+        }
+        "GetNearestCreature" => {
+            let target = arg_obj(args, 2u64, ctx.self_id)
+            let nth = arg_int(args, 3u64, 1i32)
+            let n0 = if nth > 0i32 { (nth - 1i32).to_u64() } else { 0u64 }
+            .Some(.Some(.Object(world.registry.find_nearest(target, 1u32, "", n0))))
+        }
+        "GetFirstObjectInArea" => {
+            rt.iter_area_ids = world.registry.collect_in_area()
+            rt.iter_area_pos = 0u64
+            let id = if !rt.iter_area_ids.is_empty() {
+                rt.iter_area_pos = 1u64
+                rt.iter_area_ids[0]
+            } else {
+                OBJECT_INVALID
+            }
+            .Some(.Some(.Object(id)))
+        }
+        "GetNextObjectInArea" => {
+            let id = if rt.iter_area_pos < rt.iter_area_ids.len() {
+                let res = rt.iter_area_ids[rt.iter_area_pos]
+                rt.iter_area_pos = rt.iter_area_pos + 1u64
+                res
+            } else {
+                OBJECT_INVALID
+            }
+            .Some(.Some(.Object(id)))
+        }
+        "GetFirstObjectInShape" => {
+            let radius = arg_float(args, 1u64, 5.0f32)
+            let loc = arg_loc(args, 2u64)
+            let mask = nwscript_kind_mask(arg_int(args, 4u64, 32767i32))
+            rt.iter_shape_ids = world.registry.collect_in_sphere(loc.x, loc.y, loc.z, radius, mask)
+            rt.iter_shape_pos = 0u64
+            let id = if !rt.iter_shape_ids.is_empty() {
+                rt.iter_shape_pos = 1u64
+                rt.iter_shape_ids[0]
+            } else {
+                OBJECT_INVALID
+            }
+            .Some(.Some(.Object(id)))
+        }
+        "GetNextObjectInShape" => {
+            let id = if rt.iter_shape_pos < rt.iter_shape_ids.len() {
+                let res = rt.iter_shape_ids[rt.iter_shape_pos]
+                rt.iter_shape_pos = rt.iter_shape_pos + 1u64
+                res
+            } else {
+                OBJECT_INVALID
+            }
+            .Some(.Some(.Object(id)))
+        }
+        "GetEnteringObject" => .Some(.Some(.Object(ctx.entering_obj)))
+        "GetExitingObject" => .Some(.Some(.Object(ctx.exiting_obj)))
+        "GetClickingObject" | "GetLastUsedBy" => .Some(.Some(.Object(ctx.last_used_by)))
+        "GetLastOpenedBy" => .Some(.Some(.Object(ctx.last_opened_by)))
+        "GetLastClosedBy" => .Some(.Some(.Object(ctx.last_closed_by)))
+        "GetLastUnlocked" => .Some(.Some(.Object(ctx.last_used_by)))
+        "GetTransitionTarget" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let target_tag = world.get_transition_target_tag(oid)
+            let dst = if target_tag != "" { world.registry.find_by_tag(target_tag, 0u64) } else { OBJECT_INVALID }
+            .Some(.Some(.Object(dst)))
+        }
+        "GetFirstPC" => .Some(.Some(.Object(world.player_obj_id)))
+        "GetIsPC" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            .Some(.Some(.Int(if oid == world.player_obj_id && oid != OBJECT_INVALID { 1i32 } else { 0i32 })))
+        }
+        "GetPartyMemberByIndex" => {
+            let idx = arg_int(args, 0u64, 0i32)
+            .Some(.Some(.Object(world.party_member_by_index(idx))))
+        }
+        "GetPartyMemberCount" => .Some(.Some(.Int(world.party_member_count())))
+        "IsObjectPartyMember" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            .Some(.Some(.Int(if world.is_party_member(oid) { 1i32 } else { 0i32 })))
+        }
+        "GetPartyLeader" => .Some(.Some(.Object(world.player_obj_id)))
+        "SetPartyLeader" => {
+            session.party_leader_npc = arg_int(args, 0u64, -1i32)
+            .Some(.Some(.Int(1i32)))
+        }
+        "AddAvailableNPCByTemplate" => {
+            let npc_id = arg_int(args, 0u64, 0i32)
+            let tpl = ascii_lower(arg_str(args, 1u64))
+            session.available_npcs.insert(npc_id, move tpl)
+            .Some(.Some(.Int(1i32)))
+        }
+        "AddAvailableNPCByObject" => {
+            let npc_id = arg_int(args, 0u64, 0i32)
+            let oid = arg_obj(args, 1u64, OBJECT_INVALID)
+            let tpl = if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].resref.clone()
+            } else {
+                ""
+            }
+            session.available_npcs.insert(npc_id, move tpl)
+            .Some(.Some(.Int(1i32)))
+        }
+        "IsAvailableCreature" => {
+            let npc_id = arg_int(args, 0u64, 0i32)
+            .Some(.Some(.Int(if session.available_npcs.get_view(npc_id).is_some() { 1i32 } else { 0i32 })))
+        }
+        "AddPartyMember" => {
+            let npc_id = arg_int(args, 0u64, 0i32)
+            let found = false
+            for m in session.party_members {
+                if m == npc_id { found = true }
+            }
+            if !found {
+                session.party_members.push(npc_id)
+            }
+            .Some(.Some(.Int(1i32)))
+        }
+        "RemovePartyMember" => {
+            let npc_id = arg_int(args, 0u64, 0i32)
+            let next = Vec.new<i32>()
+            for m in session.party_members {
+                if m != npc_id { next.push(m) }
+            }
+            session.party_members = move next
+            .Some(.Some(.Int(1i32)))
+        }
+        "IsNPCPartyMember" => {
+            let npc_id = arg_int(args, 0u64, 0i32)
+            let found = false
+            for m in session.party_members {
+                if m == npc_id { found = true }
+            }
+            .Some(.Some(.Int(if found { 1i32 } else { 0i32 })))
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch world mutation, doors, placeables, inventory, movement, and animation actions.
+priv fn dispatch_world_and_movement(
+    name: str,
+    args: [ScriptValue],
+    mut world: WorldState,
+    session: SessionState,
+    mut rt: ScriptRuntime,
+    ctx: ScriptContext,
+) -> Option<Option<ScriptValue>> needs { AudioHostSys, KlLog } {
+    let deg2rad: f32 = 0.017453292f32
+    match name {
+        "GetLocked" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let v = if world.registry.slot_of(oid) is .Some(slot) { world.registry.entries[slot].locked } else { false }
+            .Some(.Some(.Int(if v { 1i32 } else { 0i32 })))
+        }
+        "SetLocked" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let v = arg_int(args, 1u64, 0i32) != 0i32
+            world.set_object_locked(oid, v)
+            kl_log_debug("script.action", "SetLocked", [.UInt { key: "obj", val: oid.to_u64() }, .Bool { key: "locked", val: v }])
+            .Some(.None)
+        }
+        "GetLockKeyRequired" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let v = if world.registry.slot_of(oid) is .Some(slot) { world.registry.entries[slot].key_required } else { false }
+            .Some(.Some(.Int(if v { 1i32 } else { 0i32 })))
+        }
+        "SetLockKeyRequired" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let v = arg_int(args, 1u64, 0i32) != 0i32
+            if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].key_required = v
+            }
+            .Some(.None)
+        }
+        "GetLockKeyTag" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let v = if world.registry.slot_of(oid) is .Some(slot) {
+                if world.registry.entries[slot].key_tag != "" { 1i32 } else { 0i32 }
+            } else {
+                0i32
+            }
+            .Some(.Some(.Int(v)))
+        }
+        "GetIsOpen" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            .Some(.Some(.Int(if world.get_object_is_open(oid) { 1i32 } else { 0i32 })))
+        }
+        "GetPlotFlag" => {
+            let oid = arg_obj(args, 0u64, ctx.self_id)
+            let v = if world.registry.slot_of(oid) is .Some(slot) { world.registry.entries[slot].plot } else { false }
+            .Some(.Some(.Int(if v { 1i32 } else { 0i32 })))
+        }
+        "SetPlotFlag" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let v = arg_int(args, 1u64, 0i32) != 0i32
+            if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].plot = v
+            }
+            .Some(.None)
+        }
+        "GetMinOneHP" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let v = if world.registry.slot_of(oid) is .Some(slot) { world.registry.entries[slot].min_1_hp } else { false }
+            .Some(.Some(.Int(if v { 1i32 } else { 0i32 })))
+        }
+        "SetMinOneHP" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let v = arg_int(args, 1u64, 0i32) != 0i32
+            if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].min_1_hp = v
+            }
+            .Some(.None)
+        }
+        "CreateObject" => {
+            let otype = arg_int(args, 0u64, 1i32)
+            let tpl = ascii_lower(arg_str(args, 1u64))
+            let loc = arg_loc(args, 2u64)
+            let kind = nwscript_type_to_kind(otype)
+            let new_id = world.registry.alloc_simple_object(
+                kind,
+                tpl,
+                tpl,
+                loc.x,
+                loc.y,
+                loc.z,
+                loc.facing_deg * deg2rad,
+            )
+            kl_log_debug("script.action", "CreateObject", [.Str { key: "template", val: tpl }, .UInt { key: "obj_id", val: new_id.to_u64() }])
+            .Some(.Some(.Object(new_id)))
+        }
+        "DestroyObject" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let delay = arg_float(args, 1u64, 0.0f32)
+            if world.registry.is_valid(oid) {
+                rt.pending_destroys.push(PendingDestroy {
+                    due_time: session.game_time_sec + (if delay > 0.0f32 { delay } else { 0.0f32 }),
+                    object_id: oid,
+                })
+            }
+            .Some(.None)
+        }
+        "CreateItemOnObject" => {
+            let tpl = ascii_lower(arg_str(args, 0u64))
+            let owner = arg_obj(args, 1u64, ctx.self_id)
+            let stack = arg_int(args, 2u64, 1i32)
+            if world.registry.slot_of(owner) is .Some(oslot) {
+                let item_id = world.registry.alloc_item(tpl.clone(), tpl, if stack > 0i32 { stack } else { 1i32 })
+                world.registry.entries[oslot].inventory.push(item_id)
+                .Some(.Some(.Object(item_id)))
+            } else {
+                .Some(.Some(.Object(OBJECT_INVALID)))
+            }
+        }
+        "GetItemPossessedBy" => {
+            let owner = arg_obj(args, 0u64, OBJECT_INVALID)
+            let tag_low = ascii_lower(arg_str(args, 1u64))
+            let found = OBJECT_INVALID
+            if world.registry.slot_of(owner) is .Some(oslot) {
+                for iid in world.registry.entries[oslot].inventory {
+                    if world.registry.slot_of(iid) is .Some(islot) {
+                        if world.registry.entries[islot].tag_lower == tag_low || world.registry.entries[islot].resref == tag_low {
+                            found = iid
+                            break
+                        }
+                    }
+                }
+            }
+            .Some(.Some(.Object(found)))
+        }
+        "GetFirstItemInInventory" => {
+            let owner = arg_obj(args, 0u64, ctx.self_id)
+            rt.iter_inv_owner = owner
+            rt.iter_inv_pos = 0u64
+            let res = if world.registry.slot_of(owner) is .Some(oslot) {
+                if !world.registry.entries[oslot].inventory.is_empty() {
+                    rt.iter_inv_pos = 1u64
+                    world.registry.entries[oslot].inventory[0]
+                } else {
+                    OBJECT_INVALID
+                }
+            } else {
+                OBJECT_INVALID
+            }
+            .Some(.Some(.Object(res)))
+        }
+        "GetNextItemInInventory" => {
+            let owner = arg_obj(args, 0u64, rt.iter_inv_owner)
+            let res = if world.registry.slot_of(owner) is .Some(oslot) {
+                if rt.iter_inv_pos < world.registry.entries[oslot].inventory.len() {
+                    let id = world.registry.entries[oslot].inventory[rt.iter_inv_pos]
+                    rt.iter_inv_pos = rt.iter_inv_pos + 1u64
+                    id
+                } else {
+                    OBJECT_INVALID
+                }
+            } else {
+                OBJECT_INVALID
+            }
+            .Some(.Some(.Object(res)))
+        }
+        "GetItemStackSize" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let sz = if world.registry.slot_of(oid) is .Some(slot) { world.registry.entries[slot].stack_size } else { 0i32 }
+            .Some(.Some(.Int(sz)))
+        }
+        "SetItemStackSize" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let sz = arg_int(args, 1u64, 1i32)
+            if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].stack_size = sz
+            }
+            .Some(.None)
+        }
+        "JumpToLocation" => {
+            let loc = arg_loc(args, 0u64)
+            world.set_object_pos(ctx.self_id, loc.x, loc.y, loc.z, loc.facing_deg * deg2rad)
+            .Some(.None)
+        }
+        "JumpToObject" => {
+            let dst = arg_obj(args, 0u64, OBJECT_INVALID)
+            if world.registry.is_valid(dst) {
+                let p = world.get_object_pos(dst)
+                world.set_object_pos(ctx.self_id, p.0, p.1, p.2, p.3)
+            }
+            .Some(.None)
+        }
+        "ActionJumpToLocation" => {
+            let loc = arg_loc(args, 0u64)
+            world.queue_action(ctx.self_id, .JumpTo { x: loc.x, y: loc.y, z: loc.z, yaw: loc.facing_deg * deg2rad })
+            .Some(.None)
+        }
+        "ActionJumpToObject" => {
+            let dst = arg_obj(args, 0u64, OBJECT_INVALID)
+            if world.registry.is_valid(dst) {
+                let p = world.get_object_pos(dst)
+                world.queue_action(ctx.self_id, .JumpTo { x: p.0, y: p.1, z: p.2, yaw: p.3 })
+            }
+            .Some(.None)
+        }
+        "ActionMoveToLocation" | "ActionForceMoveToLocation" => {
+            let loc = arg_loc(args, 0u64)
+            let run = arg_int(args, 1u64, 0i32) != 0i32
+            world.queue_action(ctx.self_id, .MoveTo { x: loc.x, y: loc.y, z: loc.z, run, range: 0.45f32 })
+            .Some(.None)
+        }
+        "ActionMoveToObject" | "ActionForceMoveToObject" => {
+            let dst = arg_obj(args, 0u64, OBJECT_INVALID)
+            let run = arg_int(args, 1u64, 0i32) != 0i32
+            let range = arg_float(args, 2u64, 1.0f32)
+            if world.registry.is_valid(dst) {
+                let p = world.get_object_pos(dst)
+                world.queue_action(ctx.self_id, .MoveTo { x: p.0, y: p.1, z: p.2, run, range })
+            }
+            .Some(.None)
+        }
+        "ActionMoveAwayFromObject" => {
+            let dst = arg_obj(args, 0u64, OBJECT_INVALID)
+            let run = arg_int(args, 1u64, 0i32) != 0i32
+            let dist = arg_float(args, 2u64, 6.0f32)
+            if world.registry.is_valid(dst) && world.registry.is_valid(ctx.self_id) {
+                let me = world.get_object_pos(ctx.self_id)
+                let th = world.get_object_pos(dst)
+                let dx = me.0 - th.0
+                let dy = me.1 - th.1
+                let len = std.f32.sqrt(dx * dx + dy * dy)
+                let (ux, uy) = if len > 0.01f32 { (dx / len, dy / len) } else { (1.0f32, 0.0f32) }
+                world.queue_action(ctx.self_id, .MoveTo { x: me.0 + ux * dist, y: me.1 + uy * dist, z: me.2, run, range: 0.6f32 })
+            }
+            .Some(.None)
+        }
+        "ActionOpenDoor" => {
+            let did = arg_obj(args, 0u64, ctx.self_id)
+            world.queue_action(ctx.self_id, .OpenDoor { door_id: did })
+            .Some(.None)
+        }
+        "ActionCloseDoor" => {
+            let did = arg_obj(args, 0u64, ctx.self_id)
+            world.queue_action(ctx.self_id, .CloseDoor { door_id: did })
+            .Some(.None)
+        }
+        "ActionUnlockObject" => {
+            let oid = arg_obj(args, 0u64, ctx.self_id)
+            world.set_object_locked(oid, false)
+            .Some(.None)
+        }
+        "ActionLockObject" => {
+            let oid = arg_obj(args, 0u64, ctx.self_id)
+            world.set_object_locked(oid, true)
+            .Some(.None)
+        }
+        "SetFacing" => {
+            let deg = arg_float(args, 0u64, 0.0f32)
+            world.set_object_yaw(ctx.self_id, deg * deg2rad)
+            .Some(.None)
+        }
+        "SetFacingPoint" => {
+            let (tx, ty, _tz) = arg_vec(args, 0u64)
+            let me = world.get_object_pos(ctx.self_id)
+            let yaw = (std.f64.atan2((ty - me.1).to_f64(), (tx - me.0).to_f64()) - 1.57079632679).to_f32()
+            world.set_object_yaw(ctx.self_id, yaw)
+            .Some(.None)
+        }
+        "PlayAnimation" => {
+            let aid = arg_int(args, 0u64, 0i32)
+            let mapped = nwscript_anim_name(aid)
+            world.play_actor_anim_by_id(ctx.self_id, mapped.0, mapped.1)
+            .Some(.None)
+        }
+        "ActionPlayAnimation" => {
+            let aid = arg_int(args, 0u64, 0i32)
+            let speed = arg_float(args, 1u64, 1.0f32)
+            let dur = arg_float(args, 2u64, 0.0f32)
+            let mapped = nwscript_anim_name(aid)
+            world.queue_action(ctx.self_id, .PlayAnim {
+                anim: mapped.0,
+                speed: if speed > 0.05f32 { speed } else { 1.0f32 },
+                duration: if dur > 0.0f32 { dur } else { 0.8f32 },
+                elapsed: 0.0f32,
+                started: false,
+            })
+            .Some(.None)
+        }
+        "ActionWait" => {
+            let sec = arg_float(args, 0u64, 0.0f32)
+            world.queue_action(ctx.self_id, .Wait { remaining: if sec > 0.0f32 { sec } else { 0.0f32 } })
+            .Some(.None)
+        }
+        "ClearAllActions" => {
+            world.clear_actions(ctx.self_id)
+            .Some(.None)
+        }
+        "GetCurrentAction" => {
+            let oid = arg_obj(args, 0u64, ctx.self_id)
+            let act = if world.registry.slot_of(oid) is .Some(slot) {
+                world.registry.entries[slot].current_action_id
+            } else {
+                65535i32
+            }
+            .Some(.Some(.Int(act)))
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch execution scheduling, events, audio, movies, transitions, journal, influence, 2DA, and time.
+priv fn dispatch_exec_and_systems(
+    name: str,
+    args: [ScriptValue],
+    move closure: Option<SavedClosure>,
+    vfs: Vfs,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+    ctx: ScriptContext,
+) -> Option<Option<ScriptValue>> needs { std.sys.Fs, AudioHostSys, KlLog } {
+    match name {
+        "ExecuteScript" => {
+            let sname = ascii_lower(arg_str(args, 0u64))
+            let target = arg_obj(args, 1u64, ctx.self_id)
+            let rvar = arg_int(args, 2u64, -1i32)
+            let sub = ScriptContext.for_object(sname, target)
+            sub.caller_id = ctx.self_id
+            sub.run_script_var = rvar
+            sub.trace = ctx.trace
+            sub.max_instructions = ctx.max_instructions
+            sub.call_depth = ctx.call_depth + 1u32
+            let _o = rt.run_script(vfs, mut world, mut session, sname, sub)
+            .Some(.None)
+        }
+        "DelayCommand" => {
+            let delay = arg_float(args, 0u64, 0.0f32)
+            if closure is .Some(cl) {
+                rt.delayed_tasks.push(DelayedTask {
+                    due_time: session.game_time_sec + (if delay > 0.0f32 { delay } else { 0.0f32 }),
+                    owner_id: ctx.self_id,
+                    closure: move cl,
+                })
+            }
+            .Some(.None)
+        }
+        "AssignCommand" => {
+            let target = arg_obj(args, 0u64, ctx.self_id)
+            if closure is .Some(cl) {
+                rt.delayed_tasks.push(DelayedTask {
+                    due_time: session.game_time_sec,
+                    owner_id: target,
+                    closure: move cl,
+                })
+            }
+            .Some(.None)
+        }
+        "ActionDoCommand" => {
+            if closure is .Some(cl) {
+                world.queue_action(ctx.self_id, .DoCommand { closure: move cl })
+            }
+            .Some(.None)
+        }
+        "EventUserDefined" => {
+            let num = arg_int(args, 0u64, 0i32)
+            let h = rt.alloc_event(num)
+            .Some(.Some(.Event(h)))
+        }
+        "SignalEvent" => {
+            let target = arg_obj(args, 0u64, OBJECT_INVALID)
+            let ev_handle = if args.len() > 1u64 { sv_as_event(args[1]) } else { 0u32 }
+            let ev_num = rt.get_event_num(ev_handle)
+            if world.registry.is_valid(target) {
+                rt.pending_events.push(PendingEvent { target_id: target, event_num: ev_num })
+            }
+            .Some(.None)
+        }
+        "GetUserDefinedEventNumber" => .Some(.Some(.Int(ctx.user_event_num)))
+        "StartNewModule" => {
+            let mod_name = ascii_lower(arg_str(args, 0u64))
+            let wp = arg_str(args, 1u64)
+            let m1 = ascii_lower(arg_str(args, 2u64))
+            let m2 = ascii_lower(arg_str(args, 3u64))
+            if mod_name != "" {
+                kl_log_info(
+                    "script.action",
+                    "StartNewModule queued",
+                    [.Str { key: "module", val: mod_name.clone() }, .Str { key: "waypoint", val: wp.clone() }],
+                )
+                rt.pending_transition = .Some(PendingTransition {
+                    module_name: mod_name,
+                    waypoint: wp,
+                    movie1: m1,
+                    movie2: m2,
+                })
+            }
+            .Some(.None)
+        }
+        "QueueMovie" | "PlayMovie" => {
+            let mname = ascii_lower(arg_str(args, 0u64))
+            if mname != "" {
+                kl_log_info("script.action", "queued Bink movie", [.Str { key: "movie", val: mname.clone() }])
+                rt.pending_movies.push(move mname)
+            }
+            .Some(.None)
+        }
+        "PlayMovieQueue" => .Some(.None)
+        "ActionStartConversation" | "BeginConversation" => {
+            let target = arg_obj(args, 0u64, OBJECT_INVALID)
+            let dlg = ascii_lower(arg_str(args, 1u64))
+            kl_log_info(
+                "script.dialogue_stub",
+                "dialogue requested (deferred to Milestone 4 .dlg UI)",
+                [
+                    .Str { key: "script", val: ctx.script_name.clone() },
+                    .UInt { key: "speaker", val: ctx.self_id.to_u64() },
+                    .UInt { key: "target", val: target.to_u64() },
+                    .Str { key: "dlg", val: dlg.clone() },
+                ],
+            )
+            world.queue_action(ctx.self_id, .StartConversation { target_id: target, dlg_resref: dlg })
+            .Some(.None)
+        }
+        "IsInConversation" => .Some(.Some(.Int(0i32)))
+        "PlaySound" => {
+            let sname = ascii_lower(arg_str(args, 0u64))
+            if sname != "" {
+                let tmp_cache = Map.new<str, u32>()
+                let bid: u32 = try {
+                    load_or_cache_audio(vfs, sname, false, mut tmp_cache)?
+                } catch {
+                    std.sys.IoError { .. } => 0u32
+                }
+                if bid != 0u32 {
+                    let _s = AudioHostSys.play_2d(bid, 0.75f32, 0u32)
+                }
+            }
+            .Some(.None)
+        }
+        "SoundObjectPlay" => {
+            world.set_sound_playing_by_id(arg_obj(args, 0u64, OBJECT_INVALID), true, .None)
+            .Some(.None)
+        }
+        "SoundObjectStop" => {
+            world.set_sound_playing_by_id(arg_obj(args, 0u64, OBJECT_INVALID), false, .None)
+            .Some(.None)
+        }
+        "SoundObjectSetVolume" => {
+            let oid = arg_obj(args, 0u64, OBJECT_INVALID)
+            let vol = arg_int(args, 1u64, 127i32)
+            let gain = (vol.to_f32() / 127.0f32) * 0.65f32
+            world.set_sound_playing_by_id(oid, true, .Some(gain))
+            .Some(.None)
+        }
+        "MusicBackgroundPlay" => {
+            world.set_music_playing(true)
+            .Some(.None)
+        }
+        "MusicBackgroundStop" => {
+            world.set_music_playing(false)
+            .Some(.None)
+        }
+        "AmbientSoundPlay" => {
+            world.set_ambient_playing(true)
+            .Some(.None)
+        }
+        "AmbientSoundStop" => {
+            world.set_ambient_playing(false)
+            .Some(.None)
+        }
+        "AddJournalQuestEntry" => {
+            let plot = arg_str(args, 0u64)
+            let st = arg_int(args, 1u64, 0i32)
+            session.set_journal(plot, st)
+            kl_log_info("script.action", "AddJournalQuestEntry", [.Str { key: "plot", val: plot }, .Int { key: "state", val: st.to_i64() }])
+            .Some(.None)
+        }
+        "RemoveJournalQuestEntry" => {
+            session.remove_journal(arg_str(args, 0u64))
+            .Some(.None)
+        }
+        "GetJournalEntry" => .Some(.Some(.Int(session.get_journal(arg_str(args, 0u64)))))
+        "GetInfluence" => .Some(.Some(.Int(session.get_influence(arg_int(args, 0u64, 0i32)))))
+        "ModifyInfluence" => {
+            let npc = arg_int(args, 0u64, 0i32)
+            let delta = arg_int(args, 1u64, 0i32)
+            session.modify_influence(npc, delta)
+            kl_log_info("script.action", "ModifyInfluence", [.Int { key: "npc", val: npc.to_i64() }, .Int { key: "delta", val: delta.to_i64() }])
+            .Some(.None)
+        }
+        "Get2DAString" => {
+            let tname = ascii_lower(arg_str(args, 0u64))
+            let col = ascii_lower(arg_str(args, 1u64))
+            let row = arg_int(args, 2u64, -1i32)
+            if tname == "" || col == "" || row < 0i32 {
+                return .Some(.Some(.Str("")))
+            }
+            if rt.twoda_cache.get_view(tname).is_none() {
+                let raw_opt: Option<Vec<u8>> = try {
+                    vfs.read_resource("${tname}.2da")?
+                } catch {
+                    std.sys.IoError { .. } => Option.None
+                }
+                if raw_opt is .Some(raw) {
+                    let parsed: Option<TwoDaTable> = try {
+                        Option.Some(parse_2da(raw)?)
+                    } catch {
+                        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+                    }
+                    if parsed is .Some(tbl) {
+                        rt.twoda_cache.insert(tname.clone(), move tbl)
+                    }
+                }
+            }
+            let cell = if rt.twoda_cache.get_view(tname) is .Some(tbl) {
+                tbl.cell(row.to_u64(), col) ?? ""
+            } else {
+                ""
+            }
+            .Some(.Some(.Str(cell)))
+        }
+        "GetTimeHour" => .Some(.Some(.Int(((session.game_time_sec.to_i64() / 3600i64) % 24i64).to_i32())))
+        "GetTimeMinute" => .Some(.Some(.Int(((session.game_time_sec.to_i64() / 60i64) % 60i64).to_i32())))
+        "GetTimeSecond" => .Some(.Some(.Int((session.game_time_sec.to_i64() % 60i64).to_i32())))
+        "GetTimeMillisecond" => {
+            let ms = ((session.game_time_sec.to_f64() * 1000.0).to_i64() % 1000i64).to_i32()
+            .Some(.Some(.Int(ms)))
+        }
+        _ => .None
+    }
+}
+
+/// Top-level NWScript engine action dispatcher. Unimplemented Phase 4-5 actions return `.None`
+/// (causing the VM to push a stack-safe typed default) and log a deduplicated `script.unimplemented` event.
+pub fn dispatch_action(
+    sig: ActionSignature,
+    args: [ScriptValue],
+    move closure: Option<SavedClosure>,
+    vfs: Vfs,
+    _profile: GameProfile,
+    mut world: WorldState,
+    mut session: SessionState,
+    mut rt: ScriptRuntime,
+    ctx: ScriptContext,
+) -> Option<ScriptValue> needs { std.sys.Fs, AudioHostSys, KlLog } {
+    if dispatch_math_str(sig.name, args, world, mut session, mut rt, ctx) is .Some(res) {
+        return res
+    }
+    if dispatch_vars(sig.name, args, mut world, mut session, ctx) is .Some(res) {
+        return res
+    }
+    if dispatch_objects_and_party(sig.name, args, mut world, mut session, mut rt, ctx) is .Some(res) {
+        return res
+    }
+    if dispatch_world_and_movement(sig.name, args, mut world, session, mut rt, ctx) is .Some(res) {
+        return res
+    }
+    if dispatch_exec_and_systems(sig.name, args, move closure, vfs, mut world, mut session, mut rt, ctx) is .Some(res) {
+        return res
+    }
+
+    // Stack-safe fallback for Phase 4-5 actions (combat, Force powers, effects, GUI, minigames).
+    rt.stats.unimplemented_hits = rt.stats.unimplemented_hits + 1u64
+    let dedup = "${ctx.script_name}:${sig.id}"
+    if rt.unimpl_logged.get_view(dedup).is_none() {
+        rt.unimpl_logged.insert(move dedup, true)
+        kl_log_debug(
+            "script.unimplemented",
+            "unimplemented engine action stubbed with typed default",
+            [
+                .Str { key: "script", val: ctx.script_name.clone() },
+                .UInt { key: "action_id", val: sig.id.to_u64() },
+                .Str { key: "action", val: sig.name.clone() },
+            ],
+        )
+    }
+    .None
+}

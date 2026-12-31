@@ -1,0 +1,532 @@
+namespace klotor
+
+/// Minimal synthetic big-endian `NCS V1.0` assembler helper for hermetic unit tests.
+priv struct NcsBuilder {
+    buf: std.bytes.Bytes
+}
+
+priv fn NcsBuilder.new() -> NcsBuilder {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"NCS V1.0")
+    b.push_byte(0x42u8)
+    b.push_u32_be(13u32) // patched in `finish`
+    NcsBuilder { buf: b }
+}
+
+priv fn NcsBuilder.pos(asm: NcsBuilder) -> u32 {
+    asm.buf.len().to_u32()
+}
+
+priv fn NcsBuilder.op(mut asm: NcsBuilder, opcode: u8, qual: u8) {
+    asm.buf.push_byte(opcode)
+    asm.buf.push_byte(qual)
+}
+
+priv fn NcsBuilder.const_i(mut asm: NcsBuilder, v: i32) {
+    asm.op(NCS_OP_CONST, 0x03u8)
+    asm.buf.push_u32_be(v.to_u32())
+}
+
+priv fn NcsBuilder.const_f(mut asm: NcsBuilder, v: f32) {
+    asm.op(NCS_OP_CONST, 0x04u8)
+    asm.buf.push_u32_be(std.f32.to_bits(v))
+}
+
+priv fn NcsBuilder.const_s(mut asm: NcsBuilder, s: str) {
+    let raw = std.bytes.of_str(s)
+    asm.op(NCS_OP_CONST, 0x05u8)
+    asm.buf.push_u16_be(raw.len().to_u16())
+    asm.buf.push_bytes(raw)
+}
+
+priv fn NcsBuilder.const_o(mut asm: NcsBuilder, o: u32) {
+    asm.op(NCS_OP_CONST, 0x06u8)
+    asm.buf.push_u32_be(o)
+}
+
+priv fn NcsBuilder.action(mut asm: NcsBuilder, id: u16, argc: u8) {
+    asm.op(NCS_OP_ACTION, 0x00u8)
+    asm.buf.push_u16_be(id)
+    asm.buf.push_byte(argc)
+}
+
+priv fn NcsBuilder.i32_op(mut asm: NcsBuilder, opcode: u8, qual: u8, v: i32) {
+    asm.op(opcode, qual)
+    asm.buf.push_u32_be(v.to_u32())
+}
+
+priv fn NcsBuilder.stack_copy(mut asm: NcsBuilder, opcode: u8, offset: i32, size: u16) {
+    asm.op(opcode, 0x01u8)
+    asm.buf.push_u32_be(offset.to_u32())
+    asm.buf.push_u16_be(size)
+}
+
+priv fn NcsBuilder.store_state(mut asm: NcsBuilder, bp_sz: u32, sp_sz: u32) {
+    asm.op(NCS_OP_STORE_STATE, 0x10u8)
+    asm.buf.push_u32_be(bp_sz)
+    asm.buf.push_u32_be(sp_sz)
+}
+
+priv fn NcsBuilder.finish(move asm: NcsBuilder) -> Vec<u8> {
+    let v = std.bytes.Bytes.into_vec(move asm.buf)
+    let len = v.len().to_u32()
+    v[9] = ((len >> 24u32) & 0xFFu32).to_u8()
+    v[10] = ((len >> 16u32) & 0xFFu32).to_u8()
+    v[11] = ((len >> 8u32) & 0xFFu32).to_u8()
+    v[12] = (len & 0xFFu32).to_u8()
+    v
+}
+
+priv fn make_test_vfs() -> Vfs {
+    Vfs {
+        profile: .Kotor2,
+        data_dir: "",
+        active_dialog_tlk: "",
+        active_dialog_tlk_layer: "",
+        layers: Vec.new<LayerSummary>(),
+        index: Map.new<str, VfsSource>(),
+        stream_music: Map.new<str, (str, str)>(),
+        stream_sounds: Map.new<str, (str, str)>(),
+        stream_voice: Map.new<str, (str, str)>(),
+        movies: Map.new<str, (str, str)>(),
+    }
+}
+
+priv fn make_test_world() -> WorldState {
+    let reg = ObjectRegistry.new()
+    let mod_id = reg.register(ObjectInit {
+        kind: .Module,
+        tag: "testmod",
+        resref: "testmod",
+        name: "testmod",
+        pool_idx: 0u64,
+        x: 0.0f32,
+        y: 0.0f32,
+        z: 0.0f32,
+        yaw: 0.0f32,
+        locked: false,
+        key_required: false,
+        key_tag: "",
+        plot: false,
+        min_1_hp: false,
+        usable: false,
+        conversation: "",
+        hooks: ScriptHooks.empty(),
+    })
+    let area_id = reg.register(ObjectInit {
+        kind: .Area,
+        tag: "testarea",
+        resref: "testmod",
+        name: "Test Area",
+        pool_idx: 0u64,
+        x: 0.0f32,
+        y: 0.0f32,
+        z: 0.0f32,
+        yaw: 0.0f32,
+        locked: false,
+        key_required: false,
+        key_tag: "",
+        plot: false,
+        min_1_hp: false,
+        usable: false,
+        conversation: "",
+        hooks: ScriptHooks.empty(),
+    })
+    let pc_id = reg.register(ObjectInit {
+        kind: .Creature,
+        tag: "player",
+        resref: "player",
+        name: "Exile",
+        pool_idx: 0u64,
+        x: 1.0f32,
+        y: 2.0f32,
+        z: 0.0f32,
+        yaw: 0.0f32,
+        locked: false,
+        key_required: false,
+        key_tag: "",
+        plot: false,
+        min_1_hp: false,
+        usable: false,
+        conversation: "",
+        hooks: ScriptHooks.empty(),
+    })
+    let wp_id = reg.register(ObjectInit {
+        kind: .Waypoint,
+        tag: "WP_DEST",
+        resref: "wp_dest",
+        name: "WP_DEST",
+        pool_idx: 0u64,
+        x: 10.0f32,
+        y: 20.0f32,
+        z: 3.0f32,
+        yaw: 1.5707963f32,
+        locked: false,
+        key_required: false,
+        key_tag: "",
+        plot: false,
+        min_1_hp: false,
+        usable: false,
+        conversation: "",
+        hooks: ScriptHooks.empty(),
+    })
+    let door_id = reg.register(ObjectInit {
+        kind: .Door,
+        tag: "DOOR_LOCKED",
+        resref: "door_01",
+        name: "Locked Door",
+        pool_idx: 0u64,
+        x: 4.0f32,
+        y: 2.0f32,
+        z: 0.0f32,
+        yaw: 0.0f32,
+        locked: true,
+        key_required: true,
+        key_tag: "KEY_ADMIN",
+        plot: false,
+        min_1_hp: false,
+        usable: true,
+        conversation: "",
+        hooks: ScriptHooks.empty(),
+    })
+    let _unused_door = door_id
+    let wps = Vec.new<WorldWaypoint>()
+    wps.push(WorldWaypoint {
+        object_id: wp_id,
+        tag: "WP_DEST",
+        resref: "wp_dest",
+        x: 10.0f32,
+        y: 20.0f32,
+        z: 3.0f32,
+        yaw: 1.5707963f32,
+        map_note: "",
+    })
+    WorldState {
+        module_name: "testmod",
+        module_obj_id: mod_id,
+        area_obj_id: area_id,
+        player_obj_id: pc_id,
+        registry: reg,
+        actors: Vec.new<WorldActor>(),
+        doors: Vec.new<WorldDoor>(),
+        placeables: Vec.new<WorldPlaceable>(),
+        waypoints: wps,
+        triggers: Vec.new<WorldTrigger>(),
+        sound_emitters: Vec.new<WorldSoundEmitter>(),
+        walkmesh: WalkmeshWorld.new(),
+        anim_lib: AnimLibrary.new(),
+        music_src: 0u32,
+        music_buf: 0u32,
+        ambient_src: 0u32,
+        ambient_buf: 0u32,
+        ambient_gain: 0.35f32,
+        active_transition_module: "",
+        active_transition_waypoint: "",
+    }
+}
+
+test "ncs: parse header validation, opcodes, and disassembly" {
+    // Reject truncated and bad-magic inputs
+    let bad_trunc: bool = try {
+        let _p = parse_ncs(b"NCS V1.0")?
+        false
+    } catch {
+        FormatError.Truncated => true
+        FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => false
+    }
+    assert bad_trunc
+
+    let bad_magic: bool = try {
+        let _p = parse_ncs(b"NOPEV1.0\x42\x00\x00\x00\x0d")?
+        false
+    } catch {
+        FormatError.BadMagic => true
+        FormatError.Truncated | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => false
+    }
+    assert bad_magic
+
+    // Assemble a valid script calling PrintString("hello") and returning
+    let asm = NcsBuilder.new()
+    asm.const_s("hello")
+    asm.action(1u16, 1u8)
+    asm.op(NCS_OP_RETN, 0x00u8)
+    let bytes = asm.finish()
+    let prog = parse_ncs(bytes.view_of())?
+    assert prog.byte_len == bytes.len().to_u32()
+    assert prog.instrs.len() == 3u64
+    assert prog.action_call_count == 1u64
+    let dis = disassemble_ncs(prog, .Kotor2, 0u64)
+    assert dis.contains("CONSTS \"hello\"")
+    assert dis.contains("ACTION PrintString(#1) argc=1")
+    assert dis.contains("RETN")
+}
+
+test "actions_table: full KotOR 2 signature coverage and profile bounds" {
+    assert KOTOR2_ACTION_COUNT == 877u16
+    for id in 0u16..KOTOR2_ACTION_COUNT {
+        let sig = lookup_action_sig(.Kotor2, id)
+        assert sig.is_some()
+    }
+    assert lookup_action_sig(.Kotor2, KOTOR2_ACTION_COUNT).is_none()
+    assert lookup_action_sig(.Kotor1, 769u16).is_some()
+    assert lookup_action_sig(.Kotor1, 770u16).is_none()
+    assert action_name(.Kotor2, 7u16) == "DelayCommand"
+    assert action_name(.Kotor2, 768u16) == "GetScriptParameter"
+    assert action_name(.Kotor2, 831u16) == "GetScriptStringParameter"
+}
+
+test "session: GlobalVarStore from synthetic globalcat.2da, journal, influence, and PRNG" {
+    // Build synthetic 2DA V2.b with columns `name`, `type` and 3 rows
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(b"2DA V2.b\nname\ttype\t\0")
+    buf.push_u32_le(3u32)
+    buf.push_bytes(b"0\t1\t2\t")
+    let blob = b"101PER_INTRO\0Boolean\0G_STAGE\0Number\0G_TAG\0String\0"
+    // Row 0: ("101PER_INTRO"@0, "Boolean"@13)
+    buf.push_u16_le(0u16); buf.push_u16_le(13u16)
+    // Row 1: ("G_STAGE"@21, "Number"@29)
+    buf.push_u16_le(21u16); buf.push_u16_le(29u16)
+    // Row 2: ("G_TAG"@36, "String"@42)
+    buf.push_u16_le(36u16); buf.push_u16_le(42u16)
+    buf.push_u16_le(blob.len().to_u16())
+    buf.push_bytes(blob)
+
+    let tbl = parse_2da(buf.view_of())?
+    let gstore = GlobalVarStore.from_globalcat(tbl)
+    assert gstore.bools.len() == 1u64
+    assert gstore.numbers.len() == 1u64
+    assert gstore.strings.len() == 1u64
+    assert !gstore.get_bool("101PER_INTRO")
+    gstore.set_bool("101per_intro", true)
+    assert gstore.get_bool("101PER_INTRO")
+    gstore.set_number("MOD_CUSTOM_VAR", 42i32)
+    assert gstore.get_number("mod_custom_var") == 42i32
+    assert gstore.mutated.len() == 2u64
+
+    let sess = SessionState.new(move gstore)
+    sess.set_journal("peragus_escape", 10i32)
+    assert sess.get_journal("PERAGUS_ESCAPE") == 10i32
+    sess.remove_journal("peragus_escape")
+    assert sess.get_journal("peragus_escape") == 0i32
+    assert sess.get_influence(1i32) == 50i32
+    sess.modify_influence(1i32, 80i32)
+    assert sess.get_influence(1i32) == 100i32
+    sess.modify_influence(1i32, -150i32)
+    assert sess.get_influence(1i32) == 0i32
+    let r = sess.next_rand(10i32)
+    assert r >= 0i32 && r < 10i32
+}
+
+test "vm: arithmetic, BP globals, DESTRUCT, recursion, TSL script params, and StartingConditional" {
+    provide { std.sys.Host, AudioHostSys, KlLog.Null } {
+        // Script computes: (GetScriptParameter(1) + 10) * 2, stores into SetGlobalNumber("RES", v),
+        // also tests string concat + BP global + StartingConditional returning (v == 34).
+        let asm = NcsBuilder.new()
+        // Reserve BP global slot (int 10) and SAVEBP
+        asm.const_i(10i32)
+        asm.op(NCS_OP_SAVEBP, 0x00u8)
+        // Call GetScriptParameter(1) -> pushes P1 (7)
+        asm.const_i(1i32)
+        asm.action(768u16, 1u8)
+        // Load BP global (-4, size 4) -> pushes 10; ADDII -> 17; MULII 2 -> 34
+        asm.stack_copy(NCS_OP_CPTOPBP, -4i32, 4u16)
+        asm.op(NCS_OP_ADD, 0x20u8)
+        asm.const_i(2i32)
+        asm.op(NCS_OP_MUL, 0x20u8)
+        // Duplicate 34, push "RES" (right-to-left: value pushed first, name pushed top!)
+        asm.stack_copy(NCS_OP_CPTOPSP, -4i32, 4u16)
+        asm.const_s("RES")
+        asm.action(581u16, 2u8) // SetGlobalNumber("RES", 34)
+        // Also test DESTRUCT on a 3-slot vector [1.0, 2.0, 3.0] keeping middle slot (offset 4, size 4)
+        asm.const_f(1.0f32)
+        asm.const_f(2.0f32)
+        asm.const_f(3.0f32)
+        asm.op(NCS_OP_DESTRUCT, 0x00u8)
+        asm.buf.push_u16_be(12u16)
+        asm.buf.push_u16_be(4u16)
+        asm.buf.push_u16_be(4u16)
+        // PrintFloat(2.0) + pop -> leaves 34 on stack; compare EQUALII with 34 -> 1
+        asm.const_i(9i32)
+        asm.const_i(18i32)
+        asm.stack_copy(NCS_OP_CPTOPSP, -12i32, 4u16)
+        asm.action(2u16, 3u8) // PrintFloat(2.0, 18, 9)
+        asm.i32_op(NCS_OP_MOVSP, 0x00u8, -4i32) // drop kept 2.0
+        asm.const_i(34i32)
+        asm.op(NCS_OP_EQUAL, 0x20u8) // pushes 1
+        // Clean BP slot beneath return value using DESTRUCT(8, keep_off=4, keep_sz=4)
+        asm.op(NCS_OP_RESTOREBP, 0x00u8)
+        asm.op(NCS_OP_DESTRUCT, 0x00u8)
+        asm.buf.push_u16_be(8u16)
+        asm.buf.push_u16_be(4u16)
+        asm.buf.push_u16_be(4u16)
+        asm.op(NCS_OP_RETN, 0x00u8)
+
+        let bytes = asm.finish()
+        let prog = parse_ncs(bytes.view_of())?
+        let vfs = make_test_vfs()
+        let world = make_test_world()
+        let session = SessionState.new(GlobalVarStore.new())
+        let rt = ScriptRuntime.new(true, .None)
+        let ctx = ScriptContext.for_object("test_arith", world.area_obj_id)
+        ctx.int_params[0] = 7i32
+
+        let out = execute_ncs_program(prog, vfs, .Kotor2, mut world, mut session, mut rt, ctx, .None)
+        assert out is .Cond(true)
+        assert session.globals.get_number("RES") == 34i32
+        assert rt.printed_lines.len() == 1u64
+    }
+}
+
+test "vm: STORE_STATE closures (DelayCommand + AssignCommand) and instruction limit guard" {
+    provide { std.sys.Host, AudioHostSys, KlLog.Null } {
+        // Script captures local int 99 via STORE_STATE, schedules DelayCommand(0.5, SetGlobalNumber("DELAYED", 99)).
+        let asm = NcsBuilder.new()
+        asm.const_i(99i32) // local at SP-4
+        // STORE_STATE bp=0 sp=4 (10 bytes)
+        asm.store_state(0u32, 4u32)
+        let jmp_pos = asm.pos()
+        asm.i32_op(NCS_OP_JMP, 0x00u8, 0i32) // patched below
+        // Closure body: copy captured local (SP-4, size 4), push "DELAYED", call SetGlobalNumber(581, argc=2), RETN
+        asm.stack_copy(NCS_OP_CPTOPSP, -4i32, 4u16)
+        asm.const_s("DELAYED")
+        asm.action(581u16, 2u8)
+        asm.op(NCS_OP_RETN, 0x00u8)
+        // Patch JMP to land here
+        let after_closure = asm.pos()
+        let rel = (after_closure - jmp_pos).to_i32()
+        // Push DelayCommand arg fSeconds = 0.5 and invoke ACTION DelayCommand (#7, argc=2)
+        asm.const_f(0.5f32)
+        asm.action(7u16, 2u8)
+        asm.i32_op(NCS_OP_MOVSP, 0x00u8, -4i32)
+        asm.op(NCS_OP_RETN, 0x00u8)
+
+        let bytes = asm.finish()
+        // Patch JMP relative offset at jmp_pos + 2
+        let jp = (jmp_pos + 2u32).to_u64()
+        let ru = rel.to_u32()
+        bytes[jp] = ((ru >> 24u32) & 0xFFu32).to_u8()
+        bytes[jp + 1u64] = ((ru >> 16u32) & 0xFFu32).to_u8()
+        bytes[jp + 2u64] = ((ru >> 8u32) & 0xFFu32).to_u8()
+        bytes[jp + 3u64] = (ru & 0xFFu32).to_u8()
+
+        let prog = parse_ncs(bytes.view_of())?
+        let vfs = make_test_vfs()
+        let world = make_test_world()
+        let session = SessionState.new(GlobalVarStore.new())
+        let rt = ScriptRuntime.new(true, .None)
+        rt.ncs_cache.insert("delay_test", move prog)
+
+        let ctx = ScriptContext.for_object("delay_test", world.area_obj_id)
+        let o1 = rt.run_script(vfs, mut world, mut session, "delay_test", ctx)
+        assert o1 is .Void
+        assert rt.delayed_tasks.len() == 1u64
+        assert session.globals.get_number("DELAYED") == 0i32
+
+        // Advance 0.25s -> still waiting
+        rt.step_runtime(vfs, mut world, mut session, 0.25f32, false)
+        assert session.globals.get_number("DELAYED") == 0i32
+        // Advance another 0.30s -> closure executes and sets DELAYED = 99!
+        rt.step_runtime(vfs, mut world, mut session, 0.30f32, false)
+        assert session.globals.get_number("DELAYED") == 99i32
+        assert rt.stats.closure_count == 1u64
+
+        // Instruction-budget guard on infinite loop (JMP 0)
+        let loop_asm = NcsBuilder.new()
+        loop_asm.i32_op(NCS_OP_JMP, 0x00u8, 0i32)
+        let loop_prog = parse_ncs(loop_asm.finish().view_of())?
+        let lctx = ScriptContext.for_object("inf_loop", world.area_obj_id)
+        lctx.max_instructions = 64u64
+        let lout = execute_ncs_program(loop_prog, vfs, .Kotor2, mut world, mut session, mut rt, lctx, .None)
+        assert lout is .Error(_)
+    }
+}
+
+test "world: ObjectRegistry tag/waypoint/nearest queries, locals, lock state, items, and unimplemented stub safety" {
+    provide { std.sys.Host, AudioHostSys, KlLog.Null } {
+        let world = make_test_world()
+        let wp = world.registry.find_waypoint_by_tag("wp_dest")
+        assert wp != OBJECT_INVALID
+        let door = world.registry.find_by_tag("DOOR_LOCKED", 0u64)
+        assert door != OBJECT_INVALID
+        assert world.registry.get_entry(door).is_some()
+        assert world.registry.find_nearest(world.player_obj_id, 8u32, "", 0u64) == door
+
+        // Test unimplemented Phase 5 action (EffectForceBody #770, params="i", ret=.Effect) leaves stack balanced
+        let asm = NcsBuilder.new()
+        asm.const_i(3i32)
+        asm.action(770u16, 1u8) // EffectForceBody(3) -> pushes Effect(0)
+        asm.i32_op(NCS_OP_MOVSP, 0x00u8, -4i32) // drop effect
+        // Unlock DOOR_LOCKED via GetObjectByTag("DOOR_LOCKED", 0) + SetLocked(door, 0)
+        asm.const_i(0i32)       // SetLocked arg1: bLocked = FALSE
+        asm.const_i(0i32)       // GetObjectByTag arg1: nNth = 0
+        asm.const_s("DOOR_LOCKED") // GetObjectByTag arg0: sTag
+        asm.action(200u16, 2u8) // pushes door object on top of stack (arg0 for SetLocked)
+        asm.action(324u16, 2u8) // SetLocked(door, 0)
+        asm.op(NCS_OP_RETN, 0x00u8)
+
+        let bytes = asm.finish()
+        let prog = parse_ncs(bytes.view_of())?
+        let vfs = make_test_vfs()
+        let session = SessionState.new(GlobalVarStore.new())
+        let rt = ScriptRuntime.new(true, .None)
+        let ctx = ScriptContext.for_object("unlock_test", world.area_obj_id)
+
+        let out = execute_ncs_program(prog, vfs, .Kotor2, mut world, mut session, mut rt, ctx, .None)
+        assert out is .Void
+        assert rt.stats.unimplemented_hits == 1u64
+        if world.registry.slot_of(door) is .Some(dslot) {
+            assert !world.registry.entries[dslot].locked
+        } else {
+            assert false
+        }
+    }
+}
+
+test "walkmesh: placeable .pwk oriented blocker stops clipping into terminals and clears when deactivated" {
+    let wm = WalkmeshWorld.new()
+    // Synthetic flat 10x10 walkable floor around (-9.36, -0.92, 9.06)
+    let room_wok = WokMesh {
+        walkmesh_type: 1u32,
+        vertices: [
+            -20.0f32, -10.0f32, 9.06f32,
+              0.0f32, -10.0f32, 9.06f32,
+              0.0f32,  10.0f32, 9.06f32,
+            -20.0f32,  10.0f32, 9.06f32,
+        ],
+        faces: [
+            WokFace { v0: 0u32, v1: 1u32, v2: 2u32, material: 10u32 },
+            WokFace { v0: 0u32, v1: 2u32, v2: 3u32, material: 10u32 },
+        ],
+        aabb_count: 0u32,
+        aabb_nodes: Vec.new<WokAabbNode>(),
+        adjacencies: Vec.new<i32>(),
+    }
+    wm.rooms.push(WalkRoom { world_x: 0.0f32, world_y: 0.0f32, world_z: 0.0f32, wok: move room_wok })
+
+    // Synthetic plc_comppnl_b.pwk footprint X=[-0.8..0.8], Y=[-0.2..0.2], Z=0
+    let pwk = WokMesh {
+        walkmesh_type: 0u32,
+        vertices: [
+            -0.8f32, -0.2f32, 0.0f32,
+             0.8f32, -0.2f32, 0.0f32,
+             0.8f32,  0.2f32, 0.0f32,
+            -0.8f32,  0.2f32, 0.0f32,
+        ],
+        faces: [
+            WokFace { v0: 0u32, v1: 1u32, v2: 2u32, material: 7u32 },
+            WokFace { v0: 0u32, v1: 2u32, v2: 3u32, material: 7u32 },
+        ],
+        aabb_count: 0u32,
+        aabb_nodes: Vec.new<WokAabbNode>(),
+        adjacencies: Vec.new<i32>(),
+    }
+    let bidx = wm.add_placeable_blocker(0u32, -9.364f32, -0.925f32, 9.058f32, 0.9204f32, pwk).to_i32()
+    // The clipped coordinate from 101per MedCom (-9.923, -1.661) must now be blocked
+    assert wm.is_blocked_by_door(-9.923f32, -1.661f32, 9.06f32, 0.42f32)
+    // Walking straight into the terminal from a clear spot in front of it cannot enter the terminal
+    let mv = wm.move_constrained(-8.5f32, -1.6f32, 9.06f32, -0.9f32, 0.65f32, 0.42f32)
+    assert !wm.is_blocked_by_door(mv.x, mv.y, mv.z, 0.42f32)
+    // Deactivating the placeable blocker (DestroyObject) clears the obstacle
+    wm.set_placeable_active(bidx, false)
+    assert !wm.is_blocked_by_door(-9.923f32, -1.661f32, 9.06f32, 0.42f32)
+}

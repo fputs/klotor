@@ -1,4 +1,4 @@
-# Structured Data & Layout Parsers (`src/formats/gff.blood`, `tlk.blood`, `twoda.blood`, `lyt_vis.blood`)
+# Structured Data, Layout & Bytecode Parsers (`src/formats/gff.blood`, `tlk.blood`, `twoda.blood`, `lyt_vis.blood`, `ncs.blood`)
 
 ## GFF V3.2 (`src/formats/gff.blood`)
 
@@ -30,3 +30,10 @@ Parses binary 2D array tables (`placeables.2da`, `genericdoors.2da`, etc.).
 
 - `parse_lyt`: Line-oriented ASCII parser reading `roomcount` entries (`LytRoom { model, x, y, z }`) and `doorhookcount` entries (`LytDoorHook { room, door_name, x, y, z, qx, qy, qz, qw }`), normalizing model/door names to lowercase.
 - `parse_vis`: Line-oriented ASCII parser building `VisGraph { entries: Vec<VisEntry> }` mapping each room name to the list of rooms visible from it.
+
+## Compiled NWScript `NCS V1.0` (`src/formats/ncs.blood`)
+
+Pure big-endian bytecode decoder and disassembler for compiled Odyssey `.ncs` scripts (zero I/O or FFI).
+
+- **`parse_ncs`**: Validates the 13-byte header (`"NCS V1.0"`, size marker `0x42`, big-endian `u32` bytecode size), decodes all 47 opcodes (`0x01`–`0x2D`) into `NcsInstr` with typed `NcsOperand` payloads (`Int`, `Float`, `Str`, `Obj`, `StackCopy`, `Action`, `StructSize`, `Destruct`, `StoreState`), and builds an O(1) `offset_to_idx: Map<u32, u64>` table for jump resolution.
+- **`format_ncs_instr` / `disassemble_ncs`**: Formats offset-annotated mnemonics with resolved jump targets and `GameProfile`-specific engine action names (`action_name`).

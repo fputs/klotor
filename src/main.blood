@@ -3,7 +3,7 @@ namespace klotor
 @derive(cli.Command)
 @cli.Command(
     name: "klotor",
-    version: "0.2.0",
+    version: "0.3.0",
     about: "KlotOR — clean-room Odyssey Engine reimplementation for KotOR 2 in Blood",
 )
 pub enum Cli {
@@ -70,6 +70,10 @@ pub enum Cli {
         /// Disable spawning party companions behind the player character
         @cli.Command(long: "no-party")
         no_party: bool
+
+        /// Disable live NWScript execution in the module viewer
+        @cli.Command(long: "no-scripts")
+        no_scripts: bool
 
         /// Optional appearance.2da row ID override for the Player Character
         @cli.Command(long: "pc", default: "")
@@ -141,6 +145,57 @@ pub enum Cli {
         @cli.Command(short: "m", long: "mod", default: "")
         mod_dir: str
     }
+
+    /// Execute a compiled NWScript (.ncs) headlessly against a module's globalcat.2da & ObjectRegistry
+    RunScript {
+        /// Script resref or filename (e.g. a_106perjump or a_106perjump.ncs)
+        @cli.Command(positional: true)
+        script: str
+
+        /// Active module context (default: 101per)
+        @cli.Command(long: "module", default: "101per")
+        module_name: str
+
+        /// Optional object tag to bind as OBJECT_SELF (defaults to module area)
+        @cli.Command(long: "target", default: "")
+        target_tag: str
+
+        /// Optional KotOR 2 integer script parameter P1 (`GetScriptParameter(1)`)
+        @cli.Command(long: "param", default: "0")
+        param1: str
+
+        /// Optional KotOR 2 string script parameter S1 (`GetScriptStringParameter()`)
+        @cli.Command(long: "str-param", default: "")
+        str_param: str
+
+        /// Print per-instruction NWScript VM execution trace
+        @cli.Command(long: "trace")
+        trace: bool
+
+        /// Maximum VM instructions before aborting (default: 250000)
+        @cli.Command(long: "max-steps", default: "250000")
+        max_steps: str
+
+        /// Path to KotOR 2 root or steamassets directory
+        @cli.Command(short: "g", long: "game", default: "")
+        game: str
+
+        /// Optional mod directory (e.g. TSLRCM)
+        @cli.Command(short: "m", long: "mod", default: "")
+        mod_dir: str
+    }
+}
+
+priv struct RunScriptSpec {
+    script: str
+    module_name: str
+    target_tag: str
+    param1: str
+    str_param: str
+    trace: bool
+    max_steps: str
+    game: str
+    mod_dir: str
 }
 
 priv struct InspectSpec {
@@ -350,6 +405,10 @@ priv fn cmd_inspect(spec: InspectSpec) -> u8 needs {
             let a = model.animations[ai]
             out.push_str("  anim ${a.name}: len=${a.length}s trans=${a.transition_time}s tracks=${a.nodes.len()} events=${a.events.len()}\n")
         }
+    } else if low.ends_with(".ncs") {
+        let prog = parse_ncs(data)?
+        out.push_str("NCS V1.0: bytes=${prog.byte_len} instrs=${prog.instrs.len()} actions=${prog.action_call_count} closures=${prog.closure_count}\n")
+        out.push_str(disassemble_ncs(prog, vfs.profile, 120u64))
     } else {
         out.push_str("Raw resource loaded successfully.\n")
     }
@@ -384,6 +443,110 @@ priv fn cmd_play_audio(spec: AudioSpec) -> u8 needs {
     run_audio_player(vfs, spec.audio, spec.seconds)?
 }
 
+priv fn cmd_run_script(spec: RunScriptSpec) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    AudioHostSys,
+    KlLog,
+} fails { std.sys.IoError, InstallError, FormatError } {
+    let install = verify_kotor2_install(spec.game, spec.mod_dir)?
+    let vfs = mount_vfs(install, spec.module_name)?
+    let stem = file_stem_lower(spec.script)
+    let prov = vfs.provenance("${stem}.ncs") ?? ""
+    if prov == "" {
+        std.sys.Stdio.eprintln("klotor: script not found in VFS: ${stem}.ncs")
+        return 1u8
+    }
+
+    let sess_init = init_session_from_vfs(vfs)?
+    let session = move sess_init.0
+    let rt = ScriptRuntime.new(true, move sess_init.1)
+    let world = load_headless_world_for_scripts(vfs, spec.module_name)?
+
+    let self_id = if spec.target_tag != "" {
+        let found = world.registry.find_by_tag(spec.target_tag, 0u64)
+        if found != OBJECT_INVALID { found } else { world.area_obj_id }
+    } else {
+        world.area_obj_id
+    }
+    let p1: i32 = try {
+        std.num.parse_i64(spec.param1)?.to_i32()
+    } catch {
+        std.Malformed { .. } => 0i32
+        std.Overflow { .. } => 0i32
+    }
+    let max_st: u64 = try {
+        std.num.parse_u64(spec.max_steps)?
+    } catch {
+        std.Malformed { .. } => 250_000u64
+        std.Overflow { .. } => 250_000u64
+    }
+
+    let ctx = ScriptContext.for_object(stem, self_id)
+    ctx.entering_obj = world.player_obj_id
+    ctx.last_used_by = world.player_obj_id
+    ctx.last_opened_by = world.player_obj_id
+    ctx.int_params[0] = p1
+    ctx.str_param = spec.str_param.clone()
+    ctx.trace = spec.trace
+    ctx.max_instructions = if max_st > 0u64 { max_st } else { 250_000u64 }
+
+    let outcome = rt.run_script(vfs, mut world, mut session, stem, ctx)
+    // Flush immediate 0-delay AssignCommand / DelayCommand closures & SignalEvent calls
+    rt.step_runtime(vfs, mut world, mut session, 0.0f32, spec.trace)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let outcome_s = match outcome {
+        .Void => "Void (OK)"
+        .Cond(b) => if b { "StartingConditional = true (1)" } else { "StartingConditional = false (0)" }
+        .Error(msg) => "ERROR: $msg"
+    }
+    out.push_str("Script:  ${stem}.ncs ($prov)\n")
+    out.push_str("Module:  ${spec.module_name} (${world.registry.entries.len()} objects, ${session.globals.bools.len()}B/${session.globals.numbers.len()}N/${session.globals.strings.len()}S globals)\n")
+    out.push_str("Outcome: $outcome_s\n")
+    out.push_str("Stats:   scripts=${rt.stats.executed_count} closures=${rt.stats.closure_count} instrs=${rt.stats.instruction_total} delayed=${rt.delayed_tasks.len()} unimpl=${rt.stats.unimplemented_hits} errors=${rt.stats.error_count}\n")
+
+    if !rt.printed_lines.is_empty() {
+        out.push_str("Prints:\n")
+        for ln in rt.printed_lines {
+            out.push_str("  $ln\n")
+        }
+    }
+    if !session.globals.mutated.is_empty() {
+        out.push_str("Mutated Globals (${session.globals.mutated.len()}):\n")
+        for kv in session.globals.mutated.entries() {
+            out.push_str("  ${kv.0} = ${kv.1}\n")
+        }
+    }
+    if !rt.pending_movies.is_empty() {
+        out.push_str("Queued Movies:")
+        for mv in rt.pending_movies {
+            out.push_str(" $mv")
+        }
+        out.push_str("\n")
+    }
+    if rt.pending_transition is .Some(tr) {
+        out.push_str("Queued Transition: module=${tr.module_name} waypoint=${tr.waypoint}\n")
+    }
+    if spec.trace && !rt.trace_lines.is_empty() {
+        out.push_str("Trace (${rt.trace_lines.len()} instructions):\n")
+        let lim = if rt.trace_lines.len() < 400u64 { rt.trace_lines.len() } else { 400u64 }
+        for i in 0u64..lim {
+            out.push_str("  ${rt.trace_lines[i]}\n")
+        }
+        if lim < rt.trace_lines.len() {
+            out.push_str("  ... (${rt.trace_lines.len() - lim} more trace lines)\n")
+        }
+    }
+
+    std.sys.Stdio.write_out(out.view_of())?
+    match outcome {
+        .Error(_) => 1u8
+        .Void | .Cond(_) => 0u8
+    }
+}
+
 priv fn run_cli(move args: Cli, debug_build: bool) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
@@ -396,7 +559,7 @@ priv fn run_cli(move args: Cli, debug_build: bool) -> u8 needs {
     match args {
         .Verify { game, mod_dir, module_name } => cmd_verify(game, mod_dir, module_name)?
         .Inspect { resource, module_name, game, mod_dir } => cmd_inspect(InspectSpec { resource, module_name, game, mod_dir })?
-        .View { module_name, game, mod_dir, screenshot, frames, camera, no_party, pc, lip, debug_dir, log_level, log_filter, debug_mirror } => {
+        .View { module_name, game, mod_dir, screenshot, frames, camera, no_party, no_scripts, pc, lip, debug_dir, log_level, log_filter, debug_mirror } => {
             let install = verify_kotor2_install(game, mod_dir)?
             let vfs = mount_vfs(install, module_name)?
             let mirror_ms: u64 = try {
@@ -440,6 +603,7 @@ priv fn run_cli(move args: Cli, debug_build: bool) -> u8 needs {
                             frames_str: frames,
                             camera_mode: camera,
                             spawn_party: !no_party,
+                            enable_scripts: !no_scripts,
                             pc_appearance: pc,
                             lip_resref: lip,
                             debug_opts,
@@ -456,6 +620,7 @@ priv fn run_cli(move args: Cli, debug_build: bool) -> u8 needs {
                         frames_str: frames,
                         camera_mode: camera,
                         spawn_party: !no_party,
+                        enable_scripts: !no_scripts,
                         pc_appearance: pc,
                         lip_resref: lip,
                         debug_opts,
@@ -468,6 +633,9 @@ priv fn run_cli(move args: Cli, debug_build: bool) -> u8 needs {
         }
         .PlayAudio { audio, module_name, seconds, game, mod_dir } => {
             cmd_play_audio(AudioSpec { audio, module_name, seconds, game, mod_dir })?
+        }
+        .RunScript { script, module_name, target_tag, param1, str_param, trace, max_steps, game, mod_dir } => {
+            cmd_run_script(RunScriptSpec { script, module_name, target_tag, param1, str_param, trace, max_steps, game, mod_dir })?
         }
     }
 }
@@ -482,7 +650,7 @@ pub fn run_entry(debug_build: bool) -> u8 needs {
     KlLog,
 } {
     try {
-        cli.run_as<Cli>("klotor", "0.2.0") { args =>
+        cli.run_as<Cli>("klotor", "0.3.0") { args =>
             run_cli(move args, debug_build)?
         }
     } catch {

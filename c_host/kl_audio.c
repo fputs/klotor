@@ -205,9 +205,9 @@ static bool kl_decode_memory_pcm(const uint8_t *data, size_t len, bool force_mon
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
     in_channels = dec->ch_layout.nb_channels > 0 ? dec->ch_layout.nb_channels : 1;
     int out_channels = force_mono ? 1 : (in_channels >= 2 ? 2 : 1);
-    AVChannelLayout out_layout;
+    AVChannelLayout out_layout = {0};
     av_channel_layout_default(&out_layout, out_channels);
-    AVChannelLayout in_layout;
+    AVChannelLayout in_layout = {0};
     if (dec->ch_layout.nb_channels > 0) {
         av_channel_layout_copy(&in_layout, &dec->ch_layout);
     } else {
