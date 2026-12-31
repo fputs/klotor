@@ -1,5 +1,17 @@
 namespace klotor
 
+/// Options for launching the interactive or headless 3D module viewer.
+pub struct ViewerOptions {
+    pub module_name: str
+    pub screenshot_path: str
+    pub frames_str: str
+    pub camera_mode: str
+    pub spawn_party: bool
+    pub pc_appearance: str
+    pub lip_resref: str
+    pub debug_opts: DebugOptions
+}
+
 /// Right-handed Z-up perspective projection for SDL_GPU (Vulkan/D3D/Metal NDC: Z in [0, 1]).
 priv fn mat4_perspective_zo(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
     let f = (1.0 / std.f64.tan(fov_y_rad.to_f64() * 0.5)).to_f32()
@@ -43,76 +55,205 @@ priv fn mat4_look_at_zup(
     ]
 }
 
-priv fn mat4_mul_view(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
-    let out: [f32; 16] = [
-        0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        0.0f32, 0.0f32, 0.0f32, 0.0f32,
-    ]
-    for col in 0u64..4u64 {
-        for row in 0u64..4u64 {
-            out[col * 4u64 + row] = a[0u64 * 4u64 + row] * b[col * 4u64 + 0u64]
-                + a[1u64 * 4u64 + row] * b[col * 4u64 + 1u64]
-                + a[2u64 * 4u64 + row] * b[col * 4u64 + 2u64]
-                + a[3u64 * 4u64 + row] * b[col * 4u64 + 3u64]
-        }
-    }
-    out
+/// Read a compiled shader file (`.spv` on Vulkan/Linux/Windows, or `.dxil` on D3D12-only Windows).
+priv fn read_shader_binary(base_name: str) -> Vec<u8> needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
+    let ext = if GpuHostSys.shader_format() == 1u32 { "dxil" } else { "spv" }
+    let path = std.path.join("shaders", "${base_name}.${ext}")
+    std.sys.Fs.read(path)?
 }
 
-/// Launch the interactive or headless SDL3 `SDL_GPU` viewer for a KotOR 2 module.
-pub fn run_module_viewer(
+/// Submit one dynamic (rigid-animated or GPU-skinned) model using its evaluated pose.
+priv fn draw_dynamic_model(
+    dyn_model: UploadedDynamicModel,
+    pose: EvaluatedPose,
+    vp: [f32; 16],
+    world_mat: [f32; 16],
+    lm_flag: u32,
+    mut bone_scratch: Vec<f32>,
+) needs { GpuHostSys } {
+    let vp_world = mat4_mul(vp, world_mat)
+    for gm in dyn_model.gpu_meshes {
+        let nidx = gm.owner_node_idx.to_u64()
+        if nidx < pose.node_alpha.len() && pose.node_alpha[nidx] <= 0.001f32 {
+            continue
+        }
+        if gm.is_skinned {
+            let bcnt = build_skin_palette(dyn_model.model, pose, gm.sub_idx, mut bone_scratch)
+            GpuHostSys.draw_skinned_mesh(
+                gm.mesh_id,
+                vp_world,
+                bone_scratch.view_of(),
+                bcnt,
+                gm.diffuse_tex,
+                gm.lightmap_tex,
+                gm.flags | lm_flag,
+            )
+        } else {
+            let node_mat = if nidx < pose.node_world.len() {
+                pose.node_world[nidx]
+            } else {
+                mat4_identity()
+            }
+            let mvp = mat4_mul(vp_world, node_mat)
+            GpuHostSys.draw_mesh(
+                gm.mesh_id,
+                mvp,
+                gm.diffuse_tex,
+                gm.lightmap_tex,
+                gm.flags | lm_flag,
+            )
+        }
+    }
+}
+
+/// Try to load a `.lip` file (and matching voice audio) from the active VFS to drive facial lip-sync.
+priv fn trigger_lip_on_player(
     vfs: Vfs,
-    module_name: str,
-    screenshot_path: str,
-    frames_str: str,
+    explicit_resref: str,
+    mut world: WorldState,
+    mut audio_cache: Map<str, u32>,
+) -> Option<WorldEvent> needs { std.sys.Fs, AudioHostSys, KlLog } fails { std.sys.IoError } {
+    if world.actors.is_empty() {
+        return .None
+    }
+    let chosen_stem = if explicit_resref != "" {
+        file_stem_lower(explicit_resref)
+    } else {
+        // Pick the first `.lip` available in the mounted VFS (e.g. from `lips/<module>_loc.mod` or `override/`).
+        let found = ""
+        for k in vfs.index.keys() {
+            if k.ends_with(".lip") {
+                found = file_stem_lower(k)
+                break
+            }
+        }
+        found
+    }
+    if chosen_stem == "" {
+        return .None
+    }
+    let .Some(lip_bytes) = vfs.read_resource("${chosen_stem}.lip")? else {
+        return .None
+    }
+    let parsed: Option<LipSync> = try {
+        Option.Some(parse_lip(lip_bytes)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+    let .Some(lip) = parsed else {
+        return .None
+    }
+    let audio_buf = load_or_cache_audio(vfs, chosen_stem, true, mut audio_cache)?
+    world.start_actor_lip(0u64, move lip, audio_buf, chosen_stem)
+}
+
+/// Launch the interactive or headless SDL3 `SDL_GPU` + OpenAL Soft viewer for a KotOR 2 module.
+pub fn run_module_viewer(
+    install: VerifiedInstall,
+    move vfs: Vfs,
+    opts: ViewerOptions,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Stdio,
     GpuHostSys,
+    AudioHostSys,
+    KlLog,
 } fails { std.sys.IoError, FormatError } {
-    let headless = screenshot_path != ""
+    let headless = opts.screenshot_path != ""
     let target_frames: u64 = try {
-        std.num.parse_u64(frames_str)?
+        std.num.parse_u64(opts.frames_str)?
     } catch {
         std.Malformed { .. } => 3u64
         std.Overflow { .. } => 3u64
     }
     let max_frames = if target_frames == 0u64 { 1u64 } else { target_frames }
 
-    let title = std.bytes.of_str("KlotOR — ${module_name}")
+    let title = std.bytes.of_str("KlotOR — ${opts.module_name}")
     let ok_init = GpuHostSys.init(1280u32, 720u32, if headless { 1u32 } else { 0u32 }, title)
     if ok_init == 0u32 {
         std.sys.Stdio.eprintln("klotor: failed to initialize SDL3 SDL_GPU host")
         return 1u8
     }
 
-    let vert_spv = std.sys.Fs.read("shaders/room.vert.spv")?
-    let frag_spv = std.sys.Fs.read("shaders/room.frag.spv")?
-    if GpuHostSys.load_shaders(vert_spv.view_of(), frag_spv.view_of()) == 0u32 {
+    let _ok_audio = AudioHostSys.init(if headless { 1u32 } else { 0u32 })
+
+    let vert_spv = read_shader_binary("room.vert")?
+    let frag_spv = read_shader_binary("room.frag")?
+    let skin_vert_spv = read_shader_binary("skinned.vert")?
+    if GpuHostSys.load_shaders(vert_spv.view_of(), frag_spv.view_of()) == 0u32
+        || GpuHostSys.load_skinned_shader(skin_vert_spv.view_of(), frag_spv.view_of()) == 0u32
+    {
+        AudioHostSys.shutdown()
         GpuHostSys.shutdown()
-        std.sys.Stdio.eprintln("klotor: failed to load SPIR-V shaders (compile shaders/room.{vert,frag} with glslc)")
+        std.sys.Stdio.eprintln("klotor: failed to load shaders (run ./scripts/build_shaders.sh or scripts/build_shaders.ps1)")
         return 1u8
     }
+    if opts.debug_opts.enabled {
+        let vid_vert_spv = read_shader_binary("video.vert")?
+        let vid_frag_spv = read_shader_binary("video.frag")?
+        let _ok_hud = GpuHostSys.load_video_shaders(vid_vert_spv.view_of(), vid_frag_spv.view_of())
+    }
 
-    let scene = load_module_scene(vfs, module_name)?
+    let active_vfs = move vfs
+    let scene = load_module_scene(
+        active_vfs,
+        SceneLoadOptions {
+            module_name: opts.module_name.clone(),
+            spawn_party: opts.spawn_party,
+            pc_appearance: opts.pc_appearance.clone(),
+        },
+    )?
     std.sys.Stdio.write_out(
-        "Loaded ${scene.module_name}: ${scene.room_count} rooms, ${scene.placeable_count} placeables, ${scene.door_count} doors, ${scene.texture_count} textures, ${scene.draw_items.len()} drawables\n"
+        "Loaded ${scene.module_name}: ${scene.room_count} rooms, ${scene.placeable_count} placeables, ${scene.door_count} doors, ${scene.npc_count} NPCs, ${scene.trigger_count} triggers, ${scene.sound_emitter_count} sound emitters, ${scene.texture_count} textures\n"
     )?
     std.sys.Stdio.write_out(
         "Camera spawn: (${scene.spawn_x}, ${scene.spawn_y}, ${scene.spawn_z}) yaw=${scene.spawn_yaw}\n"
     )?
 
+    let lip_audio_cache = Map.new<str, u32>()
+    if opts.lip_resref != "" {
+        if trigger_lip_on_player(active_vfs, opts.lip_resref, mut scene.world, mut lip_audio_cache)? is .Some(ev) {
+            match ev {
+                .LipStarted(msg) => std.sys.Stdio.write_out("  [lip] $msg\n")?
+                .DoorToggled(_) | .TriggerEntered(_) | .TriggerExited(_) | .TransitionPrompt(_) => {}
+            }
+        }
+    }
+
+    let cam_mode_low = ascii_lower(opts.camera_mode)
+    let third_person = if cam_mode_low == "third" {
+        true
+    } else if cam_mode_low == "free" {
+        false
+    } else {
+        !headless
+    }
+
     let cam_x = scene.spawn_x
     let cam_y = scene.spawn_y
     let cam_z = scene.spawn_z
     let cam_yaw = scene.spawn_yaw
-    let cam_pitch: f32 = -0.08f32
+    let cam_pitch: f32 = if third_person { -0.18f32 } else { -0.08f32 }
+    let orbit_dist: f32 = 2.8f32
+    let last_safe_dist: f32 = 2.8f32
     let disable_lightmaps = false
     let show_walkmesh = false
 
-    let input: [f32; 10] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1280.0f32, 720.0f32, 0.0f32, 0.0f32]
+    let debug_sess = DebugSession.start(opts.debug_opts, GpuHostSys.now_ns())
+    if debug_sess.enabled {
+        let log_p = std.path.join(debug_sess.debug_dir, "events.jsonl")
+        let mirror_s = if debug_sess.mirror_enabled { "ON" } else { "OFF (F9 to toggle)" }
+        std.sys.Stdio.write_out(
+            "[DEBUG QA] dir=${debug_sess.debug_dir} | log=$log_p | F10=snapshot (latest_frame.png + latest_state.json) | F9=live mirror [$mirror_s]\n"
+        )?
+    }
+
+    let input: [f32; 17] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1280.0f32, 720.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let bone_scratch = Vec.with_capacity<f32>(MAX_SKIN_BONES * 16u64)
     let last_ns = GpuHostSys.now_ns()
     let frame: u64 = 0u64
 
@@ -129,15 +270,81 @@ pub fn run_module_viewer(
 
         if input[8] > 0.5f32 {
             disable_lightmaps = !disable_lightmaps
+            kl_log_info("render.toggle", "toggled lightmaps", [.Bool { key: "enabled", val: !disable_lightmaps }])
         }
         if input[9] > 0.5f32 {
             show_walkmesh = !show_walkmesh
+            kl_log_info("render.toggle", "toggled walkmesh overlay", [.Bool { key: "visible", val: show_walkmesh }])
+        }
+        if input[10] > 0.5f32 {
+            third_person = !third_person
+            let mode_lbl = if third_person { "Third-Person Walkmesh" } else { "Free-Fly Debug" }
+            kl_log_info("camera.mode", "toggled camera mode", [.Str { key: "mode", val: mode_lbl.clone() }])
+            std.sys.Stdio.write_out("Camera mode: $mode_lbl\n")?
         }
 
         cam_yaw = cam_yaw - input[4] * 0.003f32
+        if third_person && input[2] != 0.0f32 {
+            // KotOR-style Q/E smooth horizontal camera orbit in third-person mode
+            cam_yaw = cam_yaw - input[2] * 2.1f32 * dt
+        }
         cam_pitch = cam_pitch - input[5] * 0.003f32
-        if cam_pitch > 1.45f32 { cam_pitch = 1.45f32 }
-        if cam_pitch < -1.45f32 { cam_pitch = -1.45f32 }
+        if third_person {
+            if cam_pitch > 0.55f32 { cam_pitch = 0.55f32 }
+            if cam_pitch < -1.05f32 { cam_pitch = -1.05f32 }
+        } else {
+            if cam_pitch > 1.35f32 { cam_pitch = 1.35f32 }
+            if cam_pitch < -1.35f32 { cam_pitch = -1.35f32 }
+        }
+
+        if input[13] != 0.0f32 {
+            if input[13] > 0.0f32 && orbit_dist > last_safe_dist {
+                orbit_dist = last_safe_dist
+            }
+            orbit_dist = orbit_dist - input[13] * 0.55f32
+            if orbit_dist < 0.75f32 { orbit_dist = 0.75f32 }
+            if orbit_dist > 9.5f32 { orbit_dist = 9.5f32 }
+            kl_log_debug(
+                "camera.zoom",
+                "scroll wheel zoom",
+                [.Float { key: "wheel", val: input[13] }, .Float { key: "orbit_dist", val: orbit_dist }, .Float { key: "last_safe_dist", val: last_safe_dist }],
+            )
+        }
+        if input[14] > 0.5f32 && !scene.world.actors.is_empty() {
+            // Drop PC and party companions onto walkable floor under the camera (useful in cutscene spawns like 101per Kolto tank).
+            if scene.world.walkmesh.sample_floor(cam_x, cam_y, cam_z) is .Some(hit) {
+                scene.world.actors[0].x = cam_x
+                scene.world.actors[0].y = cam_y
+                scene.world.actors[0].z = hit.z
+                for ai in 1u64..scene.world.actors.len() {
+                    if !scene.world.actors[ai].is_party {
+                        continue
+                    }
+                    let side = if scene.world.actors[ai].party_slot == 0u32 { -0.85f32 } else { 0.85f32 }
+                    let tx = cam_x + side
+                    let ty = cam_y - 0.85f32
+                    if scene.world.walkmesh.sample_floor(tx, ty, hit.z) is .Some(chit) {
+                        scene.world.actors[ai].x = tx
+                        scene.world.actors[ai].y = ty
+                        scene.world.actors[ai].z = chit.z
+                    } else {
+                        scene.world.actors[ai].x = cam_x
+                        scene.world.actors[ai].y = cam_y
+                        scene.world.actors[ai].z = hit.z
+                    }
+                }
+                third_person = true
+                kl_log_info("debug.drop_pc", "dropped PC and party onto camera floor", [.Float { key: "x", val: cam_x }, .Float { key: "y", val: cam_y }, .Float { key: "z", val: hit.z }])
+                std.sys.Stdio.write_out("Dropped PC + party onto walkmesh at (${cam_x}, ${cam_y}, ${hit.z})\n")?
+            }
+        }
+        if debug_sess.enabled && input[15] > 0.5f32 {
+            debug_sess.mirror_enabled = !debug_sess.mirror_enabled
+            let ms = if debug_sess.mirror_enabled { "ON" } else { "OFF" }
+            kl_log_info("debug.mirror", "toggled live mirror", [.Bool { key: "enabled", val: debug_sess.mirror_enabled }])
+            std.sys.Stdio.write_out("  [DEBUG QA] Live mirror (live.png + live_state.json): $ms\n")?
+        }
+        let want_qa_snap = debug_sess.enabled && (input[16] > 0.5f32 || (headless && frame + 1u64 >= max_frames))
 
         let cp = std.f64.cos(cam_pitch.to_f64()).to_f32()
         let sp = std.f64.sin(cam_pitch.to_f64()).to_f32()
@@ -149,25 +356,190 @@ pub fn run_module_viewer(
         let rx = sy
         let ry = -cy
 
-        let speed = 7.5f32 * input[3] * dt
-        cam_x = cam_x + (fx * input[0] + rx * input[1]) * speed
-        cam_y = cam_y + (fy * input[0] + ry * input[1]) * speed
-        cam_z = cam_z + (fz * input[0] + input[2]) * speed
+        // Interactive actions: F = transition confirm (trigger or transition door) or toggle nearest door; T = .lip voice sync demo
+        if input[11] > 0.5f32 {
+            let (ix, iy, iz) = if third_person && !scene.world.actors.is_empty() {
+                (scene.world.actors[0].x, scene.world.actors[0].y, scene.world.actors[0].z)
+            } else {
+                (cam_x, cam_y, cam_z)
+            }
+            let transition_target = if scene.world.active_transition_module != "" {
+                scene.world.active_transition_module.clone()
+            } else if scene.world.nearest_transition_door(ix, iy, iz) is .Some(td) {
+                kl_log_info(
+                    "trigger.transition",
+                    "activated transition door",
+                    [.Str { key: "tag", val: td.0 }, .Str { key: "target_module", val: td.1.clone() }],
+                )
+                td.1
+            } else {
+                ""
+            }
+            if transition_target != "" {
+                let next_mod = ascii_lower(transition_target)
+                std.sys.Stdio.write_out("Transitioning to module '$next_mod'...\n")?
+                AudioHostSys.shutdown()
+                let _re_aud = AudioHostSys.init(if headless { 1u32 } else { 0u32 })
+                active_vfs = mount_vfs(install, next_mod)?
+                scene = load_module_scene(
+                    active_vfs,
+                    SceneLoadOptions {
+                        module_name: next_mod,
+                        spawn_party: opts.spawn_party,
+                        pc_appearance: opts.pc_appearance.clone(),
+                    },
+                )?
+                cam_x = scene.spawn_x
+                cam_y = scene.spawn_y
+                cam_z = scene.spawn_z
+                cam_yaw = scene.spawn_yaw
+                continue
+            } else {
+                if scene.world.toggle_nearest_door(ix, iy, iz) is .Some(ev) {
+                    match ev {
+                        .DoorToggled(msg) => std.sys.Stdio.write_out("  [door] $msg\n")?
+                        .TriggerEntered(_) | .TriggerExited(_) | .TransitionPrompt(_) | .LipStarted(_) => {}
+                    }
+                }
+            }
+        }
+        if input[12] > 0.5f32 {
+            if trigger_lip_on_player(active_vfs, opts.lip_resref, mut scene.world, mut lip_audio_cache)? is .Some(ev) {
+                match ev {
+                    .LipStarted(msg) => std.sys.Stdio.write_out("  [lip] $msg\n")?
+                    .DoorToggled(_) | .TriggerEntered(_) | .TriggerExited(_) | .TransitionPrompt(_) => {}
+                }
+            }
+        }
+
+        // Update player movement (third-person walkmesh) or free-fly camera.
+        let p_dx = 0.0f32
+        let p_dy = 0.0f32
+        let running = input[3] > 1.5f32
+        if third_person && !scene.world.actors.is_empty() {
+            // Horizontal heading basis on XY plane from camera yaw
+            p_dx = cy * input[0] + sy * input[1]
+            p_dy = sy * input[0] - cy * input[1]
+        } else {
+            let speed = 7.5f32 * input[3] * dt
+            cam_x = cam_x + (fx * input[0] + rx * input[1]) * speed
+            cam_y = cam_y + (fy * input[0] + ry * input[1]) * speed
+            cam_z = cam_z + (fz * input[0] + input[2]) * speed
+        }
+
+        let events = scene.world.step(dt, p_dx, p_dy, running)
+        for ev in events {
+            match ev {
+                .DoorToggled(m) => std.sys.Stdio.write_out("  [door] $m\n")?
+                .TriggerEntered(m) => std.sys.Stdio.write_out("  [trigger] $m\n")?
+                .TriggerExited(m) => std.sys.Stdio.write_out("  [trigger] $m\n")?
+                .TransitionPrompt(m) => std.sys.Stdio.write_out("  [transition] $m\n")?
+                .LipStarted(m) => std.sys.Stdio.write_out("  [lip] $m\n")?
+            }
+        }
+
+        // Position third-person camera behind Player Character, testing both 3D room/ceiling/placeable
+        // geometry raycasts and horizontal walkmesh containment so ceilings, overhangs, and walls never clip.
+        let (view_ex, view_ey, view_ez) = if third_person && !scene.world.actors.is_empty() {
+            let pc_x = scene.world.actors[0].x
+            let pc_y = scene.world.actors[0].y
+            let pc_z = scene.world.actors[0].z
+            let focus_z = pc_z + 1.55f32
+            let safe_dist = orbit_dist
+            if !scene.world.walkmesh.rooms.is_empty() {
+                let steps: u32 = 24u32
+                let found_dist = 0.75f32
+                for si in 0u32..steps {
+                    let frac = (steps - si).to_f32() / steps.to_f32()
+                    let d = 0.75f32 + (orbit_dist - 0.75f32) * frac
+                    let tx = pc_x - fx * d
+                    let ty = pc_y - fy * d
+                    if scene.world.walkmesh.is_inside_room(tx, ty, pc_z) {
+                        found_dist = d
+                        break
+                    }
+                }
+                safe_dist = if found_dist > 1.0f32 && found_dist < orbit_dist - 0.01f32 {
+                    found_dist - 0.2f32
+                } else {
+                    found_dist
+                }
+                if safe_dist < 0.75f32 { safe_dist = 0.75f32 }
+            }
+            let min_ez = pc_z + 0.55f32
+            let des_ex = pc_x - fx * safe_dist
+            let des_ey = pc_y - fy * safe_dist
+            let raw_des_ez = focus_z - fz * safe_dist
+            let des_ez = if raw_des_ez < min_ez { min_ez } else { raw_des_ez }
+
+            // 3D raycast from focus point to desired camera eye against opaque room ceilings, walls & placeables.
+            let hit_t = scene.world.walkmesh.raycast_camera(pc_x, pc_y, focus_z, des_ex, des_ey, des_ez)
+            let final_ex = des_ex
+            let final_ey = des_ey
+            let final_ez = des_ez
+            if hit_t < 1.0f32 {
+                let ray_dx = des_ex - pc_x
+                let ray_dy = des_ey - pc_y
+                let ray_dz = des_ez - focus_z
+                let ray_len = std.f32.sqrt(ray_dx * ray_dx + ray_dy * ray_dy + ray_dz * ray_dz)
+                let clipped_dist = ray_len * hit_t - 0.28f32
+                let clamped_dist = if clipped_dist < 0.55f32 { 0.55f32 } else { clipped_dist }
+                let frac = if ray_len > 0.001f32 { clamped_dist / ray_len } else { 0.0f32 }
+                final_ex = pc_x + ray_dx * frac
+                final_ey = pc_y + ray_dy * frac
+                let r_ez = focus_z + ray_dz * frac
+                final_ez = if r_ez < min_ez { min_ez } else { r_ez }
+                safe_dist = clamped_dist
+            }
+            last_safe_dist = safe_dist
+            (final_ex, final_ey, final_ez)
+        } else {
+            (cam_x, cam_y, cam_z)
+        }
+
+        // Keep OpenAL 3D audio listener synchronized with active camera
+        AudioHostSys.set_listener(view_ex, view_ey, view_ez, fx, fy, fz, 0.0f32, 0.0f32, 1.0f32)
 
         let vw = if input[6] > 1.0f32 { input[6] } else { 1280.0f32 }
         let vh = if input[7] > 1.0f32 { input[7] } else { 720.0f32 }
         let proj = mat4_perspective_zo(1.0472f32, vw / vh, 0.15f32, 400.0f32)
-        let view = mat4_look_at_zup(cam_x, cam_y, cam_z, fx, fy, fz)
-        let vp = mat4_mul_view(proj, view)
+        let view = mat4_look_at_zup(view_ex, view_ey, view_ez, fx, fy, fz)
+        let vp = mat4_mul(proj, view)
+
+        if debug_sess.enabled {
+            let (hx, hy, hz) = if third_person && !scene.world.actors.is_empty() {
+                (scene.world.actors[0].x, scene.world.actors[0].y, scene.world.actors[0].z)
+            } else {
+                (cam_x, cam_y, cam_z)
+            }
+            let tr_hint = if scene.world.active_transition_module != "" {
+                scene.world.active_transition_module.clone()
+            } else if scene.world.nearest_transition_door(hx, hy, hz) is .Some(td) {
+                td.1
+            } else {
+                ""
+            }
+            let hud_txt = format_debug_hud_text(DebugHudInfo {
+                module_name: scene.module_name.clone(),
+                third_person,
+                x: hx,
+                y: hy,
+                z: hz,
+                mirror_on: debug_sess.mirror_enabled,
+                transition_mod: tr_hint,
+            })
+            GpuHostSys.set_debug_hud(std.bytes.of_str(hud_txt))
+        }
 
         if GpuHostSys.begin_frame(0.04f32, 0.06f32, 0.09f32, 1.0f32) != 0u32 {
             let lm_flag: u32 = if disable_lightmaps { 16u32 } else { 0u32 }
-            // Pass 1: Opaque & alpha-tested meshes (depth write on)
+
+            // Pass 1: Static opaque & alpha-tested meshes (depth write on)
             for item in scene.draw_items {
                 if item.is_walkmesh || (item.flags & 96u32) != 0u32 {
                     continue
                 }
-                let mvp = mat4_mul_view(vp, item.model_mat)
+                let mvp = mat4_mul(vp, item.model_mat)
                 GpuHostSys.draw_mesh(
                     item.mesh_id,
                     mvp,
@@ -176,12 +548,40 @@ pub fn run_module_viewer(
                     item.flags | lm_flag,
                 )
             }
-            // Pass 2: Translucent & additive meshes (depth write off)
+
+            // Pass 1b: Interactive animated doors
+            for door in scene.world.doors {
+                let dpose = evaluate_model_pose(door.model.model, scene.world.anim_lib, door.anim, .None, false)
+                let wmat = entity_world_mat4(door.x, door.y, door.z, door.yaw)
+                draw_dynamic_model(door.model, dpose, vp, wmat, lm_flag, mut bone_scratch)
+            }
+
+            // Pass 1c: Animated & GPU-skinned actors (PC, party companions, module NPCs + headhook heads with .lip sync)
+            for actor in scene.world.actors {
+                let bpose = evaluate_model_pose(actor.body.model, scene.world.anim_lib, actor.anim, .None, false)
+                let wmat = entity_world_mat4(actor.x, actor.y, actor.z, actor.yaw)
+                draw_dynamic_model(actor.body, bpose, vp, wmat, lm_flag, mut bone_scratch)
+
+                if actor.head is .Some(head_mdl) {
+                    let hook_mat = bpose.find_node_mat(actor.body.model, "headhook") ?? mat4_identity()
+                    let head_world = mat4_mul(wmat, hook_mat)
+                    let lip_ov: Option<LipOverlay> = if actor.active_lip is .Some(lip) {
+                        let s = lip.sample(actor.lip_time)
+                        .Some(LipOverlay { shape_a: s.shape_a, shape_b: s.shape_b, blend: s.blend })
+                    } else {
+                        .None
+                    }
+                    let hpose = evaluate_model_pose(head_mdl.model, scene.world.anim_lib, actor.head_anim, lip_ov, true)
+                    draw_dynamic_model(head_mdl, hpose, vp, head_world, lm_flag, mut bone_scratch)
+                }
+            }
+
+            // Pass 2: Static translucent & additive meshes (depth write off)
             for item in scene.draw_items {
                 if item.is_walkmesh || (item.flags & 96u32) == 0u32 {
                     continue
                 }
-                let mvp = mat4_mul_view(vp, item.model_mat)
+                let mvp = mat4_mul(vp, item.model_mat)
                 GpuHostSys.draw_mesh(
                     item.mesh_id,
                     mvp,
@@ -190,13 +590,14 @@ pub fn run_module_viewer(
                     item.flags | lm_flag,
                 )
             }
+
             // Pass 3: Optional walkmesh wireframe overlay
             if show_walkmesh {
                 for item in scene.draw_items {
                     if !item.is_walkmesh {
                         continue
                     }
-                    let mvp = mat4_mul_view(vp, item.model_mat)
+                    let mvp = mat4_mul(vp, item.model_mat)
                     GpuHostSys.draw_mesh(
                         item.mesh_id,
                         mvp,
@@ -207,22 +608,251 @@ pub fn run_module_viewer(
                 }
             }
             GpuHostSys.end_frame()
+
+            if debug_sess.enabled {
+                let cam_snap = CameraSnapshot {
+                    third_person,
+                    x: view_ex,
+                    y: view_ey,
+                    z: view_ez,
+                    yaw: cam_yaw,
+                    pitch: cam_pitch,
+                    orbit_dist,
+                    safe_dist: last_safe_dist,
+                    viewport_w: vw,
+                    viewport_h: vh,
+                    disable_lightmaps,
+                    show_walkmesh,
+                }
+                if want_qa_snap {
+                    if debug_sess.capture_qa_snapshot(scene, cam_snap, frame, now_ns) is .Some(png_path) {
+                        std.sys.Stdio.write_out("  [DEBUG QA] Saved snapshot #${debug_sess.snap_counter} -> $png_path\n")?
+                    }
+                }
+                debug_sess.tick_mirror_and_heartbeat(scene, cam_snap, frame, now_ns)
+            }
         }
 
         frame = frame + 1u64
         if headless && frame >= max_frames {
-            let spath = std.bytes.of_str(screenshot_path)
+            let spath = std.bytes.of_str(opts.screenshot_path)
             let ok_shot = GpuHostSys.save_screenshot_ppm(spath)
             if ok_shot == 0u32 {
+                AudioHostSys.shutdown()
                 GpuHostSys.shutdown()
-                std.sys.Stdio.eprintln("klotor: failed to capture screenshot to $screenshot_path")
+                std.sys.Stdio.eprintln("klotor: failed to capture screenshot to ${opts.screenshot_path}")
                 return 1u8
             }
-            std.sys.Stdio.write_out("Saved deterministic screenshot to $screenshot_path\n")?
+            std.sys.Stdio.write_out("Saved deterministic screenshot to ${opts.screenshot_path}\n")?
             break
         }
     }
 
+    AudioHostSys.shutdown()
     GpuHostSys.shutdown()
+    0u8
+}
+
+/// Play a Bink `.bik` cutscene via FFmpeg (`VideoHostSys`) + SDL_GPU + OpenAL Soft streaming.
+pub fn run_movie_player(
+    vfs: Vfs,
+    movie_name: str,
+    screenshot_path: str,
+    frame_str: str,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    GpuHostSys,
+    AudioHostSys,
+    VideoHostSys,
+    KlLog,
+} fails { std.sys.IoError } {
+    let (disk_path, prov) = if vfs.resolve_movie_path(movie_name) is .Some(found) {
+        (found.0, found.1)
+    } else {
+        let ok = try { std.sys.Fs.exists(movie_name)? } catch { std.sys.IoError { .. } => false }
+        if !ok {
+            std.sys.Stdio.eprintln("klotor: movie not found in VFS movies/ or on disk: $movie_name")
+            return 1u8
+        }
+        (movie_name.clone(), "disk")
+    }
+
+    let headless = screenshot_path != ""
+    let target_frame: u64 = try {
+        std.num.parse_u64(frame_str)?
+    } catch {
+        std.Malformed { .. } => 30u64
+        std.Overflow { .. } => 30u64
+    }
+    let stop_frame = if target_frame == 0u64 { 1u64 } else { target_frame }
+
+    let title = std.bytes.of_str("KlotOR Movie — $movie_name")
+    if GpuHostSys.init(1280u32, 720u32, if headless { 1u32 } else { 0u32 }, title) == 0u32 {
+        std.sys.Stdio.eprintln("klotor: failed to initialize GPU host for movie playback")
+        return 1u8
+    }
+    let _ok_aud = AudioHostSys.init(if headless { 1u32 } else { 0u32 })
+
+    let vvert = read_shader_binary("video.vert")?
+    let vfrag = read_shader_binary("video.frag")?
+    if GpuHostSys.load_video_shaders(vvert.view_of(), vfrag.view_of()) == 0u32 {
+        AudioHostSys.shutdown()
+        GpuHostSys.shutdown()
+        std.sys.Stdio.eprintln("klotor: failed to load video shaders (run build_shaders script)")
+        return 1u8
+    }
+
+    let handle = VideoHostSys.open(std.bytes.of_str(disk_path), if headless { 1u32 } else { 0u32 })
+    if handle == 0u32 {
+        AudioHostSys.shutdown()
+        GpuHostSys.shutdown()
+        std.sys.Stdio.eprintln("klotor: failed to open Bink video: $disk_path")
+        return 1u8
+    }
+
+    let info: [u32; 4] = [0u32, 0u32, 30u32, 1u32]
+    let _ok_info = VideoHostSys.info(handle, mut info)
+    let vid_w = info[0]
+    let vid_h = info[1]
+    let fps_num = if info[2] > 0u32 { info[2] } else { 30u32 }
+    let fps_den = if info[3] > 0u32 { info[3] } else { 1u32 }
+    let frame_ns: u64 = (1_000_000_000u64 * fps_den.to_u64()) / fps_num.to_u64()
+    kl_log_info(
+        "video.open",
+        "opened Bink movie",
+        [
+            .Str { key: "movie", val: movie_name.clone() },
+            .Str { key: "source", val: prov.clone() },
+            .UInt { key: "width", val: vid_w.to_u64() },
+            .UInt { key: "height", val: vid_h.to_u64() },
+        ],
+    )
+    std.sys.Stdio.write_out("Playing Bink movie '$movie_name' ($prov): ${vid_w}x${vid_h} @ ${fps_num}/${fps_den} fps\n")?
+
+    let rgba = std.bytes.Bytes.zeroed(vid_w.to_u64() * vid_h.to_u64() * 4u64)
+    let rgba_vec = std.bytes.Bytes.into_vec(move rgba)
+    let tex_id = GpuHostSys.upload_texture_rgba8(vid_w, vid_h, rgba_vec.view_of())
+    if tex_id == 0u32 {
+        VideoHostSys.close(handle)
+        AudioHostSys.shutdown()
+        GpuHostSys.shutdown()
+        return 1u8
+    }
+
+    let input: [f32; 17] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 1280.0f32, 720.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let vid_aspect = vid_w.to_f32() / (if vid_h > 0u32 { vid_h.to_f32() } else { 1.0f32 })
+    let decoded_frames: u64 = 0u64
+    let next_due_ns = GpuHostSys.now_ns()
+
+    while true {
+        if GpuHostSys.poll_input(mut input) == 0u32 {
+            break
+        }
+        let st = VideoHostSys.next_frame(handle, mut rgba_vec)
+        if st != 1u32 {
+            break
+        }
+        decoded_frames = decoded_frames + 1u64
+
+        if !headless || decoded_frames >= stop_frame {
+            let _ok_upd = GpuHostSys.update_texture_rgba8(tex_id, vid_w, vid_h, rgba_vec.view_of())
+            let vw = if input[6] > 1.0f32 { input[6] } else { 1280.0f32 }
+            let vh = if input[7] > 1.0f32 { input[7] } else { 720.0f32 }
+            if GpuHostSys.begin_frame(0.0f32, 0.0f32, 0.0f32, 1.0f32) != 0u32 {
+                GpuHostSys.draw_fullscreen_tex(tex_id, vid_aspect, vw / vh)
+                GpuHostSys.end_frame()
+            }
+        }
+
+        if headless && decoded_frames >= stop_frame {
+            let ok_shot = GpuHostSys.save_screenshot_ppm(std.bytes.of_str(screenshot_path))
+            if ok_shot == 0u32 {
+                VideoHostSys.close(handle)
+                AudioHostSys.shutdown()
+                GpuHostSys.shutdown()
+                std.sys.Stdio.eprintln("klotor: failed to write movie screenshot to $screenshot_path")
+                return 1u8
+            }
+            std.sys.Stdio.write_out("Saved decoded Bink frame #$decoded_frames to $screenshot_path\n")?
+            break
+        }
+
+        if !headless {
+            next_due_ns = next_due_ns + frame_ns
+            let now = GpuHostSys.now_ns()
+            if next_due_ns > now {
+                let wait_ms = ((next_due_ns - now) / 1_000_000u64).to_u32()
+                if wait_ms > 0u32 && wait_ms < 250u32 {
+                    GpuHostSys.sleep_ms(wait_ms)
+                }
+            } else {
+                next_due_ns = now
+            }
+        }
+    }
+
+    VideoHostSys.close(handle)
+    AudioHostSys.shutdown()
+    GpuHostSys.shutdown()
+    0u8
+}
+
+/// Probe and optionally play a KotOR audio resource via FFmpeg + OpenAL Soft.
+pub fn run_audio_player(
+    vfs: Vfs,
+    resref: str,
+    seconds_str: str,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    GpuHostSys,
+    AudioHostSys,
+} fails { std.sys.IoError, FormatError } {
+    let .Some(found) = vfs.read_audio_resource(resref)? else {
+        std.sys.Stdio.eprintln("klotor: audio resource not found: $resref")
+        return 1u8
+    }
+    let raw = found.0
+    let prov = found.1
+    let norm = normalize_miles_audio(raw)?
+    let payload = raw[norm.payload_offset..norm.payload_offset + norm.payload_len]
+
+    let info: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    if AudioHostSys.probe_info(payload, mut info) == 0u32 {
+        std.sys.Stdio.eprintln("klotor: FFmpeg failed to decode audio '$resref'")
+        return 1u8
+    }
+    std.sys.Stdio.write_out(
+        "Audio '$resref' ($prov): ${raw.len()}B, container=${norm.container}, stripped=${norm.header_stripped}B -> ${info[0]} Hz, ${info[1]} ch, ${info[2]} ms (${info[3]} frames)\n"
+    )?
+
+    let max_sec: u64 = try {
+        std.num.parse_u64(seconds_str)?
+    } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    if max_sec == 0u64 {
+        return 0u8
+    }
+
+    let _ok = AudioHostSys.init(0u32)
+    let bid = AudioHostSys.decode_buffer(payload, 0u32)
+    if bid != 0u32 {
+        let src = AudioHostSys.play_2d(bid, 0.85f32, 0u32)
+        let elapsed_ms: u64 = 0u64
+        let limit_ms = max_sec * 1000u64
+        while elapsed_ms < limit_ms && AudioHostSys.is_playing(src) != 0u32 {
+            GpuHostSys.sleep_ms(50u32)
+            elapsed_ms = elapsed_ms + 50u64
+        }
+        AudioHostSys.stop(src)
+    }
+    AudioHostSys.shutdown()
     0u8
 }

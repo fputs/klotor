@@ -1,0 +1,556 @@
+namespace klotor
+
+/// Maximum bone matrices per GPU-skinned sub-mesh (matches `shaders/skinned.vert`).
+pub const MAX_SKIN_BONES: u64 = 32u64
+
+/// Cached animation bank for a single model or supermodel.
+pub struct AnimModelBank {
+    pub supermodel: str
+    pub animations: Vec<MdlAnimation>
+}
+
+/// Supermodel-aware animation library resolving animations up an MDL's inheritance chain.
+pub struct AnimLibrary {
+    pub banks: Map<str, AnimModelBank>
+}
+
+/// Playback cursor & cross-fade state for an animated model instance.
+pub struct AnimPlayer {
+    pub current_anim: str
+    pub time: f32
+    pub looping: bool
+    pub speed: f32
+    pub prev_anim: str
+    pub prev_time: f32
+    pub blend_elapsed: f32
+    pub blend_duration: f32
+}
+
+/// Active `.lip` facial viseme blend sample for a head model.
+@derive(Copy, Show)
+pub struct LipOverlay {
+    pub shape_a: u8
+    pub shape_b: u8
+    pub blend: f32
+}
+
+/// Evaluated model-space transforms and animated alpha values for every node in an `MdlModel`.
+pub struct EvaluatedPose {
+    pub node_world: Vec<[f32; 16]>
+    pub node_alpha: Vec<f32>
+}
+
+/// Normalize a `(w, x, y, z)` quaternion.
+pub fn quat_normalize(w: f32, x: f32, y: f32, z: f32) -> [f32; 4] {
+    let len = std.f32.sqrt(w * w + x * x + y * y + z * z)
+    if len > 0.00001f32 {
+        [w / len, x / len, y / len, z / len]
+    } else {
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+    }
+}
+
+/// Spherical linear interpolation between two unit `(w, x, y, z)` quaternions along the shortest arc.
+pub fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let bw = b[0]
+    let bx = b[1]
+    let by = b[2]
+    let bz = b[3]
+    let dot = a[0] * bw + a[1] * bx + a[2] * by + a[3] * bz
+    if dot < 0.0f32 {
+        dot = -dot
+        bw = -bw
+        bx = -bx
+        by = -by
+        bz = -bz
+    }
+    if dot > 0.9995f32 {
+        return quat_normalize(
+            a[0] + (bw - a[0]) * t,
+            a[1] + (bx - a[1]) * t,
+            a[2] + (by - a[2]) * t,
+            a[3] + (bz - a[3]) * t,
+        )
+    }
+    let clamped = if dot > 1.0f32 { 1.0f32 } else { dot }
+    // acos(x) = atan2(sqrt(1 - x^2), x)
+    let sin_half = std.f64.sqrt(1.0 - clamped.to_f64() * clamped.to_f64())
+    let theta_0 = std.f64.atan2(sin_half, clamped.to_f64())
+    let theta = theta_0 * t.to_f64()
+    let sin_theta = std.f64.sin(theta)
+    let sin_theta_0 = std.f64.sin(theta_0)
+    let s1 = (sin_theta / sin_theta_0).to_f32()
+    let s0 = (std.f64.cos(theta) - clamped.to_f64() * (sin_theta / sin_theta_0)).to_f32()
+    quat_normalize(
+        s0 * a[0] + s1 * bw,
+        s0 * a[1] + s1 * bx,
+        s0 * a[2] + s1 * by,
+        s0 * a[3] + s1 * bz,
+    )
+}
+
+/// Exact inverse of an orthonormal rigid 4x4 column-major transform matrix.
+pub fn mat4_invert_rigid(m: [f32; 16]) -> [f32; 16] {
+    let r00 = m[0]; let r01 = m[4]; let r02 = m[8]
+    let r10 = m[1]; let r11 = m[5]; let r12 = m[9]
+    let r20 = m[2]; let r21 = m[6]; let r22 = m[10]
+    let tx = m[12]; let ty = m[13]; let tz = m[14]
+
+    let itx = -(r00 * tx + r10 * ty + r20 * tz)
+    let ity = -(r01 * tx + r11 * ty + r21 * tz)
+    let itz = -(r02 * tx + r12 * ty + r22 * tz)
+
+    [
+        r00, r01, r02, 0.0f32,
+        r10, r11, r12, 0.0f32,
+        r20, r21, r22, 0.0f32,
+        itx, ity, itz, 1.0f32,
+    ]
+}
+
+pub fn AnimLibrary.new() -> AnimLibrary {
+    AnimLibrary { banks: Map.new<str, AnimModelBank>() }
+}
+
+/// Register a parsed model's animations and load any missing supermodels in its inheritance chain.
+pub fn AnimLibrary.register_and_load_chain(
+    mut lib: AnimLibrary,
+    vfs: Vfs,
+    model_name: str,
+    supermodel: str,
+    move animations: Vec<MdlAnimation>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let low = ascii_lower(model_name)
+    let sup = ascii_lower(supermodel)
+    if lib.banks.get_view(low).is_none() {
+        lib.banks.insert(
+            low,
+            AnimModelBank {
+                supermodel: sup.clone(),
+                animations: move animations,
+            },
+        )
+    }
+    lib.ensure_supermodel_chain(vfs, sup)?
+}
+
+/// Load any uncached ancestor supermodels from VFS (up to depth 8, cycle-safe).
+pub fn AnimLibrary.ensure_supermodel_chain(
+    mut lib: AnimLibrary,
+    vfs: Vfs,
+    start_super: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = ascii_lower(start_super)
+    let steps: u32 = 0u32
+    while steps < 8u32 && cur != "" && cur != "null" {
+        if lib.banks.get_view(cur) is .Some(existing) {
+            cur = existing.supermodel.clone()
+            steps = steps + 1u32
+            continue
+        }
+        let .Some(mdl_bytes) = vfs.read_resource("${cur}.mdl")? else {
+            break
+        }
+        let parsed: Option<MdlModel> = try {
+            Option.Some(parse_mdl(mdl_bytes, [], vfs.profile)?)
+        } catch {
+            FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+        }
+        let .Some(m) = parsed else {
+            break
+        }
+        let next_sup = ascii_lower(m.supermodel)
+        lib.banks.insert(
+            cur,
+            AnimModelBank {
+                supermodel: next_sup.clone(),
+                animations: move m.animations,
+            },
+        )
+        cur = next_sup
+        steps = steps + 1u32
+    }
+}
+
+/// Resolve an animation clip by name walking `model_name -> supermodel -> ...`.
+/// Returns `(bank_key, anim_index, length, transition_time)`.
+pub fn AnimLibrary.find_clip(lib: AnimLibrary, model_name: str, anim_name: str) -> Option<(str, u64, f32, f32)> {
+    let target = ascii_lower(anim_name)
+    if target == "" {
+        return .None
+    }
+    let cur = ascii_lower(model_name)
+    let steps: u32 = 0u32
+    while steps < 8u32 && cur != "" && cur != "null" {
+        let .Some(bank) = lib.banks.get_view(cur) else {
+            return .None
+        }
+        for i in 0u64..bank.animations.len() {
+            if bank.animations[i].name == target {
+                return .Some((cur, i, bank.animations[i].length, bank.animations[i].transition_time))
+            }
+        }
+        cur = bank.supermodel.clone()
+        steps = steps + 1u32
+    }
+    .None
+}
+
+pub fn AnimPlayer.new(initial_anim: str, looping: bool) -> AnimPlayer {
+    AnimPlayer {
+        current_anim: ascii_lower(initial_anim),
+        time: 0.0f32,
+        looping,
+        speed: 1.0f32,
+        prev_anim: "",
+        prev_time: 0.0f32,
+        blend_elapsed: 0.0f32,
+        blend_duration: 0.0f32,
+    }
+}
+
+/// Switch animation with optional cross-fade over `blend_sec` seconds.
+pub fn AnimPlayer.play(mut player: AnimPlayer, anim_name: str, looping: bool, blend_sec: f32) {
+    let low = ascii_lower(anim_name)
+    if player.current_anim == low && player.looping == looping {
+        return
+    }
+    if blend_sec > 0.001f32 && player.current_anim != "" {
+        player.prev_anim = player.current_anim.clone()
+        player.prev_time = player.time
+        player.blend_elapsed = 0.0f32
+        player.blend_duration = blend_sec
+    } else {
+        player.prev_anim = ""
+        player.blend_duration = 0.0f32
+    }
+    player.current_anim = low
+    player.time = 0.0f32
+    player.looping = looping
+}
+
+/// Advance playback time by `dt` seconds given the resolved clip length.
+/// Returns `true` when a non-looping clip has reached its end.
+pub fn AnimPlayer.advance(mut player: AnimPlayer, dt: f32, clip_len: f32) -> bool {
+    let step = dt * player.speed
+    if player.blend_duration > 0.0f32 {
+        player.blend_elapsed = player.blend_elapsed + dt
+        if player.blend_elapsed >= player.blend_duration {
+            player.prev_anim = ""
+            player.blend_duration = 0.0f32
+        }
+    }
+    if clip_len <= 0.0001f32 {
+        return !player.looping
+    }
+    player.time = player.time + step
+    if player.looping {
+        while player.time >= clip_len {
+            player.time = player.time - clip_len
+        }
+        false
+    } else if player.time >= clip_len {
+        player.time = clip_len
+        true
+    } else {
+        false
+    }
+}
+
+priv fn sample_pos_keys(keys: [MdlKeyVec3], time: f32) -> [f32; 3] {
+    let n = keys.len()
+    if n == 1u64 || time <= keys[0].time {
+        return [keys[0].x, keys[0].y, keys[0].z]
+    }
+    let last = keys[n - 1u64]
+    if time >= last.time {
+        return [last.x, last.y, last.z]
+    }
+    for i in 0u64..(n - 1u64) {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        if time >= k0.time && time <= k1.time {
+            let span = k1.time - k0.time
+            let t = if span > 0.00001f32 { (time - k0.time) / span } else { 0.0f32 }
+            return [
+                k0.x + (k1.x - k0.x) * t,
+                k0.y + (k1.y - k0.y) * t,
+                k0.z + (k1.z - k0.z) * t,
+            ]
+        }
+    }
+    [last.x, last.y, last.z]
+}
+
+priv fn sample_orient_keys(keys: [MdlKeyQuat], time: f32) -> [f32; 4] {
+    let n = keys.len()
+    if n == 1u64 || time <= keys[0].time {
+        return quat_normalize(keys[0].w, keys[0].x, keys[0].y, keys[0].z)
+    }
+    let last = keys[n - 1u64]
+    if time >= last.time {
+        return quat_normalize(last.w, last.x, last.y, last.z)
+    }
+    for i in 0u64..(n - 1u64) {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        if time >= k0.time && time <= k1.time {
+            let span = k1.time - k0.time
+            let t = if span > 0.00001f32 { (time - k0.time) / span } else { 0.0f32 }
+            return quat_slerp(
+                quat_normalize(k0.w, k0.x, k0.y, k0.z),
+                quat_normalize(k1.w, k1.x, k1.y, k1.z),
+                t,
+            )
+        }
+    }
+    quat_normalize(last.w, last.x, last.y, last.z)
+}
+
+priv fn sample_f32_keys(keys: [MdlKeyF32], time: f32, default_val: f32) -> f32 {
+    let n = keys.len()
+    if n == 0u64 {
+        return default_val
+    }
+    if n == 1u64 || time <= keys[0].time {
+        return keys[0].val
+    }
+    let last = keys[n - 1u64]
+    if time >= last.time {
+        return last.val
+    }
+    for i in 0u64..(n - 1u64) {
+        let k0 = keys[i]
+        let k1 = keys[i + 1u64]
+        if time >= k0.time && time <= k1.time {
+            let span = k1.time - k0.time
+            let t = if span > 0.00001f32 { (time - k0.time) / span } else { 0.0f32 }
+            return k0.val + (k1.val - k0.val) * t
+        }
+    }
+    last.val
+}
+
+priv fn find_anim_node_idx(anim: MdlAnimation, node_name: str) -> Option<u64> {
+    for i in 0u64..anim.nodes.len() {
+        if anim.nodes[i].node_name == node_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_body_spine_node(name: str) -> bool {
+    name == "cutscenedummy"
+        || name == "rootdummy"
+        || name == "pelvis_g"
+        || name == "torso_g"
+        || name == "torsoupr_g"
+}
+
+/// Evaluate a model's node hierarchy using the active `AnimPlayer` clip (with cross-fade)
+/// and optional `.lip` facial viseme overlay (sampled from the `talk` animation).
+/// When `is_head_attachment` is true, spine/root nodes above `headhook` stay in bind pose so
+/// the body's `headhook` transform is never double-applied to the attached head.
+pub fn evaluate_model_pose(
+    model: MdlModel,
+    lib: AnimLibrary,
+    player: AnimPlayer,
+    lip_overlay: Option<LipOverlay>,
+    is_head_attachment: bool,
+) -> EvaluatedPose {
+    let n = model.nodes.len()
+    let local_pos = Vec.with_capacity<[f32; 3]>(n)
+    let local_rot = Vec.with_capacity<[f32; 4]>(n)
+    let local_scl = Vec.with_capacity<f32>(n)
+    let node_alpha = Vec.with_capacity<f32>(n)
+
+    for node in model.nodes {
+        local_pos.push(node.pos)
+        local_rot.push(quat_normalize(node.orient[0], node.orient[1], node.orient[2], node.orient[3]))
+        local_scl.push(1.0f32)
+        node_alpha.push(node.alpha)
+    }
+
+    // 1. Sample primary animation clip
+    let cur_clip = lib.find_clip(model.name, player.current_anim)
+    if cur_clip is .Some(cinfo) {
+        if lib.banks.get_view(cinfo.0) is .Some(bank) {
+            let anim = bank.animations[cinfo.1]
+            for i in 0u64..n {
+                if is_head_attachment && is_body_spine_node(model.nodes[i].name) {
+                    continue
+                }
+                if find_anim_node_idx(anim, model.nodes[i].name) is .Some(ai) {
+                    let an = anim.nodes[ai]
+                    if !an.pos_keys.is_empty() {
+                        let dp = sample_pos_keys(an.pos_keys.view_of(), player.time)
+                        let bp = model.nodes[i].pos
+                        local_pos[i] = [bp[0] + dp[0], bp[1] + dp[1], bp[2] + dp[2]]
+                    }
+                    if !an.orient_keys.is_empty() {
+                        local_rot[i] = sample_orient_keys(an.orient_keys.view_of(), player.time)
+                    }
+                    if !an.scale_keys.is_empty() {
+                        local_scl[i] = sample_f32_keys(an.scale_keys.view_of(), player.time, 1.0f32)
+                    }
+                    if !an.alpha_keys.is_empty() {
+                        node_alpha[i] = sample_f32_keys(an.alpha_keys.view_of(), player.time, node_alpha[i])
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Cross-fade from previous clip when transitioning
+    if player.blend_duration > 0.001f32 && player.prev_anim != "" {
+        let prev_clip = lib.find_clip(model.name, player.prev_anim)
+        if prev_clip is .Some(pinfo) {
+            if lib.banks.get_view(pinfo.0) is .Some(pbank) {
+                let panim = pbank.animations[pinfo.1]
+                let alpha = player.blend_elapsed / player.blend_duration
+                let t = if alpha < 0.0f32 { 0.0f32 } else if alpha > 1.0f32 { 1.0f32 } else { alpha }
+                for i in 0u64..n {
+                    if is_head_attachment && is_body_spine_node(model.nodes[i].name) {
+                        continue
+                    }
+                    if find_anim_node_idx(panim, model.nodes[i].name) is .Some(ai) {
+                        let an = panim.nodes[ai]
+                        if !an.pos_keys.is_empty() {
+                            let dp = sample_pos_keys(an.pos_keys.view_of(), player.prev_time)
+                            let bp = model.nodes[i].pos
+                            let pp: [f32; 3] = [bp[0] + dp[0], bp[1] + dp[1], bp[2] + dp[2]]
+                            let cp = local_pos[i]
+                            local_pos[i] = [
+                                pp[0] + (cp[0] - pp[0]) * t,
+                                pp[1] + (cp[1] - pp[1]) * t,
+                                pp[2] + (cp[2] - pp[2]) * t,
+                            ]
+                        }
+                        if !an.orient_keys.is_empty() {
+                            let pq = sample_orient_keys(an.orient_keys.view_of(), player.prev_time)
+                            local_rot[i] = quat_slerp(pq, local_rot[i], t)
+                        }
+                        if !an.alpha_keys.is_empty() {
+                            let pa = sample_f32_keys(an.alpha_keys.view_of(), player.prev_time, model.nodes[i].alpha)
+                            node_alpha[i] = pa + (node_alpha[i] - pa) * t
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Optional `.lip` facial viseme override sampled from the head/supermodel `talk` animation
+    if lip_overlay is .Some(lip) {
+        let talk_clip = lib.find_clip(model.name, "talk")
+        if talk_clip is .Some(tinfo) {
+            if lib.banks.get_view(tinfo.0) is .Some(tbank) {
+                let talk = tbank.animations[tinfo.1]
+                let sa = lip.shape_a.to_u64()
+                let sb = lip.shape_b.to_u64()
+                let bt = lip.blend
+                for i in 0u64..n {
+                    if find_anim_node_idx(talk, model.nodes[i].name) is .Some(ai) {
+                        let an = talk.nodes[ai]
+                        if !an.pos_keys.is_empty() {
+                            let ia = if sa < an.pos_keys.len() { sa } else { an.pos_keys.len() - 1u64 }
+                            let ib = if sb < an.pos_keys.len() { sb } else { an.pos_keys.len() - 1u64 }
+                            let ka = an.pos_keys[ia]
+                            let kb = an.pos_keys[ib]
+                            let bp = model.nodes[i].pos
+                            local_pos[i] = [
+                                bp[0] + ka.x + (kb.x - ka.x) * bt,
+                                bp[1] + ka.y + (kb.y - ka.y) * bt,
+                                bp[2] + ka.z + (kb.z - ka.z) * bt,
+                            ]
+                        }
+                        if !an.orient_keys.is_empty() {
+                            let ia = if sa < an.orient_keys.len() { sa } else { an.orient_keys.len() - 1u64 }
+                            let ib = if sb < an.orient_keys.len() { sb } else { an.orient_keys.len() - 1u64 }
+                            let ka = an.orient_keys[ia]
+                            let kb = an.orient_keys[ib]
+                            local_rot[i] = quat_slerp(
+                                quat_normalize(ka.w, ka.x, ka.y, ka.z),
+                                quat_normalize(kb.w, kb.x, kb.y, kb.z),
+                                bt,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Compose world transforms top-down (nodes are pushed in DFS parent-before-child order)
+    let node_world = Vec.with_capacity<[f32; 16]>(n)
+    for i in 0u64..n {
+        let p = local_pos[i]
+        let q = local_rot[i]
+        let s = local_scl[i]
+        let local_mat = mat4_from_pos_quat_scale(p[0], p[1], p[2], q[0], q[1], q[2], q[3], s)
+        let pidx = model.nodes[i].parent_idx
+        if pidx >= 0i32 && pidx.to_u64() < node_world.len() {
+            node_world.push(mat4_mul(node_world[pidx.to_u64()], local_mat))
+        } else {
+            node_world.push(local_mat)
+        }
+    }
+
+    EvaluatedPose { node_world, node_alpha }
+}
+
+/// Find the evaluated model-space transform of a named node (e.g. `"headhook"`).
+pub fn EvaluatedPose.find_node_mat(pose: EvaluatedPose, model: MdlModel, target_name: str) -> Option<[f32; 16]> {
+    let low = ascii_lower(target_name)
+    for i in 0u64..model.nodes.len() {
+        if model.nodes[i].name == low && i < pose.node_world.len() {
+            return .Some(pose.node_world[i])
+        }
+    }
+    .None
+}
+
+/// Build the GPU bone matrix palette (`count * 16` floats, max `MAX_SKIN_BONES`) for one skinned sub-mesh.
+/// Each entry in `sub.bone_node_nums` is a 0-based DFS index into `model.nodes`.
+/// Each matrix transforms a mesh-local vertex from bind pose into animated model space:
+/// `M[slot] = pose.node_world[bone] * inv(bind_world[bone]) * bind_world[skin_owner]`.
+pub fn build_skin_palette(
+    model: MdlModel,
+    pose: EvaluatedPose,
+    sub_idx: u64,
+    mut out_floats: Vec<f32>,
+) -> u32 {
+    out_floats.clear()
+    if sub_idx >= model.meshes.len() {
+        return 0u32
+    }
+    let sub = model.meshes[sub_idx]
+    let owner_idx = sub.owner_node_idx.to_u64()
+    let owner_bind = if owner_idx < model.nodes.len() {
+        model.nodes[owner_idx].bind_world
+    } else {
+        mat4_identity()
+    }
+
+    let count = if sub.bone_node_nums.len() > MAX_SKIN_BONES {
+        MAX_SKIN_BONES
+    } else {
+        sub.bone_node_nums.len()
+    }
+
+    for s in 0u64..count {
+        let bidx = sub.bone_node_nums[s].to_u64()
+        let mat = if bidx < model.nodes.len() && bidx < pose.node_world.len() {
+            let inv_bind = mat4_invert_rigid(model.nodes[bidx].bind_world)
+            mat4_mul(pose.node_world[bidx], mat4_mul(inv_bind, owner_bind))
+        } else {
+            owner_bind
+        }
+        for k in 0u64..16u64 {
+            out_floats.push(mat[k])
+        }
+    }
+
+    count.to_u32()
+}

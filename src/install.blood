@@ -82,7 +82,16 @@ pub fn resolve_rel_ci(base: str, rel_path: str) -> Option<str> needs { std.sys.F
     .Some(cur_dir)
 }
 
-/// Probe default Steam install locations for KotOR 2 when `--game` is omitted.
+/// Helper: join multiple path segments portably using `std.path.join`.
+priv fn join_segments(base: str, segs: [str]) -> str {
+    let cur = base.clone()
+    for s in segs {
+        cur = std.path.join(cur, s)
+    }
+    cur
+}
+
+/// Probe default Linux and Windows install locations for KotOR 2 when `--game` is omitted.
 pub fn discover_default_game_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let env_dir = std.sys.Env.var("KLOTOR_KOTOR2_DIR")
     if env_dir is .Some(p) {
@@ -90,13 +99,34 @@ pub fn discover_default_game_dir() -> Option<str> needs { std.sys.Env, std.sys.F
             return .Some(p)
         }
     }
-    let .Some(home) = std.sys.Env.var("HOME") else {
-        return .None
+
+    let candidates = Vec.new<str>()
+
+    // Linux Steam default locations
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home != "" {
+            candidates.push(join_segments(home, [".local", "share", "Steam", "steamapps", "common", "Knights of the Old Republic II"]))
+            candidates.push(join_segments(home, [".steam", "steam", "steamapps", "common", "Knights of the Old Republic II"]))
+        }
     }
-    let candidates: Vec<str> = [
-        std.path.join(home, ".local/share/Steam/steamapps/common/Knights of the Old Republic II"),
-        std.path.join(home, ".steam/steam/steamapps/common/Knights of the Old Republic II"),
-    ]
+
+    // Windows Steam, GOG Galaxy, and LucasArts default locations
+    if std.sys.Env.var("ProgramFiles(x86)") is .Some(pf86) {
+        if pf86 != "" {
+            candidates.push(join_segments(pf86, ["Steam", "steamapps", "common", "Knights of the Old Republic II"]))
+            candidates.push(join_segments(pf86, ["GOG Galaxy", "Games", "Star Wars - KotOR2"]))
+            candidates.push(join_segments(pf86, ["LucasArts", "SWKotOR2"]))
+        }
+    }
+    if std.sys.Env.var("ProgramFiles") is .Some(pf) {
+        if pf != "" {
+            candidates.push(join_segments(pf, ["Steam", "steamapps", "common", "Knights of the Old Republic II"]))
+            candidates.push(join_segments(pf, ["LucasArts", "SWKotOR2"]))
+        }
+    }
+    candidates.push("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Knights of the Old Republic II")
+    candidates.push("C:\\GOG Games\\Star Wars - KotOR2")
+
     for c in candidates {
         let ok = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
         if ok {
@@ -124,7 +154,7 @@ pub fn inspect_mod_dir(name: str, dir: str) -> Option<ModLayerInfo> needs { std.
     })
 }
 
-/// Auto-detect Steam Workshop TSLRCM (`485537937`) sibling to a Steam KotOR 2 install.
+/// Auto-detect Steam Workshop TSLRCM (`485537937`) sibling to a Steam KotOR 2 install (Linux or Windows).
 pub fn discover_workshop_tslrcm(root_dir: str) -> Option<ModLayerInfo> needs { std.sys.Env, std.sys.Fs } {
     let env_mod = std.sys.Env.var("KLOTOR_TSLRCM_DIR")
     if env_mod is .Some(p) {
@@ -140,7 +170,7 @@ pub fn discover_workshop_tslrcm(root_dir: str) -> Option<ModLayerInfo> needs { s
         std.NotFound { .. } => Option.None
     }
     if maybe_steamapps is .Some(steamapps) {
-        let ws = std.path.join(steamapps, "workshop/content/208580/485537937")
+        let ws = join_segments(steamapps, ["workshop", "content", "208580", "485537937"])
         let info = inspect_mod_dir("TSLRCM (Workshop 485537937)", ws)
         if info.is_some() {
             return info
@@ -158,7 +188,7 @@ pub fn verify_kotor2_install(game_arg: str, explicit_mod: str) -> VerifiedInstal
         game_arg.clone()
     } else {
         let .Some(found) = discover_default_game_dir() else {
-            fail .NotFound("No KotOR 2 directory specified or found in default Steam paths (pass --game <path>)")
+            fail .NotFound("No KotOR 2 directory specified or found in default Steam/GOG paths (pass --game <path>)")
         }
         found
     }

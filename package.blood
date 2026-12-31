@@ -4,12 +4,20 @@ Package {
     ffi: .Some {
         value: Ffi {
             symbols: ["kl_*"]
-            linux: Link {
+            common: Link {
                 c_sources: [
                     "c_host/kl_gpu.c",
+                    "c_host/kl_audio.c",
+                    "c_host/kl_video.c",
                 ]
-                c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-D_POSIX_C_SOURCE=200809L"]
-                libs: ["SDL3", "m"]
+            }
+            linux: Link {
+                c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-Wvla", "-D_POSIX_C_SOURCE=200809L"]
+                libs: ["SDL3", "openal", "avformat", "avcodec", "avutil", "swresample", "swscale", "m"]
+            }
+            windows: Link {
+                c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-Wvla"]
+                libs: ["SDL3", "OpenAL32", "avformat", "avcodec", "avutil", "swresample", "swscale"]
             }
         }
     }

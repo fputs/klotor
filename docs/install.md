@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Locates a user-owned KotOR 2 installation, detects its platform layout, verifies required game archives exist without mutating disk state, and discovers mod overlay directories (such as Steam Workshop TSLRCM `485537937`).
+Locates a user-owned KotOR 2 installation on Linux or Windows, detects its layout, verifies required game archives exist without mutating disk state, and discovers mod overlay directories (such as Steam Workshop TSLRCM `485537937`).
 
 ## Key Types
 
@@ -13,7 +13,7 @@ Locates a user-owned KotOR 2 installation, detects its platform layout, verifies
 
 ## Design & Lookup Behavior
 
-- **Case-insensitive filesystem probing:** `find_child_ci` tries a direct lowercase path check first, then falls back to scanning `std.sys.Fs.list(dir)` comparing `ascii_lower(entry.name)`. `resolve_rel_ci` walks slash/backslash-separated relative paths component by component. This allows identical handling of lowercase Linux Aspyr paths (`texturepacks/swpc_tex_tpa.erf`) and mixed-case Windows/GOG paths (`TexturePacks/swpc_tex_tpa.erf`).
-- **Default discovery (`discover_default_game_dir`):** Checks `KLOTOR_KOTOR2_DIR`, then `$HOME/.local/share/Steam/steamapps/common/Knights of the Old Republic II` and `$HOME/.steam/steam/steamapps/common/Knights of the Old Republic II`.
+- **Case-insensitive filesystem probing:** `find_child_ci` tries a direct lowercase path check first, then falls back to scanning `std.sys.Fs.list(dir)` comparing `ascii_lower(entry.name)`. `resolve_rel_ci` walks slash/backslash-separated relative paths component by component using `std.path.join`. This handles lowercase Linux Aspyr paths (`texturepacks/swpc_tex_tpa.erf`) and mixed-case Windows/GOG paths (`TexturePacks/swpc_tex_tpa.erf`) identically.
+- **Default discovery (`discover_default_game_dir`):** Checks `KLOTOR_KOTOR2_DIR`, then Linux Steam paths (`$HOME/.local/share/Steam/...`, `$HOME/.steam/steam/...`), then Windows Steam (`%ProgramFiles(x86)%\Steam\...`, `%ProgramFiles%\Steam\...`), GOG Galaxy (`%ProgramFiles(x86)%\GOG Galaxy\Games\Star Wars - KotOR2`, `C:\GOG Games\Star Wars - KotOR2`), and classic LucasArts (`SWKotOR2`) paths.
 - **Ownership markers (`verify_kotor2_install`):** Requires `chitin.key`, `dialog.tlk`, `data/2da.bif`, `data/models.bif`, `data/lightmaps.bif`, `modules/101per.rim`, and `texturepacks/swpc_tex_tpa.erf` to exist under `data_dir`.
-- **Mod discovery (`discover_workshop_tslrcm`):** Uses `--mod` if provided, otherwise checks `KLOTOR_TSLRCM_DIR`, then probes `<steamapps>/workshop/content/208580/485537937` relative to the Steam game root.
+- **Mod discovery (`discover_workshop_tslrcm`):** Uses `--mod` if provided, otherwise checks `KLOTOR_TSLRCM_DIR`, then probes `<steamapps>/workshop/content/208580/485537937` relative to the Steam game root using portable path joins.

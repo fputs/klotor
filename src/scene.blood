@@ -1,6 +1,6 @@
 namespace klotor
 
-/// One GPU-uploaded drawable mesh instance placed in world space.
+/// One GPU-uploaded static drawable mesh instance placed in world space.
 pub struct SceneDrawItem {
     pub mesh_id: u32
     pub diffuse_tex: u32
@@ -10,7 +10,14 @@ pub struct SceneDrawItem {
     pub is_walkmesh: bool
 }
 
-/// Loaded 3D module scene ready to render via `GpuHostSys`.
+/// Options controlling module scene assembly.
+pub struct SceneLoadOptions {
+    pub module_name: str
+    pub spawn_party: bool
+    pub pc_appearance: str
+}
+
+/// Loaded 3D module scene ready to simulate and render via `GpuHostSys` + `AudioHostSys`.
 pub struct LoadedScene {
     pub module_name: str
     pub spawn_x: f32
@@ -20,8 +27,12 @@ pub struct LoadedScene {
     pub room_count: u64
     pub placeable_count: u64
     pub door_count: u64
+    pub npc_count: u64
+    pub trigger_count: u64
+    pub sound_emitter_count: u64
     pub texture_count: u64
     pub draw_items: Vec<SceneDrawItem>
+    pub world: WorldState
 }
 
 priv fn make_translation_yaw_mat4(x: f32, y: f32, z: f32, yaw: f32) -> [f32; 16] {
@@ -44,14 +55,14 @@ priv fn load_or_cache_texture(
     vfs: Vfs,
     name: str,
     fallback_tex: u32,
-    mut cache: Map<str, (u32, u32)>,
-) -> (u32, u32) needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
+    mut cache: Map<str, (u32, u32, bool)>,
+) -> (u32, u32, bool) needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
     let low = ascii_lower(name)
     if low == "" || low == "null" {
-        return (fallback_tex, 0u32)
+        return (fallback_tex, 0u32, false)
     }
-    if cache.get_view(low.clone()) is .Some(entry) {
-        return (entry.0, entry.1)
+    if cache.get_view(low) is .Some(entry) {
+        return (entry.0, entry.1, entry.2)
     }
 
     // Prefer `.tga` override, then `.tpc`.
@@ -74,13 +85,63 @@ priv fn load_or_cache_texture(
             } else if tex.is_decal && !tex.has_envmap {
                 tflags = tflags | 64u32
             }
-            cache.insert(move low, (tid, tflags))
-            return (tid, tflags)
+            // Only textures with an actual alpha channel (DXT5/RGBA8, not envmap-masked) can be alpha-blended via `transparency_hint`.
+            let has_translucency_alpha = tex.encoding == 4u8 && !tex.has_envmap
+            cache.insert(move low, (tid, tflags, has_translucency_alpha))
+            return (tid, tflags, has_translucency_alpha)
         }
     }
 
-    cache.insert(move low, (fallback_tex, 0u32))
-    (fallback_tex, 0u32)
+    cache.insert(move low, (fallback_tex, 0u32, false))
+    (fallback_tex, 0u32, false)
+}
+
+/// Decode and cache a KotOR audio resource onto `AudioHostSys`, stripping Miles headers cleanly.
+pub fn load_or_cache_audio(
+    vfs: Vfs,
+    resref: str,
+    force_mono: bool,
+    mut cache: Map<str, u32>,
+) -> u32 needs { std.sys.Fs, AudioHostSys, KlLog } fails { std.sys.IoError } {
+    let stem = file_stem_lower(resref)
+    if stem == "" || stem == "null" {
+        return 0u32
+    }
+    let key = if force_mono { "${stem}:m" } else { "${stem}:s" }
+    if cache.get_view(key) is .Some(bid) {
+        return bid.to_owned()
+    }
+
+    let .Some(found) = vfs.read_audio_resource(stem)? else {
+        kl_log_debug("audio.load", "missing audio resource", [.Str { key: "resref", val: stem }])
+        cache.insert(move key, 0u32)
+        return 0u32
+    }
+    let raw = found.0
+    let norm: Option<NormalizedAudio> = try {
+        Option.Some(normalize_miles_audio(raw)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+    let .Some(info) = norm else {
+        kl_log_warn("audio.load", "failed to normalize Miles audio header", [.Str { key: "resref", val: stem }])
+        cache.insert(move key, 0u32)
+        return 0u32
+    }
+    let payload = raw[info.payload_offset..info.payload_offset + info.payload_len]
+    let bid = AudioHostSys.decode_buffer(payload, if force_mono { 1u32 } else { 0u32 })
+    kl_log_debug(
+        "audio.decode",
+        "decoded audio buffer",
+        [
+            .Str { key: "resref", val: stem },
+            .UInt { key: "stripped_bytes", val: info.header_stripped },
+            .Bool { key: "mono", val: force_mono },
+            .UInt { key: "buf_id", val: bid.to_u64() },
+        ],
+    )
+    cache.insert(move key, bid)
+    bid
 }
 
 priv fn append_mdl_to_scene(
@@ -89,8 +150,9 @@ priv fn append_mdl_to_scene(
     model_mat: [f32; 16],
     white_tex: u32,
     grey_tex: u32,
-    mut tex_cache: Map<str, (u32, u32)>,
+    mut tex_cache: Map<str, (u32, u32, bool)>,
     mut draw_items: Vec<SceneDrawItem>,
+    mut walkmesh: WalkmeshWorld,
 ) -> bool needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
     let low = ascii_lower(model_name)
     let .Some(mdl_bytes) = vfs.read_resource("${low}.mdl")? else {
@@ -107,6 +169,9 @@ priv fn append_mdl_to_scene(
     }
 
     for sub in move model.meshes {
+        if sub.alpha <= 0.001f32 {
+            continue
+        }
         let vcnt = (sub.vertices.len() / 10u64).to_u32()
         let icnt = sub.indices.len().to_u32()
         if vcnt == 0u32 || icnt == 0u32 {
@@ -120,14 +185,17 @@ priv fn append_mdl_to_scene(
         let lm_res = if sub.has_lightmap {
             load_or_cache_texture(vfs, sub.lightmap_tex, white_tex, mut tex_cache)?
         } else {
-            (white_tex, 0u32)
+            (white_tex, 0u32, false)
         }
-        let mesh_alpha_flag: u32 = if sub.transparency_hint > 0u32 && (diff_res.1 & 32u32) == 0u32 {
+        let mesh_alpha_flag: u32 = if ((sub.transparency_hint > 0u32 && diff_res.2) || sub.alpha < 0.999f32) && (diff_res.1 & 34u32) == 0u32 {
             64u32
         } else {
             0u32
         }
         let flags: u32 = (if sub.has_lightmap { 1u32 } else { 0u32 }) | diff_res.1 | mesh_alpha_flag
+        if (flags & 96u32) == 0u32 {
+            walkmesh.add_camera_collider(sub.vertices.view_of(), sub.indices.view_of(), model_mat)
+        }
         draw_items.push(SceneDrawItem {
             mesh_id,
             diffuse_tex: diff_res.0,
@@ -140,12 +208,103 @@ priv fn append_mdl_to_scene(
     true
 }
 
+/// Upload an animated / GPU-skinned model and register its supermodel animation chain in `anim_lib`.
+priv fn upload_dynamic_model(
+    vfs: Vfs,
+    model_name: str,
+    tex_override: str,
+    white_tex: u32,
+    grey_tex: u32,
+    mut tex_cache: Map<str, (u32, u32, bool)>,
+    mut anim_lib: AnimLibrary,
+) -> Option<UploadedDynamicModel> needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
+    let low = ascii_lower(model_name)
+    if low == "" || low == "null" {
+        return .None
+    }
+    let .Some(mdl_bytes) = vfs.read_resource("${low}.mdl")? else {
+        return .None
+    }
+    let mdx_bytes = vfs.read_resource("${low}.mdx")? ?? []
+    let parsed: Option<MdlModel> = try {
+        Option.Some(parse_mdl(mdl_bytes, mdx_bytes, vfs.profile)?)
+    } catch {
+        FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None
+    }
+    let .Some(model) = parsed else {
+        return .None
+    }
+
+    // Move animations into `anim_lib` and ensure ancestor supermodel clips are loaded.
+    let anims = Vec.new<MdlAnimation>()
+    while !model.animations.is_empty() {
+        let a = try { model.animations.pop()? } catch { std.NotFound { .. } => break }
+        anims.push(move a)
+    }
+    anim_lib.register_and_load_chain(vfs, model.name, model.supermodel, move anims)?
+
+    let ov = ascii_lower(tex_override)
+    let gpu_meshes = Vec.with_capacity<DynamicSubMesh>(model.meshes.len())
+    for si in 0u64..model.meshes.len() {
+        let sub = model.meshes[si]
+        let icnt = sub.indices.len().to_u32()
+        if icnt == 0u32 {
+            continue
+        }
+        let mesh_id = if sub.is_skinned && !sub.skin_vertices.is_empty() {
+            let vcnt = (sub.skin_vertices.len() / 18u64).to_u32()
+            GpuHostSys.upload_skinned_mesh(sub.skin_vertices.view_of(), vcnt, sub.indices.view_of(), icnt)
+        } else {
+            let vcnt = (sub.local_vertices.len() / 10u64).to_u32()
+            GpuHostSys.upload_mesh(sub.local_vertices.view_of(), vcnt, sub.indices.view_of(), icnt)
+        }
+        if mesh_id == 0u32 {
+            continue
+        }
+
+        let diff_res = if ov != "" && ov != "null" && sub.is_skinned {
+            load_or_cache_texture(vfs, ov, grey_tex, mut tex_cache)?
+        } else {
+            load_or_cache_texture(vfs, sub.diffuse_tex, grey_tex, mut tex_cache)?
+        }
+        let lm_res = if sub.has_lightmap {
+            load_or_cache_texture(vfs, sub.lightmap_tex, white_tex, mut tex_cache)?
+        } else {
+            (white_tex, 0u32, false)
+        }
+        let mesh_alpha_flag: u32 = if ((sub.transparency_hint > 0u32 && diff_res.2) || sub.alpha < 0.999f32) && (diff_res.1 & 34u32) == 0u32 {
+            64u32
+        } else {
+            0u32
+        }
+        let flags: u32 = (if sub.has_lightmap { 1u32 } else { 0u32 }) | diff_res.1 | mesh_alpha_flag
+        gpu_meshes.push(DynamicSubMesh {
+            mesh_id,
+            is_skinned: sub.is_skinned,
+            owner_node_idx: sub.owner_node_idx,
+            sub_idx: si,
+            diffuse_tex: diff_res.0,
+            lightmap_tex: lm_res.0,
+            flags,
+        })
+    }
+
+    if gpu_meshes.is_empty() {
+        return .None
+    }
+    .Some(UploadedDynamicModel { model, gpu_meshes })
+}
+
 priv fn append_wok_to_scene(
     vfs: Vfs,
     room_name: str,
+    room_x: f32,
+    room_y: f32,
+    room_z: f32,
     model_mat: [f32; 16],
     white_tex: u32,
     mut draw_items: Vec<SceneDrawItem>,
+    mut walkmesh: WalkmeshWorld,
 ) needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
     let low = ascii_lower(room_name)
     let .Some(wok_bytes) = vfs.read_resource("${low}.wok")? else {
@@ -211,6 +370,15 @@ priv fn append_wok_to_scene(
         }
     }
 
+    // Area `.wok` files (`walkmesh_type == 1`) store pre-transformed world-space vertices & AABBs;
+    // object walkmeshes (`walkmesh_type == 0`) store model-local vertices.
+    let wok_mat = if wok.walkmesh_type == 1u32 { mat4_identity() } else { model_mat }
+    let (wx, wy, wz) = if wok.walkmesh_type == 1u32 {
+        (0.0f32, 0.0f32, 0.0f32)
+    } else {
+        (room_x, room_y, room_z)
+    }
+
     if !w_idx.is_empty() {
         let mid = GpuHostSys.upload_mesh(w_verts.view_of(), (w_verts.len() / 10u64).to_u32(), w_idx.view_of(), w_idx.len().to_u32())
         if mid != 0u32 {
@@ -218,8 +386,8 @@ priv fn append_wok_to_scene(
                 mesh_id: mid,
                 diffuse_tex: white_tex,
                 lightmap_tex: white_tex,
-                model_mat,
-                flags: 4u32 | 8u32, // wireframe + walkable
+                model_mat: wok_mat,
+                flags: 4u32 | 8u32,
                 is_walkmesh: true,
             })
         }
@@ -231,29 +399,153 @@ priv fn append_wok_to_scene(
                 mesh_id: mid,
                 diffuse_tex: white_tex,
                 lightmap_tex: white_tex,
-                model_mat,
-                flags: 4u32, // wireframe + non-walkable
+                model_mat: wok_mat,
+                flags: 4u32,
                 is_walkmesh: true,
             })
         }
     }
+
+    walkmesh.rooms.push(WalkRoom {
+        world_x: wx,
+        world_y: wy,
+        world_z: wz,
+        wok,
+    })
 }
 
-/// Load a complete KotOR 2 module (rooms + walkmeshes + placeables + doors) onto the GPU.
-pub fn load_module_scene(vfs: Vfs, module_name: str) -> LoadedScene needs {
+/// Resolve body model, optional body texture override, and optional head model from `appearance.2da` + `heads.2da`.
+priv fn resolve_appearance_models(
+    app_2da: TwoDaTable,
+    heads_2da: Option<TwoDaTable>,
+    app_id: u64,
+) -> (str, str, str) {
+    let mtype = ascii_lower(app_2da.cell(app_id, "modeltype") ?? "")
+    let body_model = if mtype == "b" {
+        app_2da.cell(app_id, "modelb") ?? (app_2da.cell(app_id, "modela") ?? (app_2da.cell(app_id, "race") ?? ""))
+    } else {
+        app_2da.cell(app_id, "race") ?? (app_2da.cell(app_id, "modela") ?? "")
+    }
+    let body_tex = if mtype == "b" {
+        app_2da.cell(app_id, "texb") ?? (app_2da.cell(app_id, "texa") ?? "")
+    } else {
+        app_2da.cell(app_id, "racetex") ?? ""
+    }
+
+    let head_model = ""
+    if heads_2da is .Some(h2da) {
+        if app_2da.cell(app_id, "normalhead") is .Some(hstr) {
+            let hid: Option<u64> = try {
+                Option.Some(std.num.parse_u64(hstr)?)
+            } catch {
+                std.Malformed { .. } => Option.None
+                std.Overflow { .. } => Option.None
+            }
+            if hid is .Some(hrow) {
+                head_model = h2da.cell(hrow, "head") ?? ""
+            }
+        }
+    }
+
+    (body_model, body_tex, head_model)
+}
+
+priv struct ActorModelSpec {
+    name: str
+    body_mdl: str
+    body_tex: str
+    head_mdl: str
+}
+
+priv fn spawn_actor_from_models(
+    vfs: Vfs,
+    spec: ActorModelSpec,
+    is_player: bool,
+    is_party: bool,
+    party_slot: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    white_tex: u32,
+    grey_tex: u32,
+    mut tex_cache: Map<str, (u32, u32, bool)>,
+    mut anim_lib: AnimLibrary,
+    walkmesh: WalkmeshWorld,
+) -> Option<WorldActor> needs { std.sys.Fs, GpuHostSys } fails { std.sys.IoError } {
+    let .Some(body) = upload_dynamic_model(vfs, spec.body_mdl, spec.body_tex, white_tex, grey_tex, mut tex_cache, mut anim_lib)? else {
+        return .None
+    }
+    let head: Option<UploadedDynamicModel> = if spec.head_mdl != "" {
+        upload_dynamic_model(vfs, spec.head_mdl, "", white_tex, grey_tex, mut tex_cache, mut anim_lib)?
+    } else {
+        Option.None
+    }
+
+    let floor_z = if walkmesh.sample_floor(x, y, z) is .Some(hit) { hit.z } else { z }
+    let idle = resolve_first_anim(anim_lib, body.model.name, ["pause1", "cpause1"], "pause1")
+    let anim = AnimPlayer.new(idle, true)
+    let head_anim = AnimPlayer.new("pause1", true)
+
+    .Some(WorldActor {
+        name: spec.name.clone(),
+        is_player,
+        is_party,
+        party_slot,
+        body,
+        head,
+        anim,
+        head_anim,
+        x,
+        y,
+        z: floor_z,
+        yaw,
+        radius: 0.42f32,
+        walk_speed: 2.6f32,
+        run_speed: 5.4f32,
+        active_lip: .None,
+        lip_audio_src: 0u32,
+        lip_time: 0.0f32,
+    })
+}
+
+priv fn load_optional_2da(vfs: Vfs, name: str) -> Option<TwoDaTable> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if vfs.read_resource(name)? is .Some(b) {
+        try { Option.Some(parse_2da(b)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+    } else {
+        .None
+    }
+}
+
+/// Load a complete KotOR 2 module (rooms, walkmeshes, placeables, interactive animated doors,
+/// NPCs, Player Character + party, triggers, and OpenAL ambient/3D audio) onto the GPU and audio host.
+pub fn load_module_scene(vfs: Vfs, opts: SceneLoadOptions) -> LoadedScene needs {
     std.sys.Fs,
     GpuHostSys,
+    AudioHostSys,
+    KlLog,
 } fails { std.sys.IoError, FormatError } {
-    let mod_low = ascii_lower(module_name)
+    let mod_low = ascii_lower(opts.module_name)
+    kl_log_info("scene.load", "loading module scene", [.Str { key: "module", val: mod_low.clone() }])
     let white_tex = upload_solid_color_tex(255u8, 255u8, 255u8, 255u8)
     let grey_tex = upload_solid_color_tex(180u8, 185u8, 195u8, 255u8)
-    let tex_cache = Map.new<str, (u32, u32)>()
+    let tex_cache = Map.new<str, (u32, u32, bool)>()
+    let audio_cache = Map.new<str, u32>()
     let draw_items = Vec.new<SceneDrawItem>()
+
+    let walkmesh = WalkmeshWorld.new()
+    let anim_lib = AnimLibrary.new()
+    let actors = Vec.new<WorldActor>()
+    let doors = Vec.new<WorldDoor>()
+    let triggers = Vec.new<WorldTrigger>()
+    let sound_emitters = Vec.new<WorldSoundEmitter>()
+    let music_src: u32 = 0u32
+    let ambient_src: u32 = 0u32
 
     // 1. Resolve spawn point from `module.ifo` (fallback to first room if absent).
     let spawn_x: f32 = 0.0f32
     let spawn_y: f32 = 0.0f32
-    let spawn_z: f32 = 1.7f32
+    let spawn_z: f32 = 0.0f32
     let spawn_yaw: f32 = 0.0f32
     let has_spawn = false
 
@@ -263,7 +555,7 @@ pub fn load_module_scene(vfs: Vfs, module_name: str) -> LoadedScene needs {
             if ifo.get_f32(0u32, "Mod_Entry_X") is .Some(ex) {
                 spawn_x = ex
                 spawn_y = ifo.get_f32(0u32, "Mod_Entry_Y") ?? 0.0f32
-                spawn_z = (ifo.get_f32(0u32, "Mod_Entry_Z") ?? 0.0f32) + 1.65f32
+                spawn_z = ifo.get_f32(0u32, "Mod_Entry_Z") ?? 0.0f32
                 let dx = ifo.get_f32(0u32, "Mod_Entry_Dir_X") ?? 1.0f32
                 let dy = ifo.get_f32(0u32, "Mod_Entry_Dir_Y") ?? 0.0f32
                 spawn_yaw = std.f64.atan2(dy.to_f64(), dx.to_f64()).to_f32()
@@ -280,34 +572,134 @@ pub fn load_module_scene(vfs: Vfs, module_name: str) -> LoadedScene needs {
             if !has_spawn {
                 spawn_x = room.x
                 spawn_y = room.y
-                spawn_z = room.z + 2.0f32
+                spawn_z = room.z
                 has_spawn = true
             }
             let mat = make_translation_yaw_mat4(room.x, room.y, room.z, 0.0f32)
-            if append_mdl_to_scene(vfs, room.model, mat, white_tex, grey_tex, mut tex_cache, mut draw_items)? {
+            if append_mdl_to_scene(vfs, room.model, mat, white_tex, grey_tex, mut tex_cache, mut draw_items, mut walkmesh)? {
                 room_count = room_count + 1u64
             }
-            append_wok_to_scene(vfs, room.model, mat, white_tex, mut draw_items)?
+            append_wok_to_scene(vfs, room.model, room.x, room.y, room.z, mat, white_tex, mut draw_items, mut walkmesh)?
         }
     }
 
-    // 3. Load static placeables and doors from `<module>.git` + `placeables.2da` / `genericdoors.2da`.
+    // Snap spawn floor height to the walkmesh when available.
+    if walkmesh.sample_floor(spawn_x, spawn_y, spawn_z) is .Some(hit) {
+        spawn_z = hit.z
+    }
+
+    // 3. Load 2DA reference tables.
+    let placeables_2da = load_optional_2da(vfs, "placeables.2da")?
+    let doors_2da = load_optional_2da(vfs, "genericdoors.2da")?
+    let objsnds_2da = load_optional_2da(vfs, "placeableobjsnds.2da")?
+    let app_2da = load_optional_2da(vfs, "appearance.2da")?
+    let heads_2da = load_optional_2da(vfs, "heads.2da")?
+    let music_2da = load_optional_2da(vfs, "ambientmusic.2da")?
+    let ambient_2da = load_optional_2da(vfs, "ambientsound.2da")?
+
+    // 4. Spawn Player Character (actor 0) and up to 2 party companions at `module.ifo` entry.
+    let pc_body = "pfbbl"
+    let pc_tex = ""
+    let pc_head = "pfhc01"
+    if opts.pc_appearance != "" {
+        if app_2da is .Some(a2da) {
+            let pid_opt: Option<u64> = try {
+                Option.Some(std.num.parse_u64(opts.pc_appearance)?)
+            } catch {
+                std.Malformed { .. } => Option.None
+                std.Overflow { .. } => Option.None
+            }
+            if pid_opt is .Some(pid) {
+                let resolved = resolve_appearance_models(a2da, heads_2da, pid)
+                if resolved.0 != "" {
+                    pc_body = resolved.0
+                    pc_tex = resolved.1
+                    pc_head = resolved.2
+                }
+            }
+        }
+    }
+
+    let pc_facing = spawn_yaw - 1.5707963f32
+    if spawn_actor_from_models(
+        vfs,
+        ActorModelSpec { name: "Exile (PC)", body_mdl: pc_body, body_tex: pc_tex, head_mdl: pc_head },
+        true,
+        false,
+        0u32,
+        spawn_x,
+        spawn_y,
+        spawn_z,
+        pc_facing,
+        white_tex,
+        grey_tex,
+        mut tex_cache,
+        mut anim_lib,
+        walkmesh,
+    )? is .Some(pc) {
+        actors.push(move pc)
+    }
+
+    if opts.spawn_party {
+        let fx = std.f64.cos(spawn_yaw.to_f64()).to_f32()
+        let fy = std.f64.sin(spawn_yaw.to_f64()).to_f32()
+        let rx = fy
+        let ry = -fx
+
+        // Companion 1: Kreia
+        let k_x = spawn_x - fx * 1.4f32 - rx * 0.9f32
+        let k_y = spawn_y - fy * 1.4f32 - ry * 0.9f32
+        if spawn_actor_from_models(
+            vfs,
+            ActorModelSpec { name: "Kreia", body_mdl: "p_kreiabb", body_tex: "", head_mdl: "p_kreiah" },
+            false,
+            true,
+            0u32,
+            k_x,
+            k_y,
+            spawn_z,
+            pc_facing,
+            white_tex,
+            grey_tex,
+            mut tex_cache,
+            mut anim_lib,
+            walkmesh,
+        )? is .Some(comp1) {
+            actors.push(move comp1)
+        }
+
+        // Companion 2: Atton
+        let a_x = spawn_x - fx * 1.4f32 + rx * 0.9f32
+        let a_y = spawn_y - fy * 1.4f32 + ry * 0.9f32
+        if spawn_actor_from_models(
+            vfs,
+            ActorModelSpec { name: "Atton", body_mdl: "p_attonbb", body_tex: "", head_mdl: "p_attonh" },
+            false,
+            true,
+            1u32,
+            a_x,
+            a_y,
+            spawn_z,
+            pc_facing,
+            white_tex,
+            grey_tex,
+            mut tex_cache,
+            mut anim_lib,
+            walkmesh,
+        )? is .Some(comp2) {
+            actors.push(move comp2)
+        }
+    }
+
+    // 5. Parse `<module>.git` for Placeables, Interactive Doors, Creatures, Triggers, Sounds & AreaProperties.
     let placeable_count: u64 = 0u64
     let door_count: u64 = 0u64
-    let placeables_2da: Option<TwoDaTable> = if vfs.read_resource("placeables.2da")? is .Some(b) {
-        try { Option.Some(parse_2da(b)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
-    } else {
-        Option.None
-    }
-    let doors_2da: Option<TwoDaTable> = if vfs.read_resource("genericdoors.2da")? is .Some(b) {
-        try { Option.Some(parse_2da(b)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
-    } else {
-        Option.None
-    }
+    let npc_count: u64 = 0u64
 
     if vfs.read_resource("${mod_low}.git")? is .Some(git_bytes) {
         let git = parse_gff(git_bytes)?
 
+        // 5a. Static Placeables
         if placeables_2da is .Some(p2da) {
             let plist = git.get_list(0u32, "Placeable List")
             for si in plist {
@@ -322,12 +714,13 @@ pub fn load_module_scene(vfs: Vfs, module_name: str) -> LoadedScene needs {
                 let .Some(app_id) = utp.get_u32(0u32, "Appearance") else { continue }
                 let .Some(mdl_name) = p2da.cell(app_id.to_u64(), "modelname") else { continue }
                 let mat = make_translation_yaw_mat4(x, y, z, bearing)
-                if append_mdl_to_scene(vfs, mdl_name, mat, white_tex, grey_tex, mut tex_cache, mut draw_items)? {
+                if append_mdl_to_scene(vfs, mdl_name, mat, white_tex, grey_tex, mut tex_cache, mut draw_items, mut walkmesh)? {
                     placeable_count = placeable_count + 1u64
                 }
             }
         }
 
+        // 5b. Interactive Animated Doors + `.dwk` collision blockers + 3D door SFX (`genericdoors.2da` -> `placeableobjsnds.2da`)
         if doors_2da is .Some(d2da) {
             let dlist = git.get_list(0u32, "Door List")
             for si in dlist {
@@ -336,29 +729,308 @@ pub fn load_module_scene(vfs: Vfs, module_name: str) -> LoadedScene needs {
                 let y = git.get_f32(si, "Y") ?? 0.0f32
                 let z = git.get_f32(si, "Z") ?? 0.0f32
                 let bearing = git.get_f32(si, "Bearing") ?? 0.0f32
+                let tag = git.get_str(si, "Tag") ?? tpl.clone()
+                let linked_to = git.get_str(si, "LinkedTo") ?? ""
+                let linked_mod = git.get_str(si, "LinkedToModule") ?? ""
+
                 let .Some(utd_bytes) = vfs.read_resource("${tpl}.utd")? else { continue }
                 let utd_opt: Option<GffDoc> = try { Option.Some(parse_gff(utd_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
                 let .Some(utd) = utd_opt else { continue }
                 let .Some(app_id) = utd.get_u32(0u32, "GenericType") else { continue }
                 let .Some(mdl_name) = d2da.cell(app_id.to_u64(), "modelname") else { continue }
-                let mat = make_translation_yaw_mat4(x, y, z, bearing)
-                if append_mdl_to_scene(vfs, mdl_name, mat, white_tex, grey_tex, mut tex_cache, mut draw_items)? {
-                    door_count = door_count + 1u64
+
+                let open_sound_buf: u32 = 0u32
+                let close_sound_buf: u32 = 0u32
+                if objsnds_2da is .Some(s2da) {
+                    if d2da.cell(app_id.to_u64(), "soundapptype") is .Some(snd_str) {
+                        let snd_row: Option<u64> = try {
+                            Option.Some(std.num.parse_u64(snd_str)?)
+                        } catch {
+                            std.Malformed { .. } => Option.None
+                            std.Overflow { .. } => Option.None
+                        }
+                        if snd_row is .Some(sr) {
+                            if s2da.cell(sr, "opened") is .Some(opn_res) {
+                                open_sound_buf = load_or_cache_audio(vfs, opn_res, true, mut audio_cache)?
+                            }
+                            if s2da.cell(sr, "closed") is .Some(cls_res) {
+                                close_sound_buf = load_or_cache_audio(vfs, cls_res, true, mut audio_cache)?
+                            }
+                        }
+                    }
+                }
+
+                let .Some(dyn_door) = upload_dynamic_model(vfs, mdl_name, "", white_tex, grey_tex, mut tex_cache, mut anim_lib)? else {
+                    continue
+                }
+                let door_idx = doors.len().to_u32()
+                let low_mdl = ascii_lower(mdl_name)
+                let blocker_idx: i32 = if vfs.read_resource("${low_mdl}0.dwk")? is .Some(dwk_bytes) {
+                    let dwk_opt: Option<WokMesh> = try { Option.Some(parse_wok(dwk_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+                    if dwk_opt is .Some(dwk) {
+                        walkmesh.add_door_blocker(door_idx, x, y, z, bearing, dwk).to_i32()
+                    } else {
+                        -1i32
+                    }
+                } else {
+                    -1i32
+                }
+
+                let init_anim = resolve_first_anim(anim_lib, dyn_door.model.name, ["closed", "default"], "closed")
+                doors.push(WorldDoor {
+                    tag,
+                    model_name: low_mdl,
+                    model: move dyn_door,
+                    anim: AnimPlayer.new(init_anim, false),
+                    state: .Closed,
+                    x,
+                    y,
+                    z,
+                    yaw: bearing,
+                    blocker_idx,
+                    linked_to,
+                    linked_to_module: linked_mod,
+                    open_sound_buf,
+                    close_sound_buf,
+                })
+                door_count = door_count + 1u64
+            }
+        }
+
+        // 5c. Module NPCs (`Creature List`)
+        if app_2da is .Some(a2da) {
+            let clist = git.get_list(0u32, "Creature List")
+            for si in clist {
+                let .Some(tpl) = git.get_str(si, "TemplateResRef") else { continue }
+                let x = git.get_f32(si, "XPosition") ?? 0.0f32
+                let y = git.get_f32(si, "YPosition") ?? 0.0f32
+                let z = git.get_f32(si, "ZPosition") ?? 0.0f32
+                let ox = git.get_f32(si, "XOrientation") ?? 0.0f32
+                let oy = git.get_f32(si, "YOrientation") ?? 1.0f32
+                let yaw = (std.f64.atan2(oy.to_f64(), ox.to_f64()) - 1.57079632679).to_f32()
+
+                let .Some(utc_bytes) = vfs.read_resource("${tpl}.utc")? else { continue }
+                let utc_opt: Option<GffDoc> = try { Option.Some(parse_gff(utc_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+                let .Some(utc) = utc_opt else { continue }
+                let .Some(app_id) = utc.get_u32(0u32, "Appearance_Type") else { continue }
+                let tag = utc.get_str(0u32, "Tag") ?? tpl.clone()
+                let resolved = resolve_appearance_models(a2da, heads_2da, app_id.to_u64())
+                if resolved.0 == "" {
+                    continue
+                }
+                if spawn_actor_from_models(
+                    vfs,
+                    ActorModelSpec { name: tag, body_mdl: resolved.0, body_tex: resolved.1, head_mdl: resolved.2 },
+                    false,
+                    false,
+                    0u32,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    white_tex,
+                    grey_tex,
+                    mut tex_cache,
+                    mut anim_lib,
+                    walkmesh,
+                )? is .Some(npc) {
+                    actors.push(move npc)
+                    npc_count = npc_count + 1u64
                 }
             }
         }
+
+        // 5d. Polygon Triggers (`TriggerList`)
+        let tlist = git.get_list(0u32, "TriggerList")
+        for si in tlist {
+            let tpl = git.get_str(si, "TemplateResRef") ?? ""
+            let bx = git.get_f32(si, "XPosition") ?? 0.0f32
+            let by = git.get_f32(si, "YPosition") ?? 0.0f32
+            let bz = git.get_f32(si, "ZPosition") ?? 0.0f32
+            let tag = git.get_str(si, "Tag") ?? tpl.clone()
+            let linked_to = git.get_str(si, "LinkedTo") ?? ""
+            let linked_mod = git.get_str(si, "LinkedToModule") ?? ""
+            let geom = git.get_list(si, "Geometry")
+            if geom.len() < 3u64 {
+                continue
+            }
+            let poly = Vec.with_capacity<(f32, f32)>(geom.len())
+            let min_z = bz
+            let max_z = bz
+            for gi in geom {
+                let px = bx + (git.get_f32(gi, "PointX") ?? 0.0f32)
+                let py = by + (git.get_f32(gi, "PointY") ?? 0.0f32)
+                let pz = bz + (git.get_f32(gi, "PointZ") ?? 0.0f32)
+                poly.push((px, py))
+                if pz < min_z { min_z = pz }
+                if pz > max_z { max_z = pz }
+            }
+
+            let ttype: u32 = 0u32
+            let on_enter = ""
+            let on_exit = ""
+            if tpl != "" {
+                if vfs.read_resource("${tpl}.utt")? is .Some(utt_bytes) {
+                    let utt_opt: Option<GffDoc> = try { Option.Some(parse_gff(utt_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+                    if utt_opt is .Some(utt) {
+                        ttype = utt.get_u32(0u32, "Type") ?? 0u32
+                        on_enter = utt.get_str(0u32, "ScriptOnEnter") ?? ""
+                        on_exit = utt.get_str(0u32, "ScriptOnExit") ?? ""
+                    }
+                }
+            }
+            triggers.push(WorldTrigger {
+                tag,
+                trigger_type: ttype,
+                poly,
+                min_z,
+                max_z,
+                linked_to,
+                linked_to_module: linked_mod,
+                script_on_enter: on_enter,
+                script_on_exit: on_exit,
+                player_inside: false,
+            })
+        }
+
+        // 5e. AreaProperties background music & ambient bed
+        if git.structs.len() > 0u64 {
+            if git.structs[0].find_field("AreaProperties") is .Some(ap_fi) {
+                if git.structs[0].fields[ap_fi].value is .StructRef(ap_idx) {
+                    if music_2da is .Some(m2da) {
+                        if git.get_u32(ap_idx, "MusicDay") is .Some(mid) {
+                            if m2da.cell(mid.to_u64(), "resource") is .Some(mres) {
+                                let mbuf = load_or_cache_audio(vfs, mres, false, mut audio_cache)?
+                                if mbuf != 0u32 {
+                                    music_src = AudioHostSys.play_2d(mbuf, 0.42f32, 1u32)
+                                }
+                            }
+                        }
+                    }
+                    if ambient_2da is .Some(amb2da) {
+                        if git.get_u32(ap_idx, "AmbientSndDay") is .Some(aid) {
+                            if amb2da.cell(aid.to_u64(), "resource") is .Some(ares) {
+                                let vol_raw = git.get_u32(ap_idx, "AmbientSndDayVol") ?? 64u32
+                                let gain = (vol_raw.to_f32() / 127.0f32) * 0.45f32
+                                let abuf = load_or_cache_audio(vfs, ares, false, mut audio_cache)?
+                                if abuf != 0u32 {
+                                    ambient_src = AudioHostSys.play_2d(abuf, gain, 1u32)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5f. 3D Sound Emitters (`SoundList` + `.uts`)
+        let slist = git.get_list(0u32, "SoundList")
+        for si in slist {
+            let .Some(tpl) = git.get_str(si, "TemplateResRef") else { continue }
+            let x = git.get_f32(si, "XPosition") ?? 0.0f32
+            let y = git.get_f32(si, "YPosition") ?? 0.0f32
+            let z = git.get_f32(si, "ZPosition") ?? 0.0f32
+            let .Some(uts_bytes) = vfs.read_resource("${tpl}.uts")? else { continue }
+            let uts_opt: Option<GffDoc> = try { Option.Some(parse_gff(uts_bytes)?) } catch { FormatError.Truncated | FormatError.BadMagic | FormatError.BadVersion | FormatError.InvalidOffset | FormatError.UnsupportedField => Option.None }
+            let .Some(uts) = uts_opt else { continue }
+            let active = (uts.get_u32(0u32, "Active") ?? 1u32) != 0u32
+            if !active {
+                continue
+            }
+            let tag = uts.get_str(0u32, "Tag") ?? tpl.clone()
+            let positional = (uts.get_u32(0u32, "Positional") ?? 1u32) != 0u32
+            let looping = (uts.get_u32(0u32, "Looping") ?? 0u32) != 0u32
+            let vol_raw = uts.get_u32(0u32, "Volume") ?? 80u32
+            let gain = (vol_raw.to_f32() / 127.0f32) * 0.65f32
+            let min_dist = uts.get_f32(0u32, "MinDistance") ?? 2.0f32
+            let max_dist = uts.get_f32(0u32, "MaxDistance") ?? 20.0f32
+            let interval_ms = uts.get_u32(0u32, "Interval") ?? 6000u32
+
+            let snd_structs = uts.get_list(0u32, "Sounds")
+            let buf_ids = Vec.new<u32>()
+            for ssi in snd_structs {
+                if uts.get_str(ssi, "Sound") is .Some(sres) {
+                    let bid = load_or_cache_audio(vfs, sres, positional, mut audio_cache)?
+                    if bid != 0u32 {
+                        buf_ids.push(bid)
+                    }
+                }
+            }
+            if buf_ids.is_empty() {
+                continue
+            }
+            let active_src = if looping {
+                if positional {
+                    AudioHostSys.play_3d(buf_ids[0], x, y, z, gain, min_dist, max_dist, 1u32)
+                } else {
+                    AudioHostSys.play_2d(buf_ids[0], gain, 1u32)
+                }
+            } else {
+                0u32
+            }
+            sound_emitters.push(WorldSoundEmitter {
+                tag,
+                x,
+                y,
+                z,
+                positional,
+                looping,
+                gain,
+                min_dist,
+                max_dist,
+                interval_sec: interval_ms.to_f32() / 1000.0f32,
+                cooldown: 1.5f32 + (sound_emitters.len().to_f32() * 0.4f32),
+                buf_ids,
+                next_idx: 0u64,
+                active_src,
+            })
+        }
     }
+
+    let trigger_count = triggers.len()
+    let sound_emitter_count = sound_emitters.len()
+    kl_log_info(
+        "scene.load",
+        "module scene loaded",
+        [
+            .Str { key: "module", val: mod_low.clone() },
+            .UInt { key: "rooms", val: room_count },
+            .UInt { key: "placeables", val: placeable_count },
+            .UInt { key: "doors", val: door_count },
+            .UInt { key: "npcs", val: npc_count },
+            .UInt { key: "triggers", val: trigger_count },
+            .UInt { key: "sound_emitters", val: sound_emitter_count },
+            .UInt { key: "textures", val: tex_cache.len() },
+            .Float { key: "spawn_x", val: spawn_x },
+            .Float { key: "spawn_y", val: spawn_y },
+            .Float { key: "spawn_z", val: spawn_z },
+        ],
+    )
 
     LoadedScene {
         module_name: mod_low,
         spawn_x,
         spawn_y,
-        spawn_z,
+        spawn_z: spawn_z + 1.65f32,
         spawn_yaw,
         room_count,
         placeable_count,
         door_count,
+        npc_count,
+        trigger_count,
+        sound_emitter_count,
         texture_count: tex_cache.len(),
         draw_items,
+        world: WorldState {
+            actors,
+            doors,
+            triggers,
+            sound_emitters,
+            walkmesh,
+            anim_lib,
+            music_src,
+            ambient_src,
+            active_transition_module: "",
+        },
     }
 }

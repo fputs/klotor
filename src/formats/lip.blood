@@ -1,0 +1,85 @@
+namespace klotor
+
+/// A single viseme keyframe in an Odyssey `LIP V1.0` lip-sync track.
+@derive(Copy, Eq, Show)
+pub struct LipKeyframe {
+    pub time: f32
+    /// Viseme shape index (`0..15`), corresponding to keyframes of the head/supermodel `talk` animation.
+    pub shape: u8
+}
+
+/// Parsed Odyssey lip-sync file (`LIP V1.0`).
+pub struct LipSync {
+    pub duration: f32
+    pub keyframes: Vec<LipKeyframe>
+}
+
+/// Sampled viseme pair and interpolation factor `[0.0, 1.0]`.
+@derive(Copy, Show)
+pub struct LipSample {
+    pub shape_a: u8
+    pub shape_b: u8
+    pub blend: f32
+}
+
+/// Parse an Odyssey `LIP V1.0` binary lip-sync file.
+pub fn parse_lip(data: [u8]) -> LipSync fails { FormatError } {
+    if data.len() < 16u64 {
+        fail .Truncated
+    }
+    if !match_magic4(data, 0u64, b"LIP ") {
+        fail .BadMagic
+    }
+    if !match_magic4(data, 4u64, b"V1.0") {
+        fail .BadVersion
+    }
+
+    let duration = read_f32_le_at(data, 8u64)?
+    let count = read_u32_le_at(data, 12u64)?.to_u64()
+    if 16u64 + count * 5u64 > data.len() {
+        fail .Truncated
+    }
+
+    let keyframes = Vec.with_capacity<LipKeyframe>(count)
+    for i in 0u64..count {
+        let off = 16u64 + i * 5u64
+        let time = read_f32_le_at(data, off)?
+        let shape = data[off + 4u64]
+        keyframes.push(LipKeyframe { time, shape })
+    }
+
+    LipSync { duration, keyframes }
+}
+
+/// Sample the active viseme shape pair and blend factor at `time` (seconds).
+pub fn LipSync.sample(lip: LipSync, time: f32) -> LipSample {
+    let n = lip.keyframes.len()
+    if n == 0u64 {
+        return LipSample { shape_a: 0u8, shape_b: 0u8, blend: 0.0f32 }
+    }
+    if time <= lip.keyframes[0].time || n == 1u64 {
+        let s = lip.keyframes[0].shape
+        return LipSample { shape_a: s, shape_b: s, blend: 0.0f32 }
+    }
+    let last = lip.keyframes[n - 1u64]
+    if time >= last.time {
+        return LipSample { shape_a: last.shape, shape_b: last.shape, blend: 0.0f32 }
+    }
+
+    for i in 0u64..(n - 1u64) {
+        let k0 = lip.keyframes[i]
+        let k1 = lip.keyframes[i + 1u64]
+        if time >= k0.time && time <= k1.time {
+            let span = k1.time - k0.time
+            let t = if span > 0.00001f32 {
+                let raw = (time - k0.time) / span
+                if raw < 0.0f32 { 0.0f32 } else if raw > 1.0f32 { 1.0f32 } else { raw }
+            } else {
+                0.0f32
+            }
+            return LipSample { shape_a: k0.shape, shape_b: k1.shape, blend: t }
+        }
+    }
+
+    LipSample { shape_a: last.shape, shape_b: last.shape, blend: 0.0f32 }
+}

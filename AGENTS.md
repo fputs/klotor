@@ -6,6 +6,13 @@ All modules are documented in `./docs`. For each module, keep an up to date expl
 
 See [docs/README.md](docs/README.md) for the module index. Whenever a module's architecture, data layout, public API, FFI contract, or invariants change, update its corresponding document in `./docs` in the same change.
 
+## Milestone QA Plan Directive
+
+Every milestone must include an **ephemeral session-only** QA walkthrough artifact (written to the agent artifact directory, **never** committed or persisted inside the repository) split into **two sections**:
+
+1. **Section 1 — Automated Verification (Agent-Run):** Everything the agent executes and verifies directly (shader compilation, strict C11 portability, `blood check`/`test`/`lint`/`build` for both release `klotor` and debug `klotor-debug`, CLI `verify`/`inspect`, deterministic headless renders, and clean-repo checks) with exact commands and recorded pass/fail results. Once the QA plan is written, run all Section 1 automated validation steps immediately and record their verified status before handing off to the user.
+2. **Section 2 — Manual Verification: Feel, Style & Interactive Checks (User-Run):** Interactive items only the user can evaluate—controls and camera feel, animation pacing and visual style, audio mix/spatialization, live cutscene playback, and cross-platform Windows hardware checks—leveraging `klotor-debug` (`F10` QA snapshots, `F9` live mirror, and `events.jsonl`) so the user can show the agent exact frames and logs on demand.
+
 ## Working with Blood (`0.0.23`)
 
 Do not guess Blood syntax, ownership rules, effects, or stdlib signatures—query the installed toolchain directly:
@@ -35,12 +42,13 @@ If `blood` is not on `PATH`, invoke `/home/evan/.local/bin/blood`.
 ## Build, Shaders & Verification
 
 ```sh
-./scripts/build_shaders.sh   # compile shaders/room.{vert,frag} -> .spv via glslc
+./scripts/build_shaders.sh   # compile shaders/{room,skinned,video} -> .spv via glslc (or scripts/build_shaders.ps1 on Windows)
 blood pkg lock               # refresh package.lock if package.blood deps change
 blood check                  # fast typecheck & ownership check
 blood test                   # hermetic synthetic-fixture unit tests (src/formats_tests.blood)
 blood lint                   # must exit 0 with 0 lint findings
-blood build -o klotor        # compile native SDL3/SDL_GPU binary
+blood build -o klotor                              # compile release native SDL3/SDL_GPU + OpenAL Soft + FFmpeg binary
+blood build klotor.debug.main --dev -o klotor-debug # compile debug QA binary (JSONL logging, F10 snapshots, F9 live mirror)
 ```
 
 ### Live & Visual Verification (Read-Only Against Local Game Data)
@@ -59,6 +67,6 @@ blood build -o klotor        # compile native SDL3/SDL_GPU binary
 
 - **Strict clean-room (MIT/Apache-2.0 compatible):** Never copy code from GPL Odyssey reimplementations (`reone`, `xoreos`, etc.). Author all parsers and engine logic cleanly from BioWare Aurora specs, public format docs, local asset inspection, and REA evidence.
 - **Zero copyrighted assets in repo:** Never commit extracted KotOR 2 assets, strings, screenshots of game assets, or binary dumps. Unit tests in `src/formats_tests.blood` use hermetic synthetic byte fixtures only.
-- **Pure parsers, thin C host:** All binary format parsers (`src/formats/`) operate on borrowed `[u8]` slices and return `FormatError`—no FFI or filesystem I/O inside `src/formats/`. All native GPU/windowing calls stay behind flat `kl_*` symbols in `src/host_ffi.blood` and `c_host/kl_gpu.c`.
+- **Pure parsers, thin C hosts (Linux + Windows):** All binary format parsers (`src/formats/`) operate on borrowed `[u8]` slices and return `FormatError`—no FFI or filesystem I/O inside `src/formats/`. All native GPU, audio, and video calls stay behind flat `kl_*` symbols in `src/host_ffi.blood` and strict ISO C11 files under `c_host/` (`kl_gpu.c`, `kl_audio.c`, `kl_video.c`).
 - **KotOR 2 first, clean `GameProfile`:** Target `GameProfile.Kotor2` while keeping format/table deltas parameterized on `GameProfile` so `GameProfile.Kotor1` can be added without rewrites.
 - **Read-only game mounts:** Never write to or mutate the user's KotOR 2 install or Steam Workshop directories.

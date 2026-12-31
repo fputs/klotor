@@ -305,3 +305,350 @@ test "wok: parse synthetic BWM V1.0 walkmesh" {
     assert wok_material_is_walkable(wok.faces[0].material)
     assert !wok_material_is_walkable(0u32)
 }
+
+test "lip: parse synthetic LIP V1.0 and interpolate visemes" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(b"LIP V1.0")
+    buf.push_u32_le(std.f32.to_bits(2.0f32)) // duration = 2.0s
+    buf.push_u32_le(3u32)                    // 3 keyframes
+    // kf[0]: t=0.0, shape=0
+    buf.push_u32_le(std.f32.to_bits(0.0f32))
+    buf.push_byte(0u8)
+    // kf[1]: t=0.5, shape=6
+    buf.push_u32_le(std.f32.to_bits(0.5f32))
+    buf.push_byte(6u8)
+    // kf[2]: t=1.5, shape=12
+    buf.push_u32_le(std.f32.to_bits(1.5f32))
+    buf.push_byte(12u8)
+
+    let lip = parse_lip(buf.view_of())?
+    assert lip.keyframes.len() == 3u64
+    assert lip.duration == 2.0f32
+
+    let s_mid = lip.sample(0.25f32)
+    assert s_mid.shape_a == 0u8
+    assert s_mid.shape_b == 6u8
+    assert s_mid.blend > 0.49f32 && s_mid.blend < 0.51f32
+
+    let s_end = lip.sample(1.9f32)
+    assert s_end.shape_a == 12u8
+    assert s_end.shape_b == 12u8
+}
+
+test "audio: normalize Miles 470B SFX, 58B music/voice, PCM WAV, and raw MP3" {
+    // 1. 470-byte fake MP3 header wrapping RIFF/WAVE at byte 470
+    let sfx = std.bytes.Bytes.zeroed(500u64)
+    let sm = sfx.slice_mut(0u64, 500u64)
+    sm[0] = 0xFFu8; sm[1] = 0xF3u8; sm[2] = 0x60u8; sm[3] = 0xC4u8
+    sm[470] = 82u8; sm[471] = 73u8; sm[472] = 70u8; sm[473] = 70u8 // "RIFF"
+    sm[478] = 87u8; sm[479] = 65u8; sm[480] = 86u8; sm[481] = 69u8 // "WAVE"
+    let n_sfx = normalize_miles_audio(sfx.view_of())?
+    assert n_sfx.container == .RiffWav
+    assert n_sfx.header_stripped == 470u64
+    assert n_sfx.payload_offset == 470u64
+    assert n_sfx.payload_len == 30u64
+
+    // 2. 58-byte fake WAV header (RIFF size = 50) wrapping MP3
+    let mus = std.bytes.Bytes.zeroed(100u64)
+    let mm = mus.slice_mut(0u64, 100u64)
+    mm[0] = 82u8; mm[1] = 73u8; mm[2] = 70u8; mm[3] = 70u8
+    mm[8] = 87u8; mm[9] = 65u8; mm[10] = 86u8; mm[11] = 69u8
+    mus.put_u32_le(4u64, 50u32)
+    let n_mus = normalize_miles_audio(mus.view_of())?
+    assert n_mus.container == .RawMp3
+    assert n_mus.header_stripped == 58u64
+    assert n_mus.payload_offset == 58u64
+    assert n_mus.payload_len == 42u64
+
+    // 3. Standard PCM RIFF/WAVE
+    let wav = std.bytes.Bytes.zeroed(80u64)
+    let wm = wav.slice_mut(0u64, 80u64)
+    wm[0] = 82u8; wm[1] = 73u8; wm[2] = 70u8; wm[3] = 70u8
+    wm[8] = 87u8; wm[9] = 65u8; wm[10] = 86u8; wm[11] = 69u8
+    wav.put_u32_le(4u64, 72u32)
+    let n_wav = normalize_miles_audio(wav.view_of())?
+    assert n_wav.container == .RiffWav
+    assert n_wav.header_stripped == 0u64
+
+    // 4. Raw MP3
+    let mp3 = std.bytes.Bytes.zeroed(16u64)
+    let pm = mp3.slice_mut(0u64, 16u64)
+    pm[0] = 0xFFu8; pm[1] = 0xFBu8
+    let n_mp3 = normalize_miles_audio(mp3.view_of())?
+    assert n_mp3.container == .RawMp3
+    assert n_mp3.header_stripped == 0u64
+}
+
+test "mdl_anim_skin: parse synthetic animated skinned MDL and evaluate skin palette" {
+    // Build a minimal KotOR 2 binary MDL with:
+    // - 2 nodes: root dummy (node_num=0, pos=(0,0,0)), skin child (node_num=1, pos=(0,0,1))
+    // - 1 animation ("walk", len=1.0s) translating node 1 from (0,0,1) to (2,0,1)
+    // - 1 skinned triangle in MDX (stride=64, pos@0, nrm@12, uv0@24, weights@32, bone_idx@48)
+    let mdl = std.bytes.Bytes.zeroed(2048u64)
+    let base: u64 = 12u64
+
+    // Model header (fn_ptr1 = KotOR 2 4285200)
+    mdl.put_u32_le(base, 4285200u32)
+    let mname = mdl.slice_mut(base + 8u64, base + 24u64)
+    mname[0] = 116u8; mname[1] = 101u8; mname[2] = 115u8; mname[3] = 116u8 // "test"
+    mdl.put_u32_le(base + 40u64, 240u32) // root_node_off = 240
+    mdl.put_u32_le(base + 44u64, 2u32)   // node_count = 2
+    mdl.put_u32_le(base + 88u64, 1100u32) // anim_off = 1100
+    mdl.put_u32_le(base + 92u64, 1u32)    // anim_cnt = 1
+    mdl.put_u32_le(base + 184u64, 200u32) // name_offsets_array = 200
+    mdl.put_u32_le(base + 188u64, 2u32)   // 2 names
+
+    // Node name table at rel 200: [212, 220] -> "root\0", "bone1\0"
+    mdl.put_u32_le(base + 200u64, 212u32)
+    mdl.put_u32_le(base + 204u64, 220u32)
+    let n0 = mdl.slice_mut(base + 212u64, base + 220u64)
+    n0[0] = 114u8; n0[1] = 111u8; n0[2] = 111u8; n0[3] = 116u8 // "root"
+    let n1 = mdl.slice_mut(base + 220u64, base + 228u64)
+    n1[0] = 98u8; n1[1] = 111u8; n1[2] = 110u8; n1[3] = 101u8; n1[4] = 49u8 // "bone1"
+
+    // Node 0 (root dummy) at rel 240 (80 bytes), child array at rel 320 -> [340]
+    mdl.put_u16_le(base + 240u64, MDL_NODE_HEADER)
+    mdl.put_u16_le(base + 244u64, 0u16)
+    mdl.put_u32_le(base + 268u64, std.f32.to_bits(1.0f32)) // qw = 1
+    mdl.put_u32_le(base + 284u64, 320u32) // children_off
+    mdl.put_u32_le(base + 288u64, 1u32)   // children_cnt
+    mdl.put_u32_le(base + 320u64, 340u32) // child 0 at rel 340
+
+    // Node 1 (skin mesh) at rel 340: 80B node + 340B K2 trimesh + 96B skin = 516B (ends 856)
+    let nd1 = base + 340u64
+    mdl.put_u16_le(nd1, MDL_NODE_HEADER | MDL_NODE_TRIMESH | MDL_NODE_SKIN)
+    mdl.put_u16_le(nd1 + 4u64, 1u16) // node_num = 1
+    mdl.put_u32_le(nd1 + 24u64, std.f32.to_bits(1.0f32)) // pz = 1.0
+    mdl.put_u32_le(nd1 + 28u64, std.f32.to_bits(1.0f32)) // qw = 1.0
+
+    let tm1 = nd1 + 80u64
+    mdl.put_u32_le(tm1 + 8u64, 900u32)  // faces_off = 900
+    mdl.put_u32_le(tm1 + 12u64, 1u32)   // faces_count = 1
+    mdl.put_u32_le(tm1 + 252u64, 64u32) // mdx_stride = 64
+    mdl.put_u32_le(tm1 + 256u64, 0x23u32) // pos + uv0 + nrm
+    mdl.put_u32_le(tm1 + 260u64, 0u32)  // pos_off = 0
+    mdl.put_u32_le(tm1 + 264u64, 12u32) // nrm_off = 12
+    mdl.put_u32_le(tm1 + 272u64, 24u32) // uv1_off = 24
+    mdl.put_u32_le(tm1 + 276u64, 0xFFFF_FFFFu32)
+    mdl.put_u16_le(tm1 + 304u64, 3u16)  // vert_count = 3
+    let rend = mdl.slice_mut(tm1 + 313u64, tm1 + 314u64)
+    rend[0] = 1u8 // render = 1
+    mdl.put_u32_le(tm1 + 332u64, 0u32)  // mdx_data_off = 0
+
+    let sk1 = tm1 + 340u64
+    mdl.put_u32_le(sk1 + 12u64, 32u32)  // mdx_weights_off = 32
+    mdl.put_u32_le(sk1 + 16u64, 48u32)  // mdx_bone_idx_off = 48
+    mdl.put_u32_le(sk1 + 20u64, 860u32) // bone_map_off = 860
+    mdl.put_u32_le(sk1 + 24u64, 2u32)   // bone_map_cnt = 2
+    // bone_map[0] = -1.0, bone_map[1] = 0.0 (node_num 1 -> bone slot 0)
+    mdl.put_u32_le(base + 860u64, std.f32.to_bits(-1.0f32))
+    mdl.put_u32_le(base + 864u64, std.f32.to_bits(0.0f32))
+
+    // 1 face at rel 900 (32 bytes, indices at +26..+32)
+    mdl.put_u16_le(base + 926u64, 0u16)
+    mdl.put_u16_le(base + 928u64, 1u16)
+    mdl.put_u16_le(base + 930u64, 2u16)
+
+    // Animation pointer at rel 1100 -> anim header at rel 1120
+    mdl.put_u32_le(base + 1100u64, 1120u32)
+    let an = base + 1120u64
+    let aname = mdl.slice_mut(an + 8u64, an + 16u64)
+    aname[0] = 119u8; aname[1] = 97u8; aname[2] = 108u8; aname[3] = 107u8 // "walk"
+    mdl.put_u32_le(an + 40u64, 1280u32) // anim root node at rel 1280
+    mdl.put_u32_le(an + 80u64, std.f32.to_bits(1.0f32)) // length = 1.0s
+
+    // Anim node at rel 1280 targeting node_num=1 ("bone1"), 1 position controller at rel 1380, data at rel 1400
+    let anod = base + 1280u64
+    mdl.put_u16_le(anod + 4u64, 1u16) // node_num = 1
+    mdl.put_u32_le(anod + 56u64, 1380u32) // ctrl_off
+    mdl.put_u32_le(anod + 60u64, 1u32)    // ctrl_cnt = 1
+    mdl.put_u32_le(anod + 68u64, 1400u32) // data_off
+    mdl.put_u32_le(anod + 72u64, 8u32)    // data_cnt = 8 floats (2 times + 6 xyz)
+
+    // Controller: type=8 (pos), nrows=2, tstart=0, dstart=2, ncols=3
+    mdl.put_u32_le(base + 1380u64, MDL_CTRL_POSITION)
+    mdl.put_u16_le(base + 1386u64, 2u16)
+    mdl.put_u16_le(base + 1388u64, 0u16)
+    mdl.put_u16_le(base + 1390u64, 2u16)
+    let nc = mdl.slice_mut(base + 1392u64, base + 1393u64)
+    nc[0] = 3u8
+
+    // Data floats: t=[0.0, 1.0], additive pos deltas=[(0,0,0), (2,0,0)] onto bind (0,0,1)
+    mdl.put_u32_le(base + 1400u64, std.f32.to_bits(0.0f32))
+    mdl.put_u32_le(base + 1404u64, std.f32.to_bits(1.0f32))
+    mdl.put_u32_le(base + 1408u64, std.f32.to_bits(0.0f32))
+    mdl.put_u32_le(base + 1412u64, std.f32.to_bits(0.0f32))
+    mdl.put_u32_le(base + 1416u64, std.f32.to_bits(0.0f32))
+    mdl.put_u32_le(base + 1420u64, std.f32.to_bits(2.0f32))
+    mdl.put_u32_le(base + 1424u64, std.f32.to_bits(0.0f32))
+    mdl.put_u32_le(base + 1428u64, std.f32.to_bits(0.0f32))
+
+    // Synthetic MDX (3 vertices * 64 bytes = 192 bytes)
+    let mdx = std.bytes.Bytes.zeroed(192u64)
+    for vi in 0u64..3u64 {
+        let vb = vi * 64u64
+        mdx.put_u32_le(vb + 32u64, std.f32.to_bits(1.0f32))  // weight 0 = 1.0
+        mdx.put_u32_le(vb + 48u64, std.f32.to_bits(0.0f32))  // bone slot 0
+        mdx.put_u32_le(vb + 52u64, std.f32.to_bits(-1.0f32)) // unused
+    }
+
+    let model = parse_mdl(mdl.view_of(), mdx.view_of(), .Kotor2)?
+    assert model.nodes.len() == 2u64
+    assert model.meshes.len() == 1u64
+    assert model.meshes[0].is_skinned
+    assert model.meshes[0].bone_node_nums.len() == 1u64
+    assert model.meshes[0].bone_node_nums[0] == 1u16
+    assert model.animations.len() == 1u64
+    assert model.animations[0].name == "walk"
+
+    // Evaluate at t = 0.5s -> bone1 should translate to X = 1.0, Z = 1.0
+    let lib = AnimLibrary.new()
+    let anims = Vec.new<MdlAnimation>()
+    while !model.animations.is_empty() {
+        anims.push(model.animations.pop()?)
+    }
+    lib.banks.insert(
+        "test",
+        AnimModelBank {
+            supermodel: "",
+            animations: move anims,
+        },
+    )
+    let player = AnimPlayer.new("walk", true)
+    let _done = player.advance(0.5f32, 1.0f32)
+    let pose = evaluate_model_pose(model, lib, player, .None, false)
+    let pal = Vec.new<f32>()
+    let bcnt = build_skin_palette(model, pose, 0u64, mut pal)
+    assert bcnt == 1u32
+    // Translation column of skin matrix: (1.0, 0.0, 1.0)
+    assert pal[12] > 0.99f32 && pal[12] < 1.01f32
+    assert pal[14] > 0.99f32 && pal[14] < 1.01f32
+
+    // Also verify compressed quaternion decoder on neutral zero-axis value
+    let cq = decode_compressed_quat((511u32 << 22u32) | (1023u32 << 11u32) | 1023u32)
+    assert cq.0 > 0.999f32
+}
+
+test "walkmesh: AABB floor sampling, door DWK blocking, wall-sliding, and trigger polygon" {
+    // 10m x 10m walkable square split into 2 triangles at z = 2.0
+    let wok = WokMesh {
+        walkmesh_type: 1u32,
+        vertices: [
+            0.0f32, 0.0f32, 2.0f32,
+            10.0f32, 0.0f32, 2.0f32,
+            10.0f32, 10.0f32, 2.0f32,
+            0.0f32, 10.0f32, 2.0f32,
+        ],
+        faces: [
+            WokFace { v0: 0u32, v1: 1u32, v2: 2u32, material: 1u32 },
+            WokFace { v0: 0u32, v1: 2u32, v2: 3u32, material: 1u32 },
+        ],
+        aabb_count: 3u32,
+        aabb_nodes: [
+            WokAabbNode { min_x: 0.0f32, min_y: 0.0f32, min_z: 1.5f32, max_x: 10.0f32, max_y: 10.0f32, max_z: 2.5f32, leaf_face: -1i32, left: 1u32, right: 2u32 },
+            WokAabbNode { min_x: 0.0f32, min_y: 0.0f32, min_z: 1.5f32, max_x: 10.0f32, max_y: 10.0f32, max_z: 2.5f32, leaf_face: 0i32, left: 0xFFFF_FFFFu32, right: 0xFFFF_FFFFu32 },
+            WokAabbNode { min_x: 0.0f32, min_y: 0.0f32, min_z: 1.5f32, max_x: 10.0f32, max_y: 10.0f32, max_z: 2.5f32, leaf_face: 1i32, left: 0xFFFF_FFFFu32, right: 0xFFFF_FFFFu32 },
+        ],
+        adjacencies: [],
+    }
+    let world = WalkmeshWorld.new()
+    world.rooms.push(WalkRoom { world_x: 0.0f32, world_y: 0.0f32, world_z: 0.0f32, wok })
+
+    // Floor hits in BOTH left (face 0: (8,2)) and right (face 1: (2,8)) AABB subtrees
+    let hit_opt = world.sample_floor(8.0f32, 2.0f32, 2.0f32)
+    assert hit_opt.is_some()
+    if hit_opt is .Some(h) {
+        assert h.z > 1.99f32 && h.z < 2.01f32
+    }
+    assert world.sample_floor(2.0f32, 8.0f32, 2.0f32).is_some()
+    assert world.is_inside_room(8.0f32, 2.0f32, 2.0f32)
+    // Outside walkable square
+    assert world.sample_floor(-2.0f32, 5.0f32, 2.0f32).is_none()
+    assert !world.is_inside_room(-2.0f32, 5.0f32, 2.0f32)
+
+    // Closed door blocker at (5, 5, 2) blocks walking into it until deactivated
+    let dwk = WokMesh {
+        walkmesh_type: 0u32,
+        vertices: [-1.0f32, -0.25f32, 0.0f32, 1.0f32, 0.25f32, 2.5f32],
+        faces: [],
+        aabb_count: 0u32,
+        aabb_nodes: [],
+        adjacencies: [],
+    }
+    let bid = world.add_door_blocker(0u32, 5.0f32, 5.0f32, 2.0f32, 0.0f32, dwk)
+    assert world.is_blocked_by_door(5.0f32, 5.0f32, 2.0f32, 0.4f32)
+    world.set_door_active(bid.to_i32(), false)
+    assert !world.is_blocked_by_door(5.0f32, 5.0f32, 2.0f32, 0.4f32)
+
+    // Wall-sliding along Y=9.7 boundary when pushing diagonally (+X, +Y)
+    let mv = world.move_constrained(5.0f32, 9.75f32, 2.0f32, 0.4f32, 0.6f32, 0.35f32)
+    assert mv.moved
+    assert mv.x > 5.05f32
+
+    // Full 8-direction shoulder clearance stops actor before clipping into Y=10.0 wall
+    let blocked_wall = world.move_constrained(5.0f32, 9.55f32, 2.0f32, 0.0f32, 0.25f32, 0.42f32)
+    assert !blocked_wall.moved || blocked_wall.y <= 9.61f32
+
+    // Door overlap push-out + escape guarantee when door closes on an actor
+    world.set_door_active(bid.to_i32(), true)
+    let pushed = world.resolve_door_overlap(bid.to_i32(), 5.0f32, 5.1f32, 2.0f32, 0.4f32)
+    assert pushed.is_some()
+    if pushed is .Some(p) {
+        assert !world.is_blocked_by_door(p.0, p.1, p.2, 0.4f32)
+    }
+    let esc = world.move_constrained(5.0f32, 5.2f32, 2.0f32, 0.0f32, 0.3f32, 0.4f32)
+    assert esc.moved && esc.y > 5.4f32
+
+    // 3D camera ceiling raycast hits a horizontal ceiling quad at z = 4.0
+    let ceil_verts: Vec<f32> = [
+        0.0f32, 0.0f32, 4.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        10.0f32, 0.0f32, 4.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        10.0f32, 10.0f32, 4.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 10.0f32, 4.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let ceil_idx: Vec<u32> = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let id_mat: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    world.add_camera_collider(ceil_verts.view_of(), ceil_idx.view_of(), id_mat)
+    let hit_t = world.raycast_camera(5.0f32, 5.0f32, 3.0f32, 5.0f32, 5.0f32, 5.0f32)
+    assert hit_t > 0.49f32 && hit_t < 0.51f32
+    let miss_t = world.raycast_camera(5.0f32, 5.0f32, 3.0f32, 5.0f32, 5.0f32, 3.8f32)
+    assert miss_t > 0.99f32
+
+    // Trigger polygon test
+    let poly: Vec<(f32, f32)> = [(2.0f32, 2.0f32), (6.0f32, 2.0f32), (6.0f32, 6.0f32), (2.0f32, 6.0f32)]
+    assert point_in_polygon_2d(4.0f32, 4.0f32, poly.view_of())
+    assert !point_in_polygon_2d(8.0f32, 4.0f32, poly.view_of())
+}
+
+test "debug: JSONL escaping, subsystem filter, and log event formatting" {
+    assert parse_log_level("TRACE") == .Trace
+    assert parse_log_level("warn") == .Warn
+    assert parse_log_level("unknown") == .Debug
+    assert kl_level_rank(.Trace) < kl_level_rank(.Error)
+
+    assert json_escape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd"
+    assert target_matches_filter("walkmesh.blocked", "")
+    assert target_matches_filter("walkmesh.blocked", "anim, walkmesh")
+    assert !target_matches_filter("audio.decode", "anim, walkmesh")
+
+    let line = format_jsonl_event(
+        1250u64,
+        .Info,
+        "door.toggle",
+        "opening door",
+        [
+            .Str { key: "tag", val: "dor_01" },
+            .Int { key: "slot", val: -1i64 },
+            .UInt { key: "frame", val: 42u64 },
+            .Float { key: "dist", val: 1.5f32 },
+            .Bool { key: "ok", val: true },
+        ],
+    )
+    assert line.starts_with("{\"ts_ms\":1250,\"level\":\"info\",\"target\":\"door.toggle\",\"msg\":\"opening door\"")
+    assert line.ends_with(",\"ok\":true}")
+}

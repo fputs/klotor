@@ -1,28 +1,32 @@
-# 3D Module Viewer & CLI (`src/viewer.blood`, `src/main.blood`)
+# 3D Module Viewer, Movie/Audio Players & CLI (`src/viewer.blood`, `src/main.blood`)
 
 ## CLI (`src/main.blood`)
 
-Uses Blood's `@derive(cli.Command)` (`cli.run_as<Cli>`) providing `std.sys.Host` and `GpuHostSys` at the root.
+Uses Blood's `@derive(cli.Command)` (`cli.run_as<Cli>`) providing `std.sys.Host`, `GpuHostSys`, `AudioHostSys`, and `VideoHostSys` at the root.
 
 ### Subcommands
 
 - `klotor verify [--game <path>] [--mod <path>] [--module 101per]`
-  - Runs `verify_kotor2_install` and `mount_vfs`, prints detected edition, mounted layers, total unique resource count, sample provenance, and parses the active `dialog.tlk`.
+  - Runs `verify_kotor2_install` and `mount_vfs`, prints edition, mounted layers, media index counts (`streammusic`, `streamsounds`, `streamvoice`, `movies`), sample provenance, and parses `dialog.tlk`.
 - `klotor inspect <resource> [--module 101per] [--game <path>] [--mod <path>]`
-  - Resolves `<resource>` through the layered VFS, reports its canonical `ResType` ID, size, and winning layer provenance, and prints a structured summary for `dialog.tlk`, `.lyt`, `.vis`, `.2da`, GFF (`.are`/`.git`/`.ifo`/`.utp`/`.utd`/`.utc`/`.dlg`/`.gui`), `.tpc`, `.tga`, `.wok`/`.pwk`/`.dwk`, and `.mdl` (paired with `.mdx`).
-- `klotor view [--module 101per] [--game <path>] [--mod <path>] [--screenshot <out.ppm>] [--frames 3]`
-  - Verifies the install, mounts the VFS for `--module`, and invokes `run_module_viewer`.
+  - Resolves `<resource>` through the layered VFS (including audio streams) and prints a structured decode summary for `dialog.tlk`, `.lyt`, `.vis`, `.2da`, GFF (`.are`/`.git`/`.ifo`/`.utp`/`.utd`/`.utc`/`.utt`/`.uts`/`.dlg`/`.gui`), `.tpc`, `.tga`, `.lip`, `.wok`/`.pwk`/`.dwk` (with AABB & adjacency counts), `.mdl`/`.mdx` (with supermodel, skinned mesh, and animation summaries), and `.wav`/`.mp3` (Miles header stripping + FFmpeg decode probe).
+- `klotor view [--module 101per] [--camera <third|free>] [--no-party] [--pc <row>] [--lip <resref>] [--screenshot <out.ppm>] [--frames 3]`
+  - Mounts the module VFS and runs `run_module_viewer`.
+- `klotor play-movie <movie> [--screenshot <out.ppm>] [--frame 30]`
+  - Plays a `.bik` cutscene from `movies/` (or a disk path) via FFmpeg + SDL_GPU + OpenAL Soft streaming, or captures a deterministic decoded frame to PPM headlessly.
+- `klotor play-audio <resref> [--module 101per] [--seconds 5]`
+  - Probes (Miles strip + FFmpeg decode) and optionally plays any KotOR 2 audio asset via OpenAL Soft (`--seconds 0` probes metadata only).
 
-## Camera & Render Loop (`src/viewer.blood`)
+## Viewer Loop (`src/viewer.blood`)
 
-- **Projection & View math:**
-  - `mat4_perspective_zo`: Right-handed perspective matrix mapping clip-space depth to `[0, 1]` (`near = 0.15`, `far = 400.0`, `fov_y = 60°`).
-  - `mat4_look_at_zup`: Right-handed Z-up look-at matrix deriving right = `normalize(forward × (0, 0, 1))` and up = `right × forward`.
-- **Interactive controls:**
-  - Free-fly camera initialized at `LoadedScene`'s `module.ifo` spawn position/yaw.
-  - Mouse-look (click window to capture cursor; `ESC` releases capture, second `ESC` quits), `WASD` horizontal flight, `E`/`Space` up, `Q`/`C` down, `Shift` speed boost (`3.5×`), arrow keys for keyboard look, `L` to toggle lightmaps, `M` to toggle walkmesh wireframe overlay.
+- **Cross-platform shader loading:** Queries `GpuHostSys.shader_format()` (`0 = .spv`, `1 = .dxil`) and loads shaders via `std.path.join("shaders", ...)`.
+- **Camera modes (`Tab` toggles):**
+  - **Third-Person KotOR Walkmesh Camera** (default interactive): orbits behind the Player Character (hold Right-Click + drag to orbit, hold Left+Right-Click to walk forward while steering, `Q`/`E` to orbit left/right, scroll wheel to zoom `0.75–9.5m`, combining horizontal `WalkmeshWorld.is_inside_room` containment with 3D `raycast_camera` against opaque room ceilings, walls, and placeables so ceilings/walls/overhangs never clip), moving the PC via `WASD` (+ `Shift` to run) with smooth shortest-arc yaw turning constrained to `.wok` floors and open doors while companions trail behind.
+  - **Free-Fly Debug Camera** (default headless unless `--camera third`): unconstrained 6-DOF flight (`WASD`, `E/Space`, `Q/C`, `Shift 3.5×`, hold Right-Click + drag to look). Pressing `G` drops the PC and party onto the walkable floor beneath the camera (useful in intro cutscene spawns like `101per`'s sealed Kolto tank before Milestone 3 NWScript runs).
+- **Interactive actions:** `F` toggles the nearest door (`opening1`/`closing1` + `.dwk` collision + 3D SFX) or confirms an active area transition trigger to reload into `LinkedToModule`; `T` plays a `.lip` facial sync + voice demo on the Player Character head; `L` toggles lightmaps; `M` toggles the walkmesh wireframe overlay.
 - **Multi-pass draw order:**
-  1. Opaque & alpha-tested meshes (`(flags & 96) == 0`, depth write enabled)
-  2. Translucent & additive meshes (`(flags & 96) != 0`, depth write disabled)
-  3. Walkmesh wireframe overlay (when toggled on)
-- **Headless screenshot mode:** When `--screenshot <path>` is non-empty, initializes `GpuHostSys` with `headless = 1`, renders `frames` frames, saves an RGB24 PPM via `GpuHostSys.save_screenshot_ppm`, and exits cleanly.
+  1. Static opaque meshes (`draw_mesh`)
+  2. Interactive animated doors & animated/GPU-skinned actors + `headhook` heads with `.lip` viseme overlay (`draw_mesh` / `draw_skinned_mesh`)
+  3. Static translucent & additive meshes (depth write disabled)
+  4. Optional walkmesh wireframe overlay
+- **Audio listener sync:** Updates `AudioHostSys.set_listener` from the active Z-up camera every frame.

@@ -1,0 +1,15 @@
+namespace klotor.debug
+
+/// Debug QA entry point (`blood build klotor.debug.main --dev -o klotor-debug`):
+/// activates JSONL structured logging (`events.jsonl`), `F10` QA snapshots, and `F9` live mirror.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        klotor.GpuHostSys,
+        klotor.AudioHostSys,
+        klotor.VideoHostSys,
+        klotor.KlLog.Null,
+    } {
+        klotor.run_entry(true)
+    }
+}

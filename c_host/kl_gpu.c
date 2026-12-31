@@ -8,6 +8,7 @@
 
 #define KL_MAX_TEXTURES 4096
 #define KL_MAX_MESHES   8192
+#define KL_MAX_BONES    32
 
 typedef struct {
     SDL_GPUTexture *tex;
@@ -20,11 +21,13 @@ typedef struct {
     SDL_GPUBuffer *ib;
     uint32_t vert_count;
     uint32_t idx_count;
+    bool is_skinned;
 } KlMesh;
 
 static struct {
     bool initialized;
     bool headless;
+    SDL_GPUShaderFormat shader_format;
     uint32_t width;
     uint32_t height;
     SDL_Window *window;
@@ -33,9 +36,19 @@ static struct {
     SDL_GPUGraphicsPipeline *pipeline_alpha;
     SDL_GPUGraphicsPipeline *pipeline_additive;
     SDL_GPUGraphicsPipeline *pipeline_wire;
+    SDL_GPUGraphicsPipeline *pipeline_skinned_solid;
+    SDL_GPUGraphicsPipeline *pipeline_skinned_alpha;
+    SDL_GPUGraphicsPipeline *pipeline_skinned_additive;
+    SDL_GPUGraphicsPipeline *pipeline_video;
+    SDL_GPUGraphicsPipeline *pipeline_hud;
     SDL_GPUSampler *sampler;
     SDL_GPUTexture *color_target;
     SDL_GPUTexture *depth_target;
+    SDL_GPUTexture *hud_tex;
+    uint32_t hud_w;
+    uint32_t hud_h;
+    bool hud_active;
+    char hud_last_text[256];
 
     SDL_GPUCommandBuffer *frame_cmd;
     SDL_GPURenderPass *frame_pass;
@@ -47,9 +60,9 @@ static struct {
     uint32_t mesh_count;
 
     bool mouse_captured;
+    bool left_mouse_down;
+    bool right_mouse_down;
     bool quit_requested;
-    bool toggle_lightmaps;
-    bool toggle_walkmesh;
 } g = {0};
 
 static char *kl_dup_str(const uint8_t *p, size_t n) {
@@ -117,7 +130,13 @@ uint32_t kl_gpu_init(uint32_t win_w, uint32_t win_h, uint32_t headless, const ui
         return 0;
     }
 
+    /* Prefer SPIR-V (Vulkan on both Linux and Windows); fall back to DXIL on D3D12-only Windows. */
+    g.shader_format = SDL_GPU_SHADERFORMAT_SPIRV;
     g.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, NULL);
+    if (!g.device) {
+        g.shader_format = SDL_GPU_SHADERFORMAT_DXIL;
+        g.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_DXIL, false, NULL);
+    }
     if (!g.device) {
         fprintf(stderr, "klotor: SDL_CreateGPUDevice failed: %s\n", SDL_GetError());
         SDL_Quit();
@@ -171,6 +190,10 @@ uint32_t kl_gpu_init(uint32_t win_w, uint32_t win_h, uint32_t headless, const ui
     return 1;
 }
 
+uint32_t kl_gpu_shader_format(void) {
+    return (g.shader_format == SDL_GPU_SHADERFORMAT_DXIL) ? 1u : 0u;
+}
+
 void kl_gpu_shutdown(void) {
     if (!g.initialized) return;
     SDL_WaitForGPUIdle(g.device);
@@ -186,6 +209,12 @@ void kl_gpu_shutdown(void) {
     if (g.pipeline_alpha) SDL_ReleaseGPUGraphicsPipeline(g.device, g.pipeline_alpha);
     if (g.pipeline_additive) SDL_ReleaseGPUGraphicsPipeline(g.device, g.pipeline_additive);
     if (g.pipeline_wire) SDL_ReleaseGPUGraphicsPipeline(g.device, g.pipeline_wire);
+    if (g.pipeline_skinned_solid) SDL_ReleaseGPUGraphicsPipeline(g.device, g.pipeline_skinned_solid);
+    if (g.pipeline_skinned_alpha) SDL_ReleaseGPUGraphicsPipeline(g.device, g.pipeline_skinned_alpha);
+    if (g.pipeline_skinned_additive) SDL_ReleaseGPUGraphicsPipeline(g.device, g.pipeline_skinned_additive);
+    if (g.pipeline_video) SDL_ReleaseGPUGraphicsPipeline(g.device, g.pipeline_video);
+    if (g.pipeline_hud) SDL_ReleaseGPUGraphicsPipeline(g.device, g.pipeline_hud);
+    if (g.hud_tex) SDL_ReleaseGPUTexture(g.device, g.hud_tex);
     if (g.sampler) SDL_ReleaseGPUSampler(g.device, g.sampler);
     if (g.color_target) SDL_ReleaseGPUTexture(g.device, g.color_target);
     if (g.depth_target) SDL_ReleaseGPUTexture(g.device, g.depth_target);
@@ -201,18 +230,40 @@ void kl_gpu_shutdown(void) {
     memset(&g, 0, sizeof(g));
 }
 
+static void kl_fill_blend(SDL_GPUColorTargetDescription *ctd, int blend_mode) {
+    ctd->format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    if (blend_mode == 1) {
+        ctd->blend_state.enable_blend = true;
+        ctd->blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        ctd->blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        ctd->blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        ctd->blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        ctd->blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        ctd->blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    } else if (blend_mode == 2) {
+        ctd->blend_state.enable_blend = true;
+        ctd->blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        ctd->blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        ctd->blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        ctd->blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        ctd->blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        ctd->blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    }
+}
+
 static SDL_GPUGraphicsPipeline *kl_make_pipeline(
     SDL_GPUShader *vs,
     SDL_GPUShader *fs,
     SDL_GPUFillMode fill_mode,
-    int blend_mode /* 0=opaque, 1=alpha, 2=additive */
+    int blend_mode,
+    bool skinned
 ) {
     SDL_GPUVertexBufferDescription vbd = {0};
     vbd.slot = 0;
-    vbd.pitch = 10 * sizeof(float);
+    vbd.pitch = (skinned ? 18u : 10u) * (uint32_t)sizeof(float);
     vbd.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
 
-    SDL_GPUVertexAttribute attrs[4] = {0};
+    SDL_GPUVertexAttribute attrs[6] = {0};
     attrs[0].location = 0;
     attrs[0].buffer_slot = 0;
     attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
@@ -221,37 +272,30 @@ static SDL_GPUGraphicsPipeline *kl_make_pipeline(
     attrs[1].location = 1;
     attrs[1].buffer_slot = 0;
     attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-    attrs[1].offset = 3 * sizeof(float);
+    attrs[1].offset = 3u * (uint32_t)sizeof(float);
 
     attrs[2].location = 2;
     attrs[2].buffer_slot = 0;
     attrs[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-    attrs[2].offset = 6 * sizeof(float);
+    attrs[2].offset = 6u * (uint32_t)sizeof(float);
 
     attrs[3].location = 3;
     attrs[3].buffer_slot = 0;
     attrs[3].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-    attrs[3].offset = 8 * sizeof(float);
+    attrs[3].offset = 8u * (uint32_t)sizeof(float);
+
+    attrs[4].location = 4;
+    attrs[4].buffer_slot = 0;
+    attrs[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attrs[4].offset = 10u * (uint32_t)sizeof(float);
+
+    attrs[5].location = 5;
+    attrs[5].buffer_slot = 0;
+    attrs[5].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+    attrs[5].offset = 14u * (uint32_t)sizeof(float);
 
     SDL_GPUColorTargetDescription ctd = {0};
-    ctd.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    if (blend_mode == 1) {
-        ctd.blend_state.enable_blend = true;
-        ctd.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-        ctd.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-        ctd.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-        ctd.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        ctd.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-        ctd.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-    } else if (blend_mode == 2) {
-        ctd.blend_state.enable_blend = true;
-        ctd.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-        ctd.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        ctd.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-        ctd.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        ctd.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        ctd.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-    }
+    kl_fill_blend(&ctd, blend_mode);
 
     SDL_GPUGraphicsPipelineCreateInfo pi = {0};
     pi.vertex_shader = vs;
@@ -259,10 +303,12 @@ static SDL_GPUGraphicsPipeline *kl_make_pipeline(
     pi.vertex_input_state.vertex_buffer_descriptions = &vbd;
     pi.vertex_input_state.num_vertex_buffers = 1;
     pi.vertex_input_state.vertex_attributes = attrs;
-    pi.vertex_input_state.num_vertex_attributes = 4;
+    pi.vertex_input_state.num_vertex_attributes = skinned ? 6u : 4u;
     pi.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     pi.rasterizer_state.fill_mode = fill_mode;
-    pi.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pi.rasterizer_state.cull_mode = (blend_mode == 0 && fill_mode == SDL_GPU_FILLMODE_FILL)
+        ? SDL_GPU_CULLMODE_BACK
+        : SDL_GPU_CULLMODE_NONE;
     pi.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pi.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
     pi.depth_stencil_state.enable_depth_test = true;
@@ -284,7 +330,7 @@ uint32_t kl_gpu_load_shaders(const uint8_t *vert_spv, size_t vert_len, const uin
     vsi.code = vert_spv;
     vsi.code_size = vert_len;
     vsi.entrypoint = "main";
-    vsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    vsi.format = g.shader_format;
     vsi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
     vsi.num_uniform_buffers = 1;
     SDL_GPUShader *vs = SDL_CreateGPUShader(g.device, &vsi);
@@ -297,7 +343,7 @@ uint32_t kl_gpu_load_shaders(const uint8_t *vert_spv, size_t vert_len, const uin
     fsi.code = frag_spv;
     fsi.code_size = frag_len;
     fsi.entrypoint = "main";
-    fsi.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    fsi.format = g.shader_format;
     fsi.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
     fsi.num_samplers = 2;
     fsi.num_uniform_buffers = 1;
@@ -308,10 +354,10 @@ uint32_t kl_gpu_load_shaders(const uint8_t *vert_spv, size_t vert_len, const uin
         return 0;
     }
 
-    g.pipeline_solid = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 0);
-    g.pipeline_alpha = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 1);
-    g.pipeline_additive = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 2);
-    g.pipeline_wire = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_LINE, 0);
+    g.pipeline_solid = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 0, false);
+    g.pipeline_alpha = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 1, false);
+    g.pipeline_additive = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 2, false);
+    g.pipeline_wire = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_LINE, 0, false);
 
     SDL_ReleaseGPUShader(g.device, vs);
     SDL_ReleaseGPUShader(g.device, fs);
@@ -321,6 +367,155 @@ uint32_t kl_gpu_load_shaders(const uint8_t *vert_spv, size_t vert_len, const uin
         return 0;
     }
     return 1;
+}
+
+uint32_t kl_gpu_load_skinned_shader(const uint8_t *vert_spv, size_t vert_len, const uint8_t *frag_spv, size_t frag_len) {
+    if (!g.initialized || !vert_spv || !frag_spv || vert_len == 0 || frag_len == 0) {
+        return 0;
+    }
+
+    SDL_GPUShaderCreateInfo vsi = {0};
+    vsi.code = vert_spv;
+    vsi.code_size = vert_len;
+    vsi.entrypoint = "main";
+    vsi.format = g.shader_format;
+    vsi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+    vsi.num_uniform_buffers = 1;
+    SDL_GPUShader *vs = SDL_CreateGPUShader(g.device, &vsi);
+    if (!vs) {
+        fprintf(stderr, "klotor: skinned vertex shader failed: %s\n", SDL_GetError());
+        return 0;
+    }
+
+    SDL_GPUShaderCreateInfo fsi = {0};
+    fsi.code = frag_spv;
+    fsi.code_size = frag_len;
+    fsi.entrypoint = "main";
+    fsi.format = g.shader_format;
+    fsi.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    fsi.num_samplers = 2;
+    fsi.num_uniform_buffers = 1;
+    SDL_GPUShader *fs = SDL_CreateGPUShader(g.device, &fsi);
+    if (!fs) {
+        fprintf(stderr, "klotor: skinned fragment shader failed: %s\n", SDL_GetError());
+        SDL_ReleaseGPUShader(g.device, vs);
+        return 0;
+    }
+
+    g.pipeline_skinned_solid = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 0, true);
+    g.pipeline_skinned_alpha = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 1, true);
+    g.pipeline_skinned_additive = kl_make_pipeline(vs, fs, SDL_GPU_FILLMODE_FILL, 2, true);
+
+    SDL_ReleaseGPUShader(g.device, vs);
+    SDL_ReleaseGPUShader(g.device, fs);
+
+    if (!g.pipeline_skinned_solid) {
+        fprintf(stderr, "klotor: SDL_CreateGPUGraphicsPipeline(skinned) failed: %s\n", SDL_GetError());
+        return 0;
+    }
+    return 1;
+}
+
+uint32_t kl_gpu_load_video_shaders(const uint8_t *vert_spv, size_t vert_len, const uint8_t *frag_spv, size_t frag_len) {
+    if (!g.initialized || !vert_spv || !frag_spv || vert_len == 0 || frag_len == 0) {
+        return 0;
+    }
+
+    SDL_GPUShaderCreateInfo vsi = {0};
+    vsi.code = vert_spv;
+    vsi.code_size = vert_len;
+    vsi.entrypoint = "main";
+    vsi.format = g.shader_format;
+    vsi.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+    vsi.num_uniform_buffers = 0;
+    SDL_GPUShader *vs = SDL_CreateGPUShader(g.device, &vsi);
+    if (!vs) {
+        fprintf(stderr, "klotor: video vertex shader failed: %s\n", SDL_GetError());
+        return 0;
+    }
+
+    SDL_GPUShaderCreateInfo fsi = {0};
+    fsi.code = frag_spv;
+    fsi.code_size = frag_len;
+    fsi.entrypoint = "main";
+    fsi.format = g.shader_format;
+    fsi.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    fsi.num_samplers = 1;
+    fsi.num_uniform_buffers = 1;
+    SDL_GPUShader *fs = SDL_CreateGPUShader(g.device, &fsi);
+    if (!fs) {
+        fprintf(stderr, "klotor: video fragment shader failed: %s\n", SDL_GetError());
+        SDL_ReleaseGPUShader(g.device, vs);
+        return 0;
+    }
+
+    SDL_GPUColorTargetDescription ctd = {0};
+    ctd.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+
+    SDL_GPUGraphicsPipelineCreateInfo pi = {0};
+    pi.vertex_shader = vs;
+    pi.fragment_shader = fs;
+    pi.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    pi.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pi.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    pi.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    pi.depth_stencil_state.enable_depth_test = false;
+    pi.depth_stencil_state.enable_depth_write = false;
+    pi.target_info.color_target_descriptions = &ctd;
+    pi.target_info.num_color_targets = 1;
+    pi.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    pi.target_info.has_depth_stencil_target = true;
+
+    g.pipeline_video = SDL_CreateGPUGraphicsPipeline(g.device, &pi);
+
+    SDL_GPUColorTargetDescription hud_ctd = {0};
+    kl_fill_blend(&hud_ctd, 1);
+    pi.target_info.color_target_descriptions = &hud_ctd;
+    g.pipeline_hud = SDL_CreateGPUGraphicsPipeline(g.device, &pi);
+
+    SDL_ReleaseGPUShader(g.device, vs);
+    SDL_ReleaseGPUShader(g.device, fs);
+
+    if (!g.pipeline_video) {
+        fprintf(stderr, "klotor: SDL_CreateGPUGraphicsPipeline(video) failed: %s\n", SDL_GetError());
+        return 0;
+    }
+    return 1;
+}
+
+static bool kl_upload_tex_pixels(SDL_GPUTexture *tex, uint32_t w, uint32_t h, const uint8_t *pixels, size_t expected) {
+    SDL_GPUTransferBufferCreateInfo tbi = {0};
+    tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tbi.size = (Uint32)expected;
+    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g.device, &tbi);
+    if (!tb) return false;
+
+    void *mapped = SDL_MapGPUTransferBuffer(g.device, tb, false);
+    if (mapped) {
+        memcpy(mapped, pixels, expected);
+        SDL_UnmapGPUTransferBuffer(g.device, tb);
+    }
+
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g.device);
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+
+    SDL_GPUTextureTransferInfo src = {0};
+    src.transfer_buffer = tb;
+    src.offset = 0;
+    src.pixels_per_row = w;
+    src.rows_per_layer = h;
+
+    SDL_GPUTextureRegion dst = {0};
+    dst.texture = tex;
+    dst.w = w;
+    dst.h = h;
+    dst.d = 1;
+
+    SDL_UploadToGPUTexture(cp, &src, &dst, false);
+    SDL_EndGPUCopyPass(cp);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    SDL_ReleaseGPUTransferBuffer(g.device, tb);
+    return true;
 }
 
 uint32_t kl_gpu_upload_texture_rgba8(uint32_t w, uint32_t h, const uint8_t *pixels, size_t pixels_len) {
@@ -348,40 +543,10 @@ uint32_t kl_gpu_upload_texture_rgba8(uint32_t w, uint32_t h, const uint8_t *pixe
         return 0;
     }
 
-    SDL_GPUTransferBufferCreateInfo tbi = {0};
-    tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    tbi.size = (Uint32)expected;
-    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g.device, &tbi);
-    if (!tb) {
+    if (!kl_upload_tex_pixels(tex, w, h, pixels, expected)) {
         SDL_ReleaseGPUTexture(g.device, tex);
         return 0;
     }
-
-    void *mapped = SDL_MapGPUTransferBuffer(g.device, tb, false);
-    if (mapped) {
-        memcpy(mapped, pixels, expected);
-        SDL_UnmapGPUTransferBuffer(g.device, tb);
-    }
-
-    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g.device);
-    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
-
-    SDL_GPUTextureTransferInfo src = {0};
-    src.transfer_buffer = tb;
-    src.offset = 0;
-    src.pixels_per_row = w;
-    src.rows_per_layer = h;
-
-    SDL_GPUTextureRegion dst = {0};
-    dst.texture = tex;
-    dst.w = w;
-    dst.h = h;
-    dst.d = 1;
-
-    SDL_UploadToGPUTexture(cp, &src, &dst, false);
-    SDL_EndGPUCopyPass(cp);
-    SDL_SubmitGPUCommandBuffer(cmd);
-    SDL_ReleaseGPUTransferBuffer(g.device, tb);
 
     uint32_t id = g.texture_count + 1;
     g.textures[g.texture_count].tex = tex;
@@ -391,22 +556,39 @@ uint32_t kl_gpu_upload_texture_rgba8(uint32_t w, uint32_t h, const uint8_t *pixe
     return id;
 }
 
-uint32_t kl_gpu_upload_mesh(
+uint32_t kl_gpu_update_texture_rgba8(uint32_t tex_id, uint32_t w, uint32_t h, const uint8_t *pixels, size_t pixels_len) {
+    if (!g.initialized || tex_id == 0 || tex_id > g.texture_count || !pixels || g.frame_pass != NULL) {
+        return 0;
+    }
+    KlTexture *kt = &g.textures[tex_id - 1];
+    if (!kt->tex || kt->w != w || kt->h != h) {
+        return 0;
+    }
+    size_t expected = (size_t)w * (size_t)h * 4;
+    if (pixels_len < expected) {
+        return 0;
+    }
+    return kl_upload_tex_pixels(kt->tex, w, h, pixels, expected) ? 1u : 0u;
+}
+
+static uint32_t kl_upload_mesh_common(
     const float *verts,
     size_t vert_floats,
     uint32_t vert_count,
+    uint32_t floats_per_vert,
     const uint32_t *indices,
     size_t idx_slice_len,
-    uint32_t idx_count
+    uint32_t idx_count,
+    bool is_skinned
 ) {
     if (!g.initialized || !verts || !indices || vert_count == 0 || idx_count == 0 || g.mesh_count >= KL_MAX_MESHES) {
         return 0;
     }
-    if (vert_floats < (size_t)vert_count * 10 || idx_slice_len < (size_t)idx_count) {
+    if (vert_floats < (size_t)vert_count * (size_t)floats_per_vert || idx_slice_len < (size_t)idx_count) {
         return 0;
     }
 
-    Uint32 vb_size = (Uint32)((size_t)vert_count * 10 * sizeof(float));
+    Uint32 vb_size = (Uint32)((size_t)vert_count * (size_t)floats_per_vert * sizeof(float));
     Uint32 ib_size = (Uint32)((size_t)idx_count * sizeof(uint32_t));
 
     SDL_GPUBufferCreateInfo vbi = {0};
@@ -462,12 +644,35 @@ uint32_t kl_gpu_upload_mesh(
     g.meshes[g.mesh_count].ib = ib;
     g.meshes[g.mesh_count].vert_count = vert_count;
     g.meshes[g.mesh_count].idx_count = idx_count;
+    g.meshes[g.mesh_count].is_skinned = is_skinned;
     g.mesh_count++;
     return id;
 }
 
+uint32_t kl_gpu_upload_mesh(
+    const float *verts,
+    size_t vert_floats,
+    uint32_t vert_count,
+    const uint32_t *indices,
+    size_t idx_slice_len,
+    uint32_t idx_count
+) {
+    return kl_upload_mesh_common(verts, vert_floats, vert_count, 10u, indices, idx_slice_len, idx_count, false);
+}
+
+uint32_t kl_gpu_upload_skinned_mesh(
+    const float *verts,
+    size_t vert_floats,
+    uint32_t vert_count,
+    const uint32_t *indices,
+    size_t idx_slice_len,
+    uint32_t idx_count
+) {
+    return kl_upload_mesh_common(verts, vert_floats, vert_count, 18u, indices, idx_slice_len, idx_count, true);
+}
+
 uint32_t kl_gpu_begin_frame(float r, float g_col, float b, float a) {
-    if (!g.initialized || !g.pipeline_solid) return 0;
+    if (!g.initialized) return 0;
 
     if (!g.headless && g.window) {
         int ww = 0, hh = 0;
@@ -517,7 +722,7 @@ void kl_gpu_draw_mesh(
     uint32_t lightmap_tex,
     uint32_t flags
 ) {
-    if (!g.frame_pass || mesh_id == 0 || mesh_id > g.mesh_count || !mvp || mvp_len < 16) return;
+    if (!g.frame_pass || !g.pipeline_solid || mesh_id == 0 || mesh_id > g.mesh_count || !mvp || mvp_len < 16) return;
     if (diffuse_tex == 0 || diffuse_tex > g.texture_count) return;
     if (lightmap_tex == 0 || lightmap_tex > g.texture_count) lightmap_tex = diffuse_tex;
 
@@ -551,9 +756,301 @@ void kl_gpu_draw_mesh(
     SDL_DrawGPUIndexedPrimitives(g.frame_pass, m->idx_count, 1, 0, 0, 0);
 }
 
+void kl_gpu_draw_skinned_mesh(
+    uint32_t mesh_id,
+    const float *mvp,
+    size_t mvp_len,
+    const float *bones,
+    size_t bones_len,
+    uint32_t bone_count,
+    uint32_t diffuse_tex,
+    uint32_t lightmap_tex,
+    uint32_t flags
+) {
+    if (!g.frame_pass || !g.pipeline_skinned_solid || mesh_id == 0 || mesh_id > g.mesh_count || !mvp || mvp_len < 16) return;
+    if (diffuse_tex == 0 || diffuse_tex > g.texture_count) return;
+    if (lightmap_tex == 0 || lightmap_tex > g.texture_count) lightmap_tex = diffuse_tex;
+
+    SDL_GPUGraphicsPipeline *pipe = g.pipeline_skinned_solid;
+    if ((flags & 32u) != 0u && g.pipeline_skinned_additive) {
+        pipe = g.pipeline_skinned_additive;
+    } else if ((flags & 64u) != 0u && g.pipeline_skinned_alpha) {
+        pipe = g.pipeline_skinned_alpha;
+    }
+    SDL_BindGPUGraphicsPipeline(g.frame_pass, pipe);
+
+    KlMesh *m = &g.meshes[mesh_id - 1];
+    SDL_GPUBufferBinding vbb = { .buffer = m->vb, .offset = 0 };
+    SDL_BindGPUVertexBuffers(g.frame_pass, 0, &vbb, 1);
+
+    SDL_GPUBufferBinding ibb = { .buffer = m->ib, .offset = 0 };
+    SDL_BindGPUIndexBuffer(g.frame_pass, &ibb, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+
+    SDL_GPUTextureSamplerBinding tsb[2] = {
+        { .texture = g.textures[diffuse_tex - 1].tex, .sampler = g.sampler },
+        { .texture = g.textures[lightmap_tex - 1].tex, .sampler = g.sampler },
+    };
+    SDL_BindGPUFragmentSamplers(g.frame_pass, 0, tsb, 2);
+
+    /* Pack u_mvp + u_bones[32] (528 floats = 2112 bytes), filling unused bones with identity. */
+    float ubo[16 + KL_MAX_BONES * 16];
+    memcpy(ubo, mvp, 16 * sizeof(float));
+    uint32_t valid = bone_count;
+    if (valid > KL_MAX_BONES) valid = KL_MAX_BONES;
+    if (!bones || bones_len < (size_t)valid * 16) valid = 0;
+
+    if (valid > 0) {
+        memcpy(ubo + 16, bones, (size_t)valid * 16 * sizeof(float));
+    }
+    for (uint32_t b = valid; b < KL_MAX_BONES; b++) {
+        float *dst = ubo + 16 + (size_t)b * 16;
+        memset(dst, 0, 16 * sizeof(float));
+        dst[0] = 1.0f;
+        dst[5] = 1.0f;
+        dst[10] = 1.0f;
+        dst[15] = 1.0f;
+    }
+
+    SDL_PushGPUVertexUniformData(g.frame_cmd, 0, ubo, sizeof(ubo));
+    uint32_t fbuf[4] = { flags, 0, 0, 0 };
+    SDL_PushGPUFragmentUniformData(g.frame_cmd, 0, fbuf, sizeof(fbuf));
+
+    SDL_DrawGPUIndexedPrimitives(g.frame_pass, m->idx_count, 1, 0, 0, 0);
+}
+
+void kl_gpu_draw_fullscreen_tex(uint32_t tex_id, float video_aspect, float view_aspect) {
+    if (!g.frame_pass || !g.pipeline_video || tex_id == 0 || tex_id > g.texture_count) return;
+
+    float sx = 1.0f, sy = 1.0f, ox = 0.0f, oy = 0.0f;
+    if (video_aspect > 0.01f && view_aspect > 0.01f) {
+        if (view_aspect > video_aspect) {
+            /* Pillarbox left/right */
+            float frac = video_aspect / view_aspect;
+            sx = 1.0f / frac;
+            ox = (1.0f - frac) * 0.5f;
+        } else {
+            /* Letterbox top/bottom */
+            float frac = view_aspect / video_aspect;
+            sy = 1.0f / frac;
+            oy = (1.0f - frac) * 0.5f;
+        }
+    }
+
+    SDL_BindGPUGraphicsPipeline(g.frame_pass, g.pipeline_video);
+    SDL_GPUTextureSamplerBinding tsb = {
+        .texture = g.textures[tex_id - 1].tex,
+        .sampler = g.sampler,
+    };
+    SDL_BindGPUFragmentSamplers(g.frame_pass, 0, &tsb, 1);
+
+    float ubo[4] = { sx, sy, ox, oy };
+    SDL_PushGPUFragmentUniformData(g.frame_cmd, 0, ubo, sizeof(ubo));
+    SDL_DrawGPUPrimitives(g.frame_pass, 3, 1, 0, 0);
+}
+
+static void kl_font5x7_rows(char ch, uint8_t out[7]) {
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+    static const uint8_t d0[7] = {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E};
+    static const uint8_t d1[7] = {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E};
+    static const uint8_t d2[7] = {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F};
+    static const uint8_t d3[7] = {0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E};
+    static const uint8_t d4[7] = {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02};
+    static const uint8_t d5[7] = {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E};
+    static const uint8_t d6[7] = {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E};
+    static const uint8_t d7[7] = {0x1F,0x01,0x02,0x04,0x08,0x08,0x08};
+    static const uint8_t d8[7] = {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E};
+    static const uint8_t d9[7] = {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C};
+    static const uint8_t la[7] = {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11};
+    static const uint8_t lb[7] = {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E};
+    static const uint8_t lc[7] = {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};
+    static const uint8_t ld[7] = {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C};
+    static const uint8_t le[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};
+    static const uint8_t lf[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};
+    static const uint8_t lg[7] = {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F};
+    static const uint8_t lh[7] = {0x11,0x11,0x11,0x1F,0x11,0x11,0x11};
+    static const uint8_t li[7] = {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E};
+    static const uint8_t lj[7] = {0x07,0x02,0x02,0x02,0x12,0x12,0x0C};
+    static const uint8_t lk[7] = {0x11,0x12,0x14,0x18,0x14,0x12,0x11};
+    static const uint8_t ll[7] = {0x10,0x10,0x10,0x10,0x10,0x10,0x1F};
+    static const uint8_t lm[7] = {0x11,0x1B,0x15,0x15,0x11,0x11,0x11};
+    static const uint8_t ln[7] = {0x11,0x19,0x15,0x13,0x11,0x11,0x11};
+    static const uint8_t lo[7] = {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E};
+    static const uint8_t lp[7] = {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};
+    static const uint8_t lq[7] = {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D};
+    static const uint8_t lr[7] = {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11};
+    static const uint8_t ls[7] = {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};
+    static const uint8_t lt[7] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x04};
+    static const uint8_t lu[7] = {0x11,0x11,0x11,0x11,0x11,0x11,0x0E};
+    static const uint8_t lv[7] = {0x11,0x11,0x11,0x11,0x11,0x0A,0x04};
+    static const uint8_t lw[7] = {0x11,0x11,0x11,0x15,0x15,0x1B,0x11};
+    static const uint8_t lx[7] = {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11};
+    static const uint8_t ly[7] = {0x11,0x11,0x0A,0x04,0x04,0x04,0x04};
+    static const uint8_t lz[7] = {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F};
+    static const uint8_t sdot[7] = {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C};
+    static const uint8_t smin[7] = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
+    static const uint8_t scol[7] = {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00};
+    static const uint8_t scom[7] = {0x00,0x00,0x00,0x00,0x04,0x04,0x08};
+    static const uint8_t slb[7]  = {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E};
+    static const uint8_t srb[7]  = {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E};
+    static const uint8_t slp[7]  = {0x02,0x04,0x08,0x08,0x08,0x04,0x02};
+    static const uint8_t srp[7]  = {0x08,0x04,0x02,0x02,0x02,0x04,0x08};
+    static const uint8_t sgt[7]  = {0x10,0x08,0x04,0x02,0x04,0x08,0x10};
+    static const uint8_t sbar[7] = {0x04,0x04,0x04,0x04,0x04,0x04,0x04};
+    static const uint8_t sfs[7]  = {0x01,0x02,0x02,0x04,0x08,0x08,0x10};
+    static const uint8_t sund[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x1F};
+    static const uint8_t spl[7]  = {0x00,0x04,0x04,0x1F,0x04,0x04,0x00};
+    static const uint8_t seq[7]  = {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00};
+    static const uint8_t spc[7]  = {0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+    const uint8_t *src = spc;
+    switch (ch) {
+        case '0': src = d0; break; case '1': src = d1; break; case '2': src = d2; break;
+        case '3': src = d3; break; case '4': src = d4; break; case '5': src = d5; break;
+        case '6': src = d6; break; case '7': src = d7; break; case '8': src = d8; break;
+        case '9': src = d9; break;
+        case 'A': src = la; break; case 'B': src = lb; break; case 'C': src = lc; break;
+        case 'D': src = ld; break; case 'E': src = le; break; case 'F': src = lf; break;
+        case 'G': src = lg; break; case 'H': src = lh; break; case 'I': src = li; break;
+        case 'J': src = lj; break; case 'K': src = lk; break; case 'L': src = ll; break;
+        case 'M': src = lm; break; case 'N': src = ln; break; case 'O': src = lo; break;
+        case 'P': src = lp; break; case 'Q': src = lq; break; case 'R': src = lr; break;
+        case 'S': src = ls; break; case 'T': src = lt; break; case 'U': src = lu; break;
+        case 'V': src = lv; break; case 'W': src = lw; break; case 'X': src = lx; break;
+        case 'Y': src = ly; break; case 'Z': src = lz; break;
+        case '.': src = sdot; break; case '-': src = smin; break; case ':': src = scol; break;
+        case ',': src = scom; break; case '[': src = slb; break;  case ']': src = srb; break;
+        case '(': src = slp; break;  case ')': src = srp; break;  case '>': src = sgt; break;
+        case '|': src = sbar; break; case '/': src = sfs; break;  case '_': src = sund; break;
+        case '+': src = spl; break;  case '=': src = seq; break;
+        default: src = spc; break;
+    }
+    memcpy(out, src, 7);
+}
+
+void kl_gpu_set_debug_hud(const uint8_t *text_ptr, size_t text_len) {
+    if (!g.initialized || g.frame_pass != NULL) return;
+    if (!text_ptr || text_len == 0) {
+        g.hud_active = false;
+        g.hud_last_text[0] = '\0';
+        return;
+    }
+    size_t n = text_len < (sizeof(g.hud_last_text) - 1) ? text_len : (sizeof(g.hud_last_text) - 1);
+    if (g.hud_active && strlen(g.hud_last_text) == n && memcmp(g.hud_last_text, text_ptr, n) == 0) {
+        return;
+    }
+    memcpy(g.hud_last_text, text_ptr, n);
+    g.hud_last_text[n] = '\0';
+
+    const uint32_t hud_w = 536;
+    const uint32_t hud_h = 48;
+    if (!g.hud_tex) {
+        SDL_GPUTextureCreateInfo ci = {0};
+        ci.type = SDL_GPU_TEXTURETYPE_2D;
+        ci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        ci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        ci.width = hud_w;
+        ci.height = hud_h;
+        ci.layer_count_or_depth = 1;
+        ci.num_levels = 1;
+        ci.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        g.hud_tex = SDL_CreateGPUTexture(g.device, &ci);
+        if (!g.hud_tex) return;
+        g.hud_w = hud_w;
+        g.hud_h = hud_h;
+    }
+
+    size_t byte_len = (size_t)hud_w * (size_t)hud_h * 4;
+    uint8_t *rgba = (uint8_t *)malloc(byte_len);
+    if (!rgba) return;
+
+    /* Translucent dark slate panel with a 1px cyan accent border */
+    for (uint32_t y = 0; y < hud_h; y++) {
+        for (uint32_t x = 0; x < hud_w; x++) {
+            size_t p = ((size_t)y * hud_w + x) * 4;
+            bool border = (x == 0 || y == 0 || x == hud_w - 1 || y == hud_h - 1);
+            if (border) {
+                rgba[p + 0] = 68;
+                rgba[p + 1] = 180;
+                rgba[p + 2] = 230;
+                rgba[p + 3] = 225;
+            } else {
+                rgba[p + 0] = 10;
+                rgba[p + 1] = 15;
+                rgba[p + 2] = 24;
+                rgba[p + 3] = 212;
+            }
+        }
+    }
+
+    /* Rasterize up to 2 lines at 2x pixel scale (10x14 glyphs, 12px advance) */
+    uint32_t cx = 10;
+    uint32_t cy = 8;
+    uint32_t line_idx = 0;
+    for (size_t i = 0; i < n; i++) {
+        char ch = g.hud_last_text[i];
+        if (ch == '\n') {
+            line_idx++;
+            if (line_idx >= 2) break;
+            cx = 10;
+            cy = 27;
+            continue;
+        }
+        if (cx + 10 >= hud_w - 6) continue;
+        uint8_t rows[7];
+        kl_font5x7_rows(ch, rows);
+        uint8_t cr = (line_idx == 0) ? 236 : 145;
+        uint8_t cg = (line_idx == 0) ? 248 : 222;
+        uint8_t cb = (line_idx == 0) ? 255 : 255;
+        for (uint32_t r = 0; r < 7; r++) {
+            uint8_t bits = rows[r];
+            for (uint32_t c = 0; c < 5; c++) {
+                if ((bits & (uint8_t)(1u << (4u - c))) == 0) continue;
+                for (uint32_t sy = 0; sy < 2; sy++) {
+                    for (uint32_t sx = 0; sx < 2; sx++) {
+                        uint32_t px = cx + c * 2 + sx;
+                        uint32_t py = cy + r * 2 + sy;
+                        if (px < hud_w && py < hud_h) {
+                            size_t p = ((size_t)py * hud_w + px) * 4;
+                            rgba[p + 0] = cr;
+                            rgba[p + 1] = cg;
+                            rgba[p + 2] = cb;
+                            rgba[p + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        cx += 12;
+    }
+
+    if (kl_upload_tex_pixels(g.hud_tex, hud_w, hud_h, rgba, byte_len)) {
+        g.hud_active = true;
+    }
+    free(rgba);
+}
+
 void kl_gpu_end_frame(void) {
     if (!g.frame_cmd) return;
     if (g.frame_pass) {
+        if (g.hud_active && g.pipeline_hud && g.hud_tex && g.width > 0 && g.height > 0) {
+            SDL_GPUViewport hvp = {
+                .x = 12.0f,
+                .y = 12.0f,
+                .w = (float)g.hud_w,
+                .h = (float)g.hud_h,
+                .min_depth = 0.0f,
+                .max_depth = 1.0f,
+            };
+            SDL_SetGPUViewport(g.frame_pass, &hvp);
+            SDL_BindGPUGraphicsPipeline(g.frame_pass, g.pipeline_hud);
+            SDL_GPUTextureSamplerBinding tsb = {
+                .texture = g.hud_tex,
+                .sampler = g.sampler,
+            };
+            SDL_BindGPUFragmentSamplers(g.frame_pass, 0, &tsb, 1);
+            float ubo[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
+            SDL_PushGPUFragmentUniformData(g.frame_cmd, 0, ubo, sizeof(ubo));
+            SDL_DrawGPUPrimitives(g.frame_pass, 3, 1, 0, 0);
+        }
         SDL_EndGPURenderPass(g.frame_pass);
         g.frame_pass = NULL;
     }
@@ -581,22 +1078,30 @@ void kl_gpu_end_frame(void) {
 }
 
 /*
- * state layout (10 floats):
- *   [0] move_forward (-1..+1)
- *   [1] move_right   (-1..+1)
- *   [2] move_up      (-1..+1)
- *   [3] speed_mult   (1 or 3)
- *   [4] mouse_dx
- *   [5] mouse_dy
- *   [6] viewport_w
- *   [7] viewport_h
- *   [8] toggle_lightmaps (1 if pressed this frame)
- *   [9] toggle_walkmesh  (1 if pressed this frame)
+ * state layout (17 floats):
+ *   [0]  move_forward (-1..+1)
+ *   [1]  move_right   (-1..+1)
+ *   [2]  move_up      (-1..+1)
+ *   [3]  speed_mult   (1 or 3.5)
+ *   [4]  mouse_dx
+ *   [5]  mouse_dy
+ *   [6]  viewport_w
+ *   [7]  viewport_h
+ *   [8]  toggle_lightmaps (L)
+ *   [9]  toggle_walkmesh  (M)
+ *   [10] toggle_camera    (Tab)
+ *   [11] interact         (F)
+ *   [12] lip_demo         (T)
+ *   [13] wheel_delta
+ *   [14] drop_pc          (G)
+ *   [15] toggle_mirror    (F9)
+ *   [16] qa_snapshot      (F10)
  * returns 0 to quit, 1 to keep running.
  */
 uint32_t kl_gpu_poll_input(float *state, size_t state_len) {
     if (!state || state_len < 10) return 0;
-    for (size_t i = 0; i < 10; i++) state[i] = 0.0f;
+    size_t clear_n = state_len < 17 ? state_len : 17;
+    for (size_t i = 0; i < clear_n; i++) state[i] = 0.0f;
     state[3] = 1.0f;
     state[6] = (float)g.width;
     state[7] = (float)g.height;
@@ -605,8 +1110,9 @@ uint32_t kl_gpu_poll_input(float *state, size_t state_len) {
         return 1;
     }
 
-    float mdx = 0.0f, mdy = 0.0f;
-    bool t_lm = false, t_wm = false;
+    float mdx = 0.0f, mdy = 0.0f, wheel = 0.0f;
+    bool t_lm = false, t_wm = false, t_cam = false, t_act = false, t_lip = false, t_drop = false;
+    bool t_mirror = false, t_snap = false;
 
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
@@ -624,15 +1130,47 @@ uint32_t kl_gpu_poll_input(float *state, size_t state_len) {
                 t_lm = true;
             } else if (ev.key.key == SDLK_M) {
                 t_wm = true;
+            } else if (ev.key.key == SDLK_TAB) {
+                t_cam = true;
+            } else if (ev.key.key == SDLK_F) {
+                t_act = true;
+            } else if (ev.key.key == SDLK_T) {
+                t_lip = true;
+            } else if (ev.key.key == SDLK_G) {
+                t_drop = true;
+            } else if (ev.key.key == SDLK_F9) {
+                t_mirror = true;
+            } else if (ev.key.key == SDLK_F10) {
+                t_snap = true;
             }
         } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-            if (ev.button.button == SDL_BUTTON_RIGHT || ev.button.button == SDL_BUTTON_LEFT) {
+            if (ev.button.button == SDL_BUTTON_RIGHT) {
+                g.right_mouse_down = true;
                 g.mouse_captured = true;
                 SDL_SetWindowRelativeMouseMode(g.window, true);
+            } else if (ev.button.button == SDL_BUTTON_LEFT) {
+                g.left_mouse_down = true;
+            }
+        } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            if (ev.button.button == SDL_BUTTON_RIGHT) {
+                g.right_mouse_down = false;
+                g.mouse_captured = false;
+                SDL_SetWindowRelativeMouseMode(g.window, false);
+            } else if (ev.button.button == SDL_BUTTON_LEFT) {
+                g.left_mouse_down = false;
+            }
+        } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            g.left_mouse_down = false;
+            g.right_mouse_down = false;
+            if (g.mouse_captured) {
+                g.mouse_captured = false;
+                SDL_SetWindowRelativeMouseMode(g.window, false);
             }
         } else if (ev.type == SDL_EVENT_MOUSE_MOTION && g.mouse_captured) {
             mdx += ev.motion.xrel;
             mdy += ev.motion.yrel;
+        } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
+            wheel += ev.wheel.y;
         }
     }
 
@@ -650,11 +1188,27 @@ uint32_t kl_gpu_poll_input(float *state, size_t state_len) {
         if (keys[SDL_SCANCODE_UP])    mdy -= 6.0f;
         if (keys[SDL_SCANCODE_DOWN])  mdy += 6.0f;
     }
+    if (g.left_mouse_down && g.right_mouse_down) {
+        state[0] += 1.0f;
+    }
 
     state[4] = mdx;
     state[5] = mdy;
     state[8] = t_lm ? 1.0f : 0.0f;
     state[9] = t_wm ? 1.0f : 0.0f;
+    if (state_len >= 14) {
+        state[10] = t_cam ? 1.0f : 0.0f;
+        state[11] = t_act ? 1.0f : 0.0f;
+        state[12] = t_lip ? 1.0f : 0.0f;
+        state[13] = wheel;
+    }
+    if (state_len >= 15) {
+        state[14] = t_drop ? 1.0f : 0.0f;
+    }
+    if (state_len >= 17) {
+        state[15] = t_mirror ? 1.0f : 0.0f;
+        state[16] = t_snap ? 1.0f : 0.0f;
+    }
     return g.quit_requested ? 0 : 1;
 }
 
@@ -706,15 +1260,21 @@ uint32_t kl_gpu_save_screenshot_ppm(const uint8_t *path_ptr, size_t path_len) {
         return 0;
     }
 
-    FILE *f = fopen(path, "wb");
+    /* SDL_IOFromFile handles UTF-8 file paths portably on both Windows and Linux. */
+    SDL_IOStream *io = SDL_IOFromFile(path, "wb");
     free(path);
-    if (!f) {
+    if (!io) {
         SDL_UnmapGPUTransferBuffer(g.device, tb);
         SDL_ReleaseGPUTransferBuffer(g.device, tb);
         return 0;
     }
 
-    fprintf(f, "P6\n%u %u\n255\n", g.width, g.height);
+    char header[64];
+    int hlen = snprintf(header, sizeof(header), "P6\n%u %u\n255\n", g.width, g.height);
+    if (hlen > 0) {
+        SDL_WriteIO(io, header, (size_t)hlen);
+    }
+
     uint8_t *row = (uint8_t *)malloc((size_t)g.width * 3);
     if (row) {
         for (uint32_t y = 0; y < g.height; y++) {
@@ -724,12 +1284,12 @@ uint32_t kl_gpu_save_screenshot_ppm(const uint8_t *path_ptr, size_t path_len) {
                 row[x * 3 + 1] = src_row[x * 4 + 1];
                 row[x * 3 + 2] = src_row[x * 4 + 2];
             }
-            fwrite(row, 1, (size_t)g.width * 3, f);
+            SDL_WriteIO(io, row, (size_t)g.width * 3);
         }
         free(row);
     }
 
-    fclose(f);
+    SDL_CloseIO(io);
     SDL_UnmapGPUTransferBuffer(g.device, tb);
     SDL_ReleaseGPUTransferBuffer(g.device, tb);
     return 1;
@@ -737,4 +1297,226 @@ uint32_t kl_gpu_save_screenshot_ppm(const uint8_t *path_ptr, size_t path_len) {
 
 uint64_t kl_gpu_now_ns(void) {
     return SDL_GetTicksNS();
+}
+
+void kl_gpu_sleep_ms(uint32_t ms) {
+    SDL_Delay(ms);
+}
+
+static uint32_t kl_crc32_update(uint32_t crc, const uint8_t *buf, size_t len) {
+    uint32_t c = crc ^ 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        c ^= buf[i];
+        for (int b = 0; b < 8; b++) {
+            c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
+        }
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void kl_put_be32(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)((v >> 24) & 0xFFu);
+    dst[1] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[3] = (uint8_t)(v & 0xFFu);
+}
+
+static bool kl_png_write_chunk(SDL_IOStream *io, const char type[4], const uint8_t *data, size_t len) {
+    uint8_t hdr[8];
+    kl_put_be32(hdr, (uint32_t)len);
+    memcpy(hdr + 4, type, 4);
+    if (SDL_WriteIO(io, hdr, 8) != 8) return false;
+    if (len > 0 && SDL_WriteIO(io, data, len) != len) return false;
+    uint32_t crc = kl_crc32_update(0u, (const uint8_t *)type, 4);
+    if (len > 0) crc = kl_crc32_update(crc, data, len);
+    uint8_t cbuf[4];
+    kl_put_be32(cbuf, crc);
+    return SDL_WriteIO(io, cbuf, 4) == 4;
+}
+
+/* Download offscreen color target and atomically write a standard RGB24 PNG (stored DEFLATE, zero external deps). */
+uint32_t kl_gpu_save_screenshot_png(const uint8_t *path_ptr, size_t path_len) {
+    if (!g.initialized || !g.color_target || !g.has_drawn_frame) return 0;
+    char *path = kl_dup_str(path_ptr, path_len);
+    if (!path) return 0;
+
+    char *tmp_path = (char *)malloc(path_len + 5);
+    if (!tmp_path) {
+        free(path);
+        return 0;
+    }
+    memcpy(tmp_path, path, path_len);
+    memcpy(tmp_path + path_len, ".tmp", 5);
+
+    Uint32 byte_size = g.width * g.height * 4;
+    SDL_GPUTransferBufferCreateInfo tbi = {0};
+    tbi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    tbi.size = byte_size;
+    SDL_GPUTransferBuffer *tb = SDL_CreateGPUTransferBuffer(g.device, &tbi);
+    if (!tb) {
+        free(tmp_path);
+        free(path);
+        return 0;
+    }
+
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(g.device);
+    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureRegion src = {0};
+    src.texture = g.color_target;
+    src.w = g.width;
+    src.h = g.height;
+    src.d = 1;
+    SDL_GPUTextureTransferInfo dst = {0};
+    dst.transfer_buffer = tb;
+    dst.pixels_per_row = g.width;
+    dst.rows_per_layer = g.height;
+    SDL_DownloadFromGPUTexture(cp, &src, &dst);
+    SDL_EndGPUCopyPass(cp);
+
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (fence) {
+        SDL_WaitForGPUFences(g.device, true, &fence, 1);
+        SDL_ReleaseGPUFence(g.device, fence);
+    } else {
+        SDL_WaitForGPUIdle(g.device);
+    }
+
+    const uint8_t *rgba = (const uint8_t *)SDL_MapGPUTransferBuffer(g.device, tb, false);
+    if (!rgba) {
+        SDL_ReleaseGPUTransferBuffer(g.device, tb);
+        free(tmp_path);
+        free(path);
+        return 0;
+    }
+
+    size_t row_bytes = 1u + (size_t)g.width * 3u;
+    size_t raw_len = row_bytes * (size_t)g.height;
+    uint8_t *raw = (uint8_t *)malloc(raw_len);
+    size_t num_blocks = (raw_len + 65534u) / 65535u;
+    if (num_blocks == 0) num_blocks = 1;
+    size_t zlib_len = 2u + raw_len + num_blocks * 5u + 4u;
+    uint8_t *zlib = (uint8_t *)malloc(zlib_len);
+    bool ok = false;
+
+    if (raw && zlib) {
+        uint32_t s1 = 1u, s2 = 0u;
+        for (uint32_t y = 0; y < g.height; y++) {
+            uint8_t *out_row = raw + (size_t)y * row_bytes;
+            const uint8_t *in_row = rgba + (size_t)y * (size_t)g.width * 4u;
+            out_row[0] = 0u;
+            for (uint32_t x = 0; x < g.width; x++) {
+                out_row[1u + (size_t)x * 3u + 0u] = in_row[(size_t)x * 4u + 0u];
+                out_row[1u + (size_t)x * 3u + 1u] = in_row[(size_t)x * 4u + 1u];
+                out_row[1u + (size_t)x * 3u + 2u] = in_row[(size_t)x * 4u + 2u];
+            }
+            for (size_t k = 0; k < row_bytes; k++) {
+                s1 = (s1 + out_row[k]) % 65521u;
+                s2 = (s2 + s1) % 65521u;
+            }
+        }
+
+        size_t zp = 0;
+        zlib[zp++] = 0x78u;
+        zlib[zp++] = 0x01u;
+        size_t off = 0;
+        while (off < raw_len) {
+            size_t chunk = raw_len - off;
+            if (chunk > 65535u) chunk = 65535u;
+            bool is_final = (off + chunk >= raw_len);
+            zlib[zp++] = is_final ? 0x01u : 0x00u;
+            zlib[zp++] = (uint8_t)(chunk & 0xFFu);
+            zlib[zp++] = (uint8_t)((chunk >> 8) & 0xFFu);
+            uint16_t nlen = (uint16_t)(~chunk);
+            zlib[zp++] = (uint8_t)(nlen & 0xFFu);
+            zlib[zp++] = (uint8_t)((nlen >> 8) & 0xFFu);
+            memcpy(zlib + zp, raw + off, chunk);
+            zp += chunk;
+            off += chunk;
+        }
+        kl_put_be32(zlib + zp, (s2 << 16) | s1);
+        zp += 4u;
+
+        SDL_IOStream *io = SDL_IOFromFile(tmp_path, "wb");
+        if (io) {
+            static const uint8_t sig[8] = { 137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u };
+            uint8_t ihdr[13] = {0};
+            kl_put_be32(ihdr + 0, g.width);
+            kl_put_be32(ihdr + 4, g.height);
+            ihdr[8] = 8u; /* 8-bit */
+            ihdr[9] = 2u; /* RGB */
+            ok = (SDL_WriteIO(io, sig, 8) == 8)
+                && kl_png_write_chunk(io, "IHDR", ihdr, 13)
+                && kl_png_write_chunk(io, "IDAT", zlib, zp)
+                && kl_png_write_chunk(io, "IEND", NULL, 0);
+            SDL_CloseIO(io);
+            if (ok) {
+                ok = SDL_RenamePath(tmp_path, path);
+            }
+        }
+    }
+
+    free(zlib);
+    free(raw);
+    SDL_UnmapGPUTransferBuffer(g.device, tb);
+    SDL_ReleaseGPUTransferBuffer(g.device, tb);
+    free(tmp_path);
+    free(path);
+    return ok ? 1u : 0u;
+}
+
+uint32_t kl_gpu_mkdir(const uint8_t *path_ptr, size_t path_len) {
+    char *path = kl_dup_str(path_ptr, path_len);
+    if (!path) return 0;
+    bool ok = SDL_CreateDirectory(path);
+    free(path);
+    return ok ? 1u : 0u;
+}
+
+uint32_t kl_gpu_write_file_atomic(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    const uint8_t *data,
+    size_t data_len
+) {
+    char *path = kl_dup_str(path_ptr, path_len);
+    if (!path) return 0;
+    char *tmp = (char *)malloc(path_len + 5);
+    if (!tmp) {
+        free(path);
+        return 0;
+    }
+    memcpy(tmp, path, path_len);
+    memcpy(tmp + path_len, ".tmp", 5);
+
+    SDL_IOStream *io = SDL_IOFromFile(tmp, "wb");
+    bool ok = false;
+    if (io) {
+        ok = (data_len == 0) || (data && SDL_WriteIO(io, data, data_len) == data_len);
+        SDL_CloseIO(io);
+        if (ok) {
+            ok = SDL_RenamePath(tmp, path);
+        }
+    }
+    free(tmp);
+    free(path);
+    return ok ? 1u : 0u;
+}
+
+uint32_t kl_gpu_append_file(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    const uint8_t *data,
+    size_t data_len
+) {
+    if (!data || data_len == 0) return 1u;
+    char *path = kl_dup_str(path_ptr, path_len);
+    if (!path) return 0;
+    SDL_IOStream *io = SDL_IOFromFile(path, "ab");
+    bool ok = false;
+    if (io) {
+        ok = (SDL_WriteIO(io, data, data_len) == data_len);
+        SDL_CloseIO(io);
+    }
+    free(path);
+    return ok ? 1u : 0u;
 }

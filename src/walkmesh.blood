@@ -1,0 +1,736 @@
+namespace klotor
+
+/// One room's walkmesh placed in world coordinates.
+pub struct WalkRoom {
+    pub world_x: f32
+    pub world_y: f32
+    pub world_z: f32
+    pub wok: WokMesh
+}
+
+/// Dynamic closed-door `.dwk` obstacle placed in world coordinates.
+@derive(Copy, Show)
+pub struct WalkDoorBlocker {
+    pub door_idx: u32
+    pub active: bool
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub cos_y: f32
+    pub sin_y: f32
+    pub min_lx: f32
+    pub max_lx: f32
+    pub min_ly: f32
+    pub max_ly: f32
+    pub min_lz: f32
+    pub max_lz: f32
+}
+
+/// Floor sample result on a walkable triangle.
+@derive(Copy, Show)
+pub struct WalkHit {
+    pub z: f32
+    pub material: u32
+    pub room_idx: u32
+}
+
+/// Result of a walkmesh-constrained movement step.
+@derive(Copy, Show)
+pub struct MoveResult {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub moved: bool
+    pub material: u32
+}
+
+/// Static opaque world-space triangles + AABB used for 3D camera ceiling/wall collision raycasts.
+pub struct CameraColliderMesh {
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+    /// Packed triangle vertices (`9` floats per triangle: `ax,ay,az, bx,by,bz, cx,cy,cz`).
+    pub tris: Vec<f32>
+}
+
+/// Combined walkmesh & camera collision world for an active module (room `.wok`s, door `.dwk`s, and opaque geometry).
+pub struct WalkmeshWorld {
+    pub rooms: Vec<WalkRoom>
+    pub door_blockers: Vec<WalkDoorBlocker>
+    pub camera_colliders: Vec<CameraColliderMesh>
+}
+
+pub fn WalkmeshWorld.new() -> WalkmeshWorld {
+    WalkmeshWorld {
+        rooms: Vec.new<WalkRoom>(),
+        door_blockers: Vec.new<WalkDoorBlocker>(),
+        camera_colliders: Vec.new<CameraColliderMesh>(),
+    }
+}
+
+/// Register an opaque static mesh (10-float stride vertices + triangle indices) for 3D camera collision raycasting.
+pub fn WalkmeshWorld.add_camera_collider(
+    mut world: WalkmeshWorld,
+    verts: [f32],
+    indices: [u32],
+    model_mat: [f32; 16],
+) {
+    let vcnt = verts.len() / 10u64
+    let tcnt = indices.len() / 3u64
+    if vcnt == 0u64 || tcnt == 0u64 {
+        return
+    }
+    let min_x: f32 = 1_000_000.0f32
+    let min_y: f32 = 1_000_000.0f32
+    let min_z: f32 = 1_000_000.0f32
+    let max_x: f32 = -1_000_000.0f32
+    let max_y: f32 = -1_000_000.0f32
+    let max_z: f32 = -1_000_000.0f32
+    let tris = Vec.with_capacity<f32>(tcnt * 9u64)
+
+    for ti in 0u64..tcnt {
+        let i0 = indices[ti * 3u64].to_u64()
+        let i1 = indices[ti * 3u64 + 1u64].to_u64()
+        let i2 = indices[ti * 3u64 + 2u64].to_u64()
+        if i0 >= vcnt || i1 >= vcnt || i2 >= vcnt {
+            continue
+        }
+        let b0 = i0 * 10u64
+        let b1 = i1 * 10u64
+        let b2 = i2 * 10u64
+        let p0 = transform_point(model_mat, verts[b0], verts[b0 + 1u64], verts[b0 + 2u64])
+        let p1 = transform_point(model_mat, verts[b1], verts[b1 + 1u64], verts[b1 + 2u64])
+        let p2 = transform_point(model_mat, verts[b2], verts[b2 + 1u64], verts[b2 + 2u64])
+
+        if p0.0 < min_x { min_x = p0.0 }
+        if p0.0 > max_x { max_x = p0.0 }
+        if p0.1 < min_y { min_y = p0.1 }
+        if p0.1 > max_y { max_y = p0.1 }
+        if p0.2 < min_z { min_z = p0.2 }
+        if p0.2 > max_z { max_z = p0.2 }
+
+        if p1.0 < min_x { min_x = p1.0 }
+        if p1.0 > max_x { max_x = p1.0 }
+        if p1.1 < min_y { min_y = p1.1 }
+        if p1.1 > max_y { max_y = p1.1 }
+        if p1.2 < min_z { min_z = p1.2 }
+        if p1.2 > max_z { max_z = p1.2 }
+
+        if p2.0 < min_x { min_x = p2.0 }
+        if p2.0 > max_x { max_x = p2.0 }
+        if p2.1 < min_y { min_y = p2.1 }
+        if p2.1 > max_y { max_y = p2.1 }
+        if p2.2 < min_z { min_z = p2.2 }
+        if p2.2 > max_z { max_z = p2.2 }
+
+        tris.push(p0.0); tris.push(p0.1); tris.push(p0.2)
+        tris.push(p1.0); tris.push(p1.1); tris.push(p1.2)
+        tris.push(p2.0); tris.push(p2.1); tris.push(p2.2)
+    }
+
+    if !tris.is_empty() {
+        world.camera_colliders.push(CameraColliderMesh {
+            min_x, min_y, min_z,
+            max_x, max_y, max_z,
+            tris,
+        })
+    }
+}
+
+/// Raycast segment `(ox, oy, oz) -> (tx, ty, tz)` against all opaque room/placeable meshes.
+/// Returns the smallest hit fraction `t in (0.03, 1.0)`, or `1.0` when unobstructed.
+pub fn WalkmeshWorld.raycast_camera(
+    world: WalkmeshWorld,
+    ox: f32,
+    oy: f32,
+    oz: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) -> f32 {
+    let dx = tx - ox
+    let dy = ty - oy
+    let dz = tz - oz
+    let smin_x = if ox < tx { ox } else { tx }
+    let smax_x = if ox > tx { ox } else { tx }
+    let smin_y = if oy < ty { oy } else { ty }
+    let smax_y = if oy > ty { oy } else { ty }
+    let smin_z = if oz < tz { oz } else { tz }
+    let smax_z = if oz > tz { oz } else { tz }
+
+    let best_t: f32 = 1.0f32
+    let eps: f32 = 0.000001f32
+
+    for cm in world.camera_colliders {
+        if cm.max_x < smin_x || cm.min_x > smax_x
+            || cm.max_y < smin_y || cm.min_y > smax_y
+            || cm.max_z < smin_z || cm.min_z > smax_z
+        {
+            continue
+        }
+        let tcnt = cm.tris.len() / 9u64
+        for ti in 0u64..tcnt {
+            let b = ti * 9u64
+            let ax = cm.tris[b];      let ay = cm.tris[b + 1u64]; let az = cm.tris[b + 2u64]
+            let bx = cm.tris[b + 3u64]; let by = cm.tris[b + 4u64]; let bz = cm.tris[b + 5u64]
+            let cx = cm.tris[b + 6u64]; let cy = cm.tris[b + 7u64]; let cz = cm.tris[b + 8u64]
+
+            let e1x = bx - ax; let e1y = by - ay; let e1z = bz - az
+            let e2x = cx - ax; let e2y = cy - ay; let e2z = cz - az
+
+            // h = d x e2
+            let hx = dy * e2z - dz * e2y
+            let hy = dz * e2x - dx * e2z
+            let hz = dx * e2y - dy * e2x
+
+            let det = e1x * hx + e1y * hy + e1z * hz
+            if det > -eps && det < eps {
+                continue
+            }
+            let inv_det = 1.0f32 / det
+            let sx = ox - ax; let sy = oy - ay; let sz = oz - az
+            let u = (sx * hx + sy * hy + sz * hz) * inv_det
+            if u < 0.0f32 || u > 1.0f32 {
+                continue
+            }
+            // q = s x e1
+            let qx = sy * e1z - sz * e1y
+            let qy = sz * e1x - sx * e1z
+            let qz = sx * e1y - sy * e1x
+            let v = (dx * qx + dy * qy + dz * qz) * inv_det
+            if v < 0.0f32 || u + v > 1.0f32 {
+                continue
+            }
+            let t = (e2x * qx + e2y * qy + e2z * qz) * inv_det
+            if t > 0.03f32 && t < best_t {
+                best_t = t
+            }
+        }
+    }
+    best_t
+}
+
+/// Add a closed-door `.dwk` bounding blocker and return its blocker index.
+pub fn WalkmeshWorld.add_door_blocker(
+    mut world: WalkmeshWorld,
+    door_idx: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    yaw: f32,
+    dwk: WokMesh,
+) -> u32 {
+    let min_lx: f32 = 1_000_000.0f32
+    let max_lx: f32 = -1_000_000.0f32
+    let min_ly: f32 = 1_000_000.0f32
+    let max_ly: f32 = -1_000_000.0f32
+    let min_lz: f32 = 1_000_000.0f32
+    let max_lz: f32 = -1_000_000.0f32
+
+    let vcnt = dwk.vertices.len() / 3u64
+    for i in 0u64..vcnt {
+        let vx = dwk.vertices[i * 3u64]
+        let vy = dwk.vertices[i * 3u64 + 1u64]
+        let vz = dwk.vertices[i * 3u64 + 2u64]
+        if vx < min_lx { min_lx = vx }
+        if vx > max_lx { max_lx = vx }
+        if vy < min_ly { min_ly = vy }
+        if vy > max_ly { max_ly = vy }
+        if vz < min_lz { min_lz = vz }
+        if vz > max_lz { max_lz = vz }
+    }
+    if vcnt == 0u64 {
+        min_lx = -1.2f32; max_lx = 1.2f32
+        min_ly = -0.35f32; max_ly = 0.35f32
+        min_lz = 0.0f32; max_lz = 2.6f32
+    }
+
+    let idx = world.door_blockers.len().to_u32()
+    world.door_blockers.push(WalkDoorBlocker {
+        door_idx,
+        active: true,
+        x,
+        y,
+        z,
+        cos_y: std.f64.cos(yaw.to_f64()).to_f32(),
+        sin_y: std.f64.sin(yaw.to_f64()).to_f32(),
+        min_lx,
+        max_lx,
+        min_ly,
+        max_ly,
+        min_lz,
+        max_lz,
+    })
+    idx
+}
+
+/// Enable or disable a door's walkmesh blocker (disabled when door is open).
+pub fn WalkmeshWorld.set_door_active(mut world: WalkmeshWorld, blocker_idx: i32, active: bool) {
+    if blocker_idx >= 0i32 && blocker_idx.to_u64() < world.door_blockers.len() {
+        world.door_blockers[blocker_idx.to_u64()].active = active
+    }
+}
+
+/// Test a 2D point `(px, py)` against a triangle `(ax, ay, az), (bx, by, bz), (cx, cy, cz)`.
+/// Returns `.Some(interpolated_z)` when inside (with a tiny epsilon for shared edges).
+priv fn tri_sample_z(
+    px: f32, py: f32,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    cx: f32, cy: f32, cz: f32,
+) -> Option<f32> {
+    let v0x = bx - ax
+    let v0y = by - ay
+    let v1x = cx - ax
+    let v1y = cy - ay
+    let denom = v0x * v1y - v1x * v0y
+    if denom > -0.000001f32 && denom < 0.000001f32 {
+        return .None
+    }
+    let dx = px - ax
+    let dy = py - ay
+    let inv = 1.0f32 / denom
+    let u = (dx * v1y - v1x * dy) * inv
+    let v = (v0x * dy - dx * v0y) * inv
+    let eps = -0.001f32
+    if u >= eps && v >= eps && (u + v) <= 1.001f32 {
+        let w = 1.0f32 - u - v
+        return .Some(w * az + u * bz + v * cz)
+    }
+    .None
+}
+
+/// Test one face in `room` at local `(lx, ly)` and update `best` if it is a closer walkable floor to `hint_z`.
+priv fn test_room_face(
+    room: WalkRoom,
+    room_idx: u32,
+    face_idx: u64,
+    lx: f32,
+    ly: f32,
+    hint_z: f32,
+    mut best_found: bool,
+    mut best_diff: f32,
+    mut best_hit: WalkHit,
+) -> (bool, f32, WalkHit) {
+    if face_idx >= room.wok.faces.len() {
+        return (best_found, best_diff, best_hit)
+    }
+    let f = room.wok.faces[face_idx]
+    if !wok_material_is_walkable(f.material) {
+        return (best_found, best_diff, best_hit)
+    }
+    let vcnt = room.wok.vertices.len() / 3u64
+    let i0 = f.v0.to_u64()
+    let i1 = f.v1.to_u64()
+    let i2 = f.v2.to_u64()
+    if i0 >= vcnt || i1 >= vcnt || i2 >= vcnt {
+        return (best_found, best_diff, best_hit)
+    }
+    let p0 = i0 * 3u64
+    let p1 = i1 * 3u64
+    let p2 = i2 * 3u64
+    let z_opt = tri_sample_z(
+        lx, ly,
+        room.wok.vertices[p0], room.wok.vertices[p0 + 1u64], room.wok.vertices[p0 + 2u64],
+        room.wok.vertices[p1], room.wok.vertices[p1 + 1u64], room.wok.vertices[p1 + 2u64],
+        room.wok.vertices[p2], room.wok.vertices[p2 + 1u64], room.wok.vertices[p2 + 2u64],
+    )
+    if z_opt is .Some(lz) {
+        let wz = lz + room.world_z
+        let diff = wz - hint_z
+        // Reject floors more than 1.25m above or 3.5m below the current floor height.
+        if diff <= 1.25f32 && diff >= -3.5f32 {
+            let adiff = if diff < 0.0f32 { -diff } else { diff }
+            if !best_found || adiff < best_diff {
+                return (true, adiff, WalkHit { z: wz, material: f.material, room_idx })
+            }
+        }
+    }
+    (best_found, best_diff, best_hit)
+}
+
+/// Sample the walkable floor height at world `(x, y)` nearest to `hint_z` (using room AABB trees when present).
+pub fn WalkmeshWorld.sample_floor(world: WalkmeshWorld, x: f32, y: f32, hint_z: f32) -> Option<WalkHit> {
+    let best_found = false
+    let best_diff: f32 = 1_000_000.0f32
+    let best_hit = WalkHit { z: hint_z, material: 0u32, room_idx: 0u32 }
+
+    for ri in 0u64..world.rooms.len() {
+        let room = world.rooms[ri]
+        let lx = x - room.world_x
+        let ly = y - room.world_y
+
+        if !room.wok.aabb_nodes.is_empty() {
+            let stack = Vec.with_capacity<u64>(64u64)
+            stack.push(0u64)
+            let steps: u32 = 0u32
+            while !stack.is_empty() && steps < 512u32 {
+                steps = steps + 1u32
+                let nidx = try { stack.pop()? } catch { std.NotFound { .. } => break }
+                if nidx >= room.wok.aabb_nodes.len() {
+                    continue
+                }
+                let node = room.wok.aabb_nodes[nidx]
+                if lx < node.min_x - 0.02f32 || lx > node.max_x + 0.02f32
+                    || ly < node.min_y - 0.02f32 || ly > node.max_y + 0.02f32
+                {
+                    continue
+                }
+                if node.leaf_face >= 0i32 {
+                    let res = test_room_face(
+                        room,
+                        ri.to_u32(),
+                        node.leaf_face.to_u64(),
+                        lx,
+                        ly,
+                        hint_z,
+                        mut best_found,
+                        mut best_diff,
+                        mut best_hit,
+                    )
+                    best_found = res.0
+                    best_diff = res.1
+                    best_hit = res.2
+                } else {
+                    if node.left > 0u32 && node.left.to_u64() < room.wok.aabb_nodes.len() {
+                        stack.push(node.left.to_u64())
+                    }
+                    if node.right > 0u32 && node.right.to_u64() < room.wok.aabb_nodes.len() {
+                        stack.push(node.right.to_u64())
+                    }
+                }
+            }
+        } else {
+            for fi in 0u64..room.wok.faces.len() {
+                let res = test_room_face(
+                    room,
+                    ri.to_u32(),
+                    fi,
+                    lx,
+                    ly,
+                    hint_z,
+                    mut best_found,
+                    mut best_diff,
+                    mut best_hit,
+                )
+                best_found = res.0
+                best_diff = res.1
+                best_hit = res.2
+            }
+        }
+    }
+
+    if best_found { .Some(best_hit) } else { .None }
+}
+
+/// Return true if world `(x, y)` falls over any room `.wok` face (walkable or interior non-walkable)
+/// near `hint_z`, used for third-person camera outer-wall containment without snagging on low consoles/tanks.
+pub fn WalkmeshWorld.is_inside_room(world: WalkmeshWorld, x: f32, y: f32, hint_z: f32) -> bool {
+    for room in world.rooms {
+        let lx = x - room.world_x
+        let ly = y - room.world_y
+        let vcnt = room.wok.vertices.len() / 3u64
+
+        if !room.wok.aabb_nodes.is_empty() {
+            let stack = Vec.with_capacity<u64>(64u64)
+            stack.push(0u64)
+            let steps: u32 = 0u32
+            while !stack.is_empty() && steps < 512u32 {
+                steps = steps + 1u32
+                let nidx = try { stack.pop()? } catch { std.NotFound { .. } => break }
+                if nidx >= room.wok.aabb_nodes.len() {
+                    continue
+                }
+                let node = room.wok.aabb_nodes[nidx]
+                if lx < node.min_x - 0.02f32 || lx > node.max_x + 0.02f32
+                    || ly < node.min_y - 0.02f32 || ly > node.max_y + 0.02f32
+                {
+                    continue
+                }
+                if node.leaf_face >= 0i32 {
+                    let fi = node.leaf_face.to_u64()
+                    if fi < room.wok.faces.len() {
+                        let f = room.wok.faces[fi]
+                        let i0 = f.v0.to_u64(); let i1 = f.v1.to_u64(); let i2 = f.v2.to_u64()
+                        if i0 < vcnt && i1 < vcnt && i2 < vcnt {
+                            let p0 = i0 * 3u64; let p1 = i1 * 3u64; let p2 = i2 * 3u64
+                            if tri_sample_z(
+                                lx, ly,
+                                room.wok.vertices[p0], room.wok.vertices[p0 + 1u64], room.wok.vertices[p0 + 2u64],
+                                room.wok.vertices[p1], room.wok.vertices[p1 + 1u64], room.wok.vertices[p1 + 2u64],
+                                room.wok.vertices[p2], room.wok.vertices[p2 + 1u64], room.wok.vertices[p2 + 2u64],
+                            ) is .Some(lz) {
+                                let diff = (lz + room.world_z) - hint_z
+                                if diff <= 3.0f32 && diff >= -4.0f32 {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if node.left > 0u32 && node.left.to_u64() < room.wok.aabb_nodes.len() {
+                        stack.push(node.left.to_u64())
+                    }
+                    if node.right > 0u32 && node.right.to_u64() < room.wok.aabb_nodes.len() {
+                        stack.push(node.right.to_u64())
+                    }
+                }
+            }
+        } else {
+            for f in room.wok.faces {
+                let i0 = f.v0.to_u64(); let i1 = f.v1.to_u64(); let i2 = f.v2.to_u64()
+                if i0 >= vcnt || i1 >= vcnt || i2 >= vcnt { continue }
+                let p0 = i0 * 3u64; let p1 = i1 * 3u64; let p2 = i2 * 3u64
+                if tri_sample_z(
+                    lx, ly,
+                    room.wok.vertices[p0], room.wok.vertices[p0 + 1u64], room.wok.vertices[p0 + 2u64],
+                    room.wok.vertices[p1], room.wok.vertices[p1 + 1u64], room.wok.vertices[p1 + 2u64],
+                    room.wok.vertices[p2], room.wok.vertices[p2 + 1u64], room.wok.vertices[p2 + 2u64],
+                ) is .Some(lz) {
+                    let diff = (lz + room.world_z) - hint_z
+                    if diff <= 3.0f32 && diff >= -4.0f32 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Test whether world position `(x, y, z)` with actor `radius` collides with an active closed door `.dwk`.
+pub fn WalkmeshWorld.is_blocked_by_door(world: WalkmeshWorld, x: f32, y: f32, z: f32, radius: f32) -> bool {
+    for b in world.door_blockers {
+        if !b.active {
+            continue
+        }
+        let dx = x - b.x
+        let dy = y - b.y
+        let dz = z - b.z
+        if dz < b.min_lz - 1.5f32 || dz > b.max_lz + 0.5f32 {
+            continue
+        }
+        // Transform into door-local XY space via inverse yaw rotation.
+        let lx = dx * b.cos_y + dy * b.sin_y
+        let ly = -dx * b.sin_y + dy * b.cos_y
+        if lx >= b.min_lx - radius && lx <= b.max_lx + radius
+            && ly >= b.min_ly - radius && ly <= b.max_ly + radius
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// If an actor at `(x, y, z)` with `radius` overlaps `door_blockers[blocker_idx]`,
+/// compute a clean walkable position pushed outside the doorway along its nearest perpendicular side.
+pub fn WalkmeshWorld.resolve_door_overlap(
+    world: WalkmeshWorld,
+    blocker_idx: i32,
+    x: f32,
+    y: f32,
+    z: f32,
+    radius: f32,
+) -> Option<(f32, f32, f32)> {
+    if blocker_idx < 0i32 || blocker_idx.to_u64() >= world.door_blockers.len() {
+        return .None
+    }
+    let b = world.door_blockers[blocker_idx.to_u64()]
+    let dx = x - b.x
+    let dy = y - b.y
+    let dz = z - b.z
+    if dz < b.min_lz - 1.5f32 || dz > b.max_lz + 0.5f32 {
+        return .None
+    }
+    let lx = dx * b.cos_y + dy * b.sin_y
+    let ly = -dx * b.sin_y + dy * b.cos_y
+    let pad = radius + 0.12f32
+    if lx < b.min_lx - radius || lx > b.max_lx + radius
+        || ly < b.min_ly - radius || ly > b.max_ly + radius
+    {
+        return .None
+    }
+
+    // Push along the doorway's perpendicular axis (local Y) toward the closer side first.
+    let mid_y = 0.5f32 * (b.min_ly + b.max_ly)
+    let first_ly = if ly >= mid_y { b.max_ly + pad } else { b.min_ly - pad }
+    let second_ly = if ly >= mid_y { b.min_ly - pad } else { b.max_ly + pad }
+
+    let wx1 = b.x + lx * b.cos_y - first_ly * b.sin_y
+    let wy1 = b.y + lx * b.sin_y + first_ly * b.cos_y
+    if world.sample_floor(wx1, wy1, z) is .Some(h1) {
+        return .Some((wx1, wy1, h1.z))
+    }
+    let wx2 = b.x + lx * b.cos_y - second_ly * b.sin_y
+    let wy2 = b.y + lx * b.sin_y + second_ly * b.cos_y
+    if world.sample_floor(wx2, wy2, z) is .Some(h2) {
+        return .Some((wx2, wy2, h2.z))
+    }
+    .Some((wx1, wy1, z))
+}
+
+/// Measure minimum squared distance from `(x, y, z)` to any active door blocker that currently overlaps it,
+/// or `-1.0` if unobstructed. Used to guarantee an actor already inside a closing door can always step out.
+priv fn active_door_overlap_dist2(world: WalkmeshWorld, x: f32, y: f32, z: f32, radius: f32) -> f32 {
+    let best = -1.0f32
+    for b in world.door_blockers {
+        if !b.active {
+            continue
+        }
+        let dx = x - b.x
+        let dy = y - b.y
+        let dz = z - b.z
+        if dz < b.min_lz - 1.5f32 || dz > b.max_lz + 0.5f32 {
+            continue
+        }
+        let lx = dx * b.cos_y + dy * b.sin_y
+        let ly = -dx * b.sin_y + dy * b.cos_y
+        if lx >= b.min_lx - radius && lx <= b.max_lx + radius
+            && ly >= b.min_ly - radius && ly <= b.max_ly + radius
+        {
+            let d2 = dx * dx + dy * dy
+            if best < 0.0f32 || d2 < best {
+                best = d2
+            }
+        }
+    }
+    best
+}
+
+/// Validate that `(x, y)` sits on walkable floor, clears active closed doors, and maintains
+/// 8-direction circular clearance `probe` from non-walkable wall boundaries.
+priv fn is_walkable_pos_with_probe(
+    world: WalkmeshWorld,
+    x: f32,
+    y: f32,
+    hint_z: f32,
+    radius: f32,
+    probe: f32,
+    escape_door_d2: f32,
+) -> Option<WalkHit> {
+    let .Some(hit) = world.sample_floor(x, y, hint_z) else {
+        return .None
+    }
+    if world.is_blocked_by_door(x, y, hit.z, radius) {
+        if escape_door_d2 < 0.0f32 {
+            return .None
+        }
+        let new_d2 = active_door_overlap_dist2(world, x, y, hit.z, radius)
+        if new_d2 >= 0.0f32 && new_d2 <= escape_door_d2 + 0.0001f32 {
+            return .None
+        }
+    }
+    // Check 8 perimeter points around the actor's shoulder radius (cardinal + diagonal)
+    // so arms and torso never clip into axis-aligned or angled walls.
+    if probe > 0.05f32 {
+        let diag = probe * 0.70710678f32
+        if world.sample_floor(x + probe, y, hit.z).is_none()
+            || world.sample_floor(x - probe, y, hit.z).is_none()
+            || world.sample_floor(x, y + probe, hit.z).is_none()
+            || world.sample_floor(x, y - probe, hit.z).is_none()
+            || world.sample_floor(x + diag, y + diag, hit.z).is_none()
+            || world.sample_floor(x + diag, y - diag, hit.z).is_none()
+            || world.sample_floor(x - diag, y + diag, hit.z).is_none()
+            || world.sample_floor(x - diag, y - diag, hit.z).is_none()
+        {
+            return .None
+        }
+    }
+    .Some(hit)
+}
+
+/// Move an actor by `(dx, dy)` constrained to walkable `.wok` surfaces and open doors,
+/// sliding smoothly along non-walkable walls and closed doorframes.
+pub fn WalkmeshWorld.move_constrained(
+    world: WalkmeshWorld,
+    from_x: f32,
+    from_y: f32,
+    from_z: f32,
+    dx: f32,
+    dy: f32,
+    radius: f32,
+) -> MoveResult {
+    let step_len = std.f32.sqrt(dx * dx + dy * dy)
+    if step_len < 0.00001f32 {
+        return MoveResult { x: from_x, y: from_y, z: from_z, moved: false, material: 0u32 }
+    }
+    if world.rooms.is_empty() {
+        return MoveResult { x: from_x + dx, y: from_y + dy, z: from_z, moved: true, material: 1u32 }
+    }
+
+    // If the actor somehow already overlaps a closed door blocker, allow escaping outward.
+    let escape_d2 = active_door_overlap_dist2(world, from_x, from_y, from_z, radius)
+
+    // Use full shoulder clearance (`radius * 0.95`) normally; if the actor was spawned
+    // already inside that margin, relax to `radius * 0.45` so they can never get trapped.
+    let full_probe = radius * 0.95f32
+    let probe = if is_walkable_pos_with_probe(world, from_x, from_y, from_z, radius, full_probe, escape_d2).is_some() {
+        full_probe
+    } else {
+        radius * 0.45f32
+    }
+
+    // 1. Direct step
+    if is_walkable_pos_with_probe(world, from_x + dx, from_y + dy, from_z, radius, probe, escape_d2) is .Some(hit) {
+        return MoveResult { x: from_x + dx, y: from_y + dy, z: hit.z, moved: true, material: hit.material }
+    }
+
+    // 2. Angular wall-slide probes (projected along candidate tangent directions)
+    let angles: [f32; 8] = [
+        0.3927f32, -0.3927f32,
+        0.7854f32, -0.7854f32,
+        1.1781f32, -1.1781f32,
+        1.3963f32, -1.3963f32,
+    ]
+    for ang in angles {
+        let ca = std.f64.cos(ang.to_f64()).to_f32()
+        let sa = std.f64.sin(ang.to_f64()).to_f32()
+        // Project desired step onto rotated direction (scale by cos(ang) so wall sliding preserves realistic speed).
+        let rx = (dx * ca - dy * sa) * ca
+        let ry = (dx * sa + dy * ca) * ca
+        if is_walkable_pos_with_probe(world, from_x + rx, from_y + ry, from_z, radius, probe, escape_d2) is .Some(hit) {
+            return MoveResult { x: from_x + rx, y: from_y + ry, z: hit.z, moved: true, material: hit.material }
+        }
+    }
+
+    // 3. Pure axis fallback
+    if is_walkable_pos_with_probe(world, from_x + dx, from_y, from_z, radius, probe, escape_d2) is .Some(hit) {
+        return MoveResult { x: from_x + dx, y: from_y, z: hit.z, moved: true, material: hit.material }
+    }
+    if is_walkable_pos_with_probe(world, from_x, from_y + dy, from_z, radius, probe, escape_d2) is .Some(hit) {
+        return MoveResult { x: from_x, y: from_y + dy, z: hit.z, moved: true, material: hit.material }
+    }
+
+    MoveResult { x: from_x, y: from_y, z: from_z, moved: false, material: 0u32 }
+}
+
+/// 2D ray-casting point-in-polygon test for `.git` `TriggerList` polygons.
+pub fn point_in_polygon_2d(px: f32, py: f32, poly: [(f32, f32)]) -> bool {
+    let n = poly.len()
+    if n < 3u64 {
+        return false
+    }
+    let inside = false
+    let j = n - 1u64
+    for i in 0u64..n {
+        let xi = poly[i].0
+        let yi = poly[i].1
+        let xj = poly[j].0
+        let yj = poly[j].1
+        let crosses = (yi > py) != (yj > py)
+        if crosses {
+            let denom = yj - yi
+            if denom > 0.000001f32 || denom < -0.000001f32 {
+                let x_hit = (xj - xi) * (py - yi) / denom + xi
+                if px < x_hit {
+                    inside = !inside
+                }
+            }
+        }
+        j = i
+    }
+    inside
+}

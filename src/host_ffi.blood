@@ -4,9 +4,14 @@ namespace klotor
 pub extern service GpuHostSys {
     fn init(win_w: u32, win_h: u32, headless: u32, title: [u8]) -> u32 = "kl_gpu_init"
     fn shutdown() = "kl_gpu_shutdown"
+    fn shader_format() -> u32 = "kl_gpu_shader_format"
     fn load_shaders(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_shaders"
+    fn load_skinned_shader(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_skinned_shader"
+    fn load_video_shaders(vert_spv: [u8], frag_spv: [u8]) -> u32 = "kl_gpu_load_video_shaders"
     fn upload_texture_rgba8(w: u32, h: u32, pixels: [u8]) -> u32 = "kl_gpu_upload_texture_rgba8"
+    fn update_texture_rgba8(tex_id: u32, w: u32, h: u32, pixels: [u8]) -> u32 = "kl_gpu_update_texture_rgba8"
     fn upload_mesh(verts: [f32], vert_count: u32, indices: [u32], idx_count: u32) -> u32 = "kl_gpu_upload_mesh"
+    fn upload_skinned_mesh(verts: [f32], vert_count: u32, indices: [u32], idx_count: u32) -> u32 = "kl_gpu_upload_skinned_mesh"
     fn begin_frame(r: f32, g: f32, b: f32, a: f32) -> u32 = "kl_gpu_begin_frame"
     fn draw_mesh(
         mesh_id: u32,
@@ -15,8 +20,57 @@ pub extern service GpuHostSys {
         lightmap_tex: u32,
         flags: u32,
     ) = "kl_gpu_draw_mesh"
+    fn draw_skinned_mesh(
+        mesh_id: u32,
+        mvp: [f32],
+        bones: [f32],
+        bone_count: u32,
+        diffuse_tex: u32,
+        lightmap_tex: u32,
+        flags: u32,
+    ) = "kl_gpu_draw_skinned_mesh"
+    fn draw_fullscreen_tex(tex_id: u32, video_aspect: f32, view_aspect: f32) = "kl_gpu_draw_fullscreen_tex"
+    fn set_debug_hud(text: [u8]) = "kl_gpu_set_debug_hud"
     fn end_frame() = "kl_gpu_end_frame"
     fn poll_input(mut state: [f32]) -> u32 = "kl_gpu_poll_input"
     fn save_screenshot_ppm(path: [u8]) -> u32 = "kl_gpu_save_screenshot_ppm"
+    fn save_screenshot_png(path: [u8]) -> u32 = "kl_gpu_save_screenshot_png"
+    fn mkdir(path: [u8]) -> u32 = "kl_gpu_mkdir"
+    fn write_file_atomic(path: [u8], data: [u8]) -> u32 = "kl_gpu_write_file_atomic"
+    fn append_file(path: [u8], data: [u8]) -> u32 = "kl_gpu_append_file"
     fn now_ns() -> u64 = "kl_gpu_now_ns"
+    fn sleep_ms(ms: u32) = "kl_gpu_sleep_ms"
+}
+
+/// Native OpenAL Soft + FFmpeg in-memory audio host FFI (`c_host/kl_audio.c`).
+pub extern service AudioHostSys {
+    fn init(headless: u32) -> u32 = "kl_audio_init"
+    fn shutdown() = "kl_audio_shutdown"
+    fn set_listener(
+        px: f32, py: f32, pz: f32,
+        fx: f32, fy: f32, fz: f32,
+        ux: f32, uy: f32, uz: f32,
+    ) = "kl_audio_set_listener"
+    fn decode_buffer(data: [u8], force_mono: u32) -> u32 = "kl_audio_decode_buffer"
+    fn probe_info(data: [u8], mut out_info: [u32]) -> u32 = "kl_audio_probe_info"
+    fn play_2d(buf_id: u32, gain: f32, looping: u32) -> u32 = "kl_audio_play_2d"
+    fn play_3d(
+        buf_id: u32,
+        x: f32, y: f32, z: f32,
+        gain: f32,
+        ref_dist: f32,
+        max_dist: f32,
+        looping: u32,
+    ) -> u32 = "kl_audio_play_3d"
+    fn stop(src_id: u32) = "kl_audio_stop"
+    fn is_playing(src_id: u32) -> u32 = "kl_audio_is_playing"
+    fn source_sec(src_id: u32) -> f32 = "kl_audio_source_sec"
+}
+
+/// Native FFmpeg Bink `.bik` video + streaming audio host FFI (`c_host/kl_video.c`).
+pub extern service VideoHostSys {
+    fn open(path: [u8], headless: u32) -> u32 = "kl_video_open"
+    fn info(handle: u32, mut out_info: [u32]) -> u32 = "kl_video_info"
+    fn next_frame(handle: u32, mut out_rgba: [u8]) -> u32 = "kl_video_next_frame"
+    fn close(handle: u32) = "kl_video_close"
 }

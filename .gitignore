@@ -1,10 +1,14 @@
 # Build outputs
 /klotor
+/klotor.exe
+/klotor-debug
+/klotor-debug.exe
 /target/
 /.blood/
 
 # Generated shaders & visual verification captures
 /shaders/*.spv
+/shaders/*.dxil
 *.ppm
 *.png
 

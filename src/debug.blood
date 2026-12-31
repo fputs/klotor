@@ -1,0 +1,467 @@
+namespace klotor
+
+/// Structured log severity for KlotOR debug builds (`KlLog`).
+@derive(Copy, Eq, Show)
+pub enum KlLogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+}
+
+/// Typed key-value field attached to a structured `KlLog` event.
+pub enum KlField {
+    Str { key: str, val: str }
+    Int { key: str, val: i64 }
+    UInt { key: str, val: u64 }
+    Float { key: str, val: f32 }
+    Bool { key: str, val: bool }
+}
+
+/// Configuration for the JSONL debug log layer (`KlLog.Jsonl`).
+pub struct KlLogConfig {
+    pub log_path: str
+    pub min_level: KlLogLevel
+    pub filter_csv: str
+    pub start_ns: u64
+}
+
+/// Options controlling debug-build-only telemetry, JSONL logging, and `F9`/`F10` QA view capture.
+pub struct DebugOptions {
+    pub enabled: bool
+    pub debug_dir: str
+    pub log_level: str
+    pub log_filter: str
+    pub mirror_ms: u64
+}
+
+/// Snapshot of active viewer camera & render toggle state for `state.json`.
+@derive(Copy, Show)
+pub struct CameraSnapshot {
+    pub third_person: bool
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw: f32
+    pub pitch: f32
+    pub orbit_dist: f32
+    pub safe_dist: f32
+    pub viewport_w: f32
+    pub viewport_h: f32
+    pub disable_lightmaps: bool
+    pub show_walkmesh: bool
+}
+
+/// Active debug QA capture session (only instantiated when `opts.enabled == true` in `klotor-debug`).
+pub struct DebugSession {
+    pub enabled: bool
+    pub debug_dir: str
+    pub mirror_enabled: bool
+    pub mirror_interval_ns: u64
+    pub last_mirror_ns: u64
+    pub last_heartbeat_ns: u64
+    pub start_ns: u64
+    pub snap_counter: u64
+}
+
+/// Map `KlLogLevel` to numeric severity (`0 = Trace .. 4 = Error`).
+pub fn kl_level_rank(level: KlLogLevel) -> u8 {
+    match level {
+        .Trace => 0u8
+        .Debug => 1u8
+        .Info => 2u8
+        .Warn => 3u8
+        .Error => 4u8
+    }
+}
+
+/// Short lowercase level label for JSONL output.
+pub fn kl_level_str(level: KlLogLevel) -> str {
+    match level {
+        .Trace => "trace"
+        .Debug => "debug"
+        .Info => "info"
+        .Warn => "warn"
+        .Error => "error"
+    }
+}
+
+/// Parse a CLI `--log-level` string (`trace|debug|info|warn|error`, defaulting to `Debug`).
+pub fn parse_log_level(raw: str) -> KlLogLevel {
+    let low = ascii_lower(raw)
+    if low == "trace" { return .Trace }
+    if low == "info" { return .Info }
+    if low == "warn" || low == "warning" { return .Warn }
+    if low == "error" { return .Error }
+    .Debug
+}
+
+/// Escape a string for safe embedding inside JSON double quotes.
+pub fn json_escape(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for b in raw {
+        if b == 34u8 {
+            out.push_bytes(b"\\\"")
+        } else if b == 92u8 {
+            out.push_bytes(b"\\\\")
+        } else if b == 10u8 {
+            out.push_bytes(b"\\n")
+        } else if b == 13u8 {
+            out.push_bytes(b"\\r")
+        } else if b == 9u8 {
+            out.push_bytes(b"\\t")
+        } else if b >= 32u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Return true if `target` matches a comma-separated subsystem filter (`""` matches everything).
+pub fn target_matches_filter(target: str, filter_csv: str) -> bool {
+    if filter_csv == "" {
+        return true
+    }
+    let t_low = ascii_lower(target)
+    let raw = std.bytes.of_str(filter_csv)
+    let cur = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 44u8 {
+            if cur.len() > 0u64 {
+                let pat = ascii_lower(cur.to_str() ?? "")
+                cur.clear()
+                if pat != "" && (t_low == pat || t_low.starts_with(pat)) {
+                    return true
+                }
+            }
+        } else if b != 32u8 && b != 9u8 {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        let pat = ascii_lower(cur.to_str() ?? "")
+        if pat != "" && (t_low == pat || t_low.starts_with(pat)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Format a structured log event as one compact JSONL line (without trailing newline).
+pub fn format_jsonl_event(
+    ts_ms: u64,
+    level: KlLogLevel,
+    target: str,
+    msg: str,
+    fields: [KlField],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"ts_ms\":$ts_ms,\"level\":\"${kl_level_str(level)}\",\"target\":\"${json_escape(target)}\",\"msg\":\"${json_escape(msg)}\"")
+    for f in fields {
+        match f {
+            .Str { key, val } => out.push_str(",\"${json_escape(key)}\":\"${json_escape(val)}\"")
+            .Int { key, val } => out.push_str(",\"${json_escape(key)}\":$val")
+            .UInt { key, val } => out.push_str(",\"${json_escape(key)}\":$val")
+            .Float { key, val } => out.push_str(",\"${json_escape(key)}\":$val")
+            .Bool { key, val } => {
+                let bs = if val { "true" } else { "false" }
+                out.push_str(",\"${json_escape(key)}\":$bs")
+            }
+        }
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+/// Structured KlotOR engine logger service. Defaults to `KlLog.Null` (zero-cost no-op in release builds).
+pub service KlLog default KlLog.Null {
+    fn emit(level: KlLogLevel, target: str, msg: str, fields: [KlField])
+}
+
+/// Zero-overhead no-op logger used by release builds (`klotor.main`).
+pub layer KlLog.Null: KlLog {
+    fn emit(_level: KlLogLevel, _target: str, _msg: str, _fields: [KlField]) {}
+}
+
+/// File-backed JSONL logger active only in debug QA builds (`klotor.debug_main`).
+pub layer KlLog.Jsonl(cfg: KlLogConfig): KlLog needs { GpuHostSys } {
+    fn emit(level: KlLogLevel, target: str, msg: str, fields: [KlField]) {
+        if kl_level_rank(level) < kl_level_rank(cfg.min_level) {
+            return
+        }
+        if !target_matches_filter(target, cfg.filter_csv) {
+            return
+        }
+        let now = GpuHostSys.now_ns()
+        let ts_ms = if now >= cfg.start_ns { (now - cfg.start_ns) / 1_000_000u64 } else { 0u64 }
+        let line = "${format_jsonl_event(ts_ms, level, target, msg, fields)}\n"
+        let _ok = GpuHostSys.append_file(std.bytes.of_str(cfg.log_path), std.bytes.of_str(line))
+    }
+}
+
+pub fn kl_log_trace(target: str, msg: str, fields: [KlField]) needs { KlLog } {
+    KlLog.emit(.Trace, target, msg, fields)
+}
+
+pub fn kl_log_debug(target: str, msg: str, fields: [KlField]) needs { KlLog } {
+    KlLog.emit(.Debug, target, msg, fields)
+}
+
+pub fn kl_log_info(target: str, msg: str, fields: [KlField]) needs { KlLog } {
+    KlLog.emit(.Info, target, msg, fields)
+}
+
+pub fn kl_log_warn(target: str, msg: str, fields: [KlField]) needs { KlLog } {
+    KlLog.emit(.Warn, target, msg, fields)
+}
+
+/// Resolve the default out-of-repo debug directory (`%TEMP%\klotor_debug` on Windows, `/tmp/klotor_debug` on Linux).
+pub fn resolve_debug_dir(explicit: str) -> str needs { std.sys.Env } {
+    if explicit != "" {
+        return explicit.clone()
+    }
+    if std.sys.Env.var("KLOTOR_DEBUG_DIR") is .Some(env_d) {
+        if env_d != "" {
+            return env_d
+        }
+    }
+    if std.sys.Env.var("TEMP") is .Some(t) {
+        if t != "" {
+            return std.path.join(t, "klotor_debug")
+        }
+    }
+    if std.sys.Env.var("TMP") is .Some(t2) {
+        if t2 != "" {
+            return std.path.join(t2, "klotor_debug")
+        }
+    }
+    std.path.join("/tmp", "klotor_debug")
+}
+
+/// Construct a disabled `DebugOptions` for release builds (`klotor.main`).
+pub fn DebugOptions.disabled() -> DebugOptions {
+    DebugOptions {
+        enabled: false,
+        debug_dir: "",
+        log_level: "warn",
+        log_filter: "",
+        mirror_ms: 0u64,
+    }
+}
+
+/// Create and initialize a `DebugSession` (ensuring `debug_dir` exists when enabled).
+pub fn DebugSession.start(opts: DebugOptions, start_ns: u64) -> DebugSession needs { GpuHostSys } {
+    if opts.enabled && opts.debug_dir != "" {
+        let _ok = GpuHostSys.mkdir(std.bytes.of_str(opts.debug_dir))
+    }
+    let mirror_enabled = opts.enabled && opts.mirror_ms > 0u64
+    let interval_ms = if opts.mirror_ms >= 100u64 { opts.mirror_ms } else { 500u64 }
+    DebugSession {
+        enabled: opts.enabled,
+        debug_dir: opts.debug_dir.clone(),
+        mirror_enabled,
+        mirror_interval_ns: interval_ms * 1_000_000u64,
+        last_mirror_ns: start_ns,
+        last_heartbeat_ns: start_ns,
+        start_ns,
+        snap_counter: 0u64,
+    }
+}
+
+/// Serialize full live engine state (camera, PC, party, NPCs, doors, triggers, walkmesh) as JSON.
+pub fn format_state_json(
+    scene: LoadedScene,
+    cam: CameraSnapshot,
+    frame: u64,
+    ts_ms: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let mode_s = if cam.third_person { "third" } else { "free" }
+    let lm_s = if cam.disable_lightmaps { "false" } else { "true" }
+    let wm_s = if cam.show_walkmesh { "true" } else { "false" }
+
+    out.push_str("{\n")
+    out.push_str("  \"module\": \"${json_escape(scene.module_name)}\",\n")
+    out.push_str("  \"frame\": $frame,\n")
+    out.push_str("  \"ts_ms\": $ts_ms,\n")
+    out.push_str("  \"counts\": { \"rooms\": ${scene.room_count}, \"placeables\": ${scene.placeable_count}, \"doors\": ${scene.door_count}, \"npcs\": ${scene.npc_count}, \"triggers\": ${scene.trigger_count}, \"sound_emitters\": ${scene.sound_emitter_count}, \"textures\": ${scene.texture_count} },\n")
+    out.push_str("  \"camera\": { \"mode\": \"$mode_s\", \"pos\": [${cam.x}, ${cam.y}, ${cam.z}], \"yaw\": ${cam.yaw}, \"pitch\": ${cam.pitch}, \"orbit_dist\": ${cam.orbit_dist}, \"safe_dist\": ${cam.safe_dist}, \"viewport\": [${cam.viewport_w}, ${cam.viewport_h}], \"lightmaps\": $lm_s, \"walkmesh_overlay\": $wm_s },\n")
+
+    // Actors (PC, party, and up to 24 module NPCs)
+    out.push_str("  \"actors\": [\n")
+    let max_actors = if scene.world.actors.len() < 28u64 { scene.world.actors.len() } else { 28u64 }
+    for i in 0u64..max_actors {
+        let a = scene.world.actors[i]
+        let head_name = if a.head is .Some(h) { h.model.name.clone() } else { "" }
+        let lip_on = if a.active_lip.is_some() { "true" } else { "false" }
+        let role = if a.is_player { "player" } else if a.is_party { "party" } else { "npc" }
+        let floor_hit = scene.world.walkmesh.sample_floor(a.x, a.y, a.z)
+        let floor_z = if floor_hit is .Some(fh) { fh.z } else { -9999.0f32 }
+        let floor_mat = if floor_hit is .Some(fh) { fh.material } else { 0u32 }
+        let comma = if i + 1u64 < max_actors { "," } else { "" }
+        out.push_str(
+            "    { \"name\": \"${json_escape(a.name)}\", \"role\": \"$role\", \"pos\": [${a.x}, ${a.y}, ${a.z}], \"yaw\": ${a.yaw}, \"body\": \"${json_escape(a.body.model.name)}\", \"head\": \"${json_escape(head_name)}\", \"anim\": \"${json_escape(a.anim.current_anim)}\", \"anim_t\": ${a.anim.time}, \"lip_active\": $lip_on, \"floor_z\": $floor_z, \"floor_mat\": $floor_mat }$comma\n"
+        )
+    }
+    out.push_str("  ],\n")
+
+    // Doors
+    out.push_str("  \"doors\": [\n")
+    let max_doors = if scene.world.doors.len() < 24u64 { scene.world.doors.len() } else { 24u64 }
+    for i in 0u64..max_doors {
+        let d = scene.world.doors[i]
+        let st_s = match d.state {
+            .Closed => "closed"
+            .Opening => "opening"
+            .Open => "open"
+            .Closing => "closing"
+        }
+        let comma = if i + 1u64 < max_doors { "," } else { "" }
+        out.push_str(
+            "    { \"tag\": \"${json_escape(d.tag)}\", \"model\": \"${json_escape(d.model_name)}\", \"state\": \"$st_s\", \"pos\": [${d.x}, ${d.y}, ${d.z}], \"linked_module\": \"${json_escape(d.linked_to_module)}\" }$comma\n"
+        )
+    }
+    out.push_str("  ],\n")
+
+    // Active triggers containing player
+    out.push_str("  \"active_triggers\": [")
+    let first_t = true
+    for t in scene.world.triggers {
+        if t.player_inside {
+            if !first_t { out.push_str(", ") }
+            first_t = false
+            out.push_str("{ \"tag\": \"${json_escape(t.tag)}\", \"type\": ${t.trigger_type}, \"linked_module\": \"${json_escape(t.linked_to_module)}\", \"script_on_enter\": \"${json_escape(t.script_on_enter)}\" }")
+        }
+    }
+    out.push_str("],\n")
+    out.push_str("  \"active_transition_module\": \"${json_escape(scene.world.active_transition_module)}\"\n")
+    out.push_str("}\n")
+    out.to_str() ?? "{}"
+}
+
+/// Capture an on-demand `F10` QA snapshot (`latest_frame.png` + `latest_state.json`, plus numbered copy).
+pub fn DebugSession.capture_qa_snapshot(
+    mut sess: DebugSession,
+    scene: LoadedScene,
+    cam: CameraSnapshot,
+    frame: u64,
+    now_ns: u64,
+) -> Option<str> needs { GpuHostSys, KlLog } {
+    if !sess.enabled {
+        return .None
+    }
+    sess.snap_counter = sess.snap_counter + 1u64
+    let ts_ms = if now_ns >= sess.start_ns { (now_ns - sess.start_ns) / 1_000_000u64 } else { 0u64 }
+    let json_text = format_state_json(scene, cam, frame, ts_ms)
+
+    let latest_png = std.path.join(sess.debug_dir, "latest_frame.png")
+    let latest_json = std.path.join(sess.debug_dir, "latest_state.json")
+    let numbered_png = std.path.join(sess.debug_dir, "snap_${sess.snap_counter}.png")
+    let numbered_json = std.path.join(sess.debug_dir, "snap_${sess.snap_counter}.json")
+
+    let ok_png = GpuHostSys.save_screenshot_png(std.bytes.of_str(latest_png))
+    let _ok_png2 = GpuHostSys.save_screenshot_png(std.bytes.of_str(numbered_png))
+    let _ok_j1 = GpuHostSys.write_file_atomic(std.bytes.of_str(latest_json), std.bytes.of_str(json_text))
+    let _ok_j2 = GpuHostSys.write_file_atomic(std.bytes.of_str(numbered_json), std.bytes.of_str(json_text))
+
+    kl_log_info(
+        "debug.snapshot",
+        "captured QA snapshot",
+        [
+            .UInt { key: "snap_id", val: sess.snap_counter },
+            .UInt { key: "frame", val: frame },
+            .Str { key: "png", val: latest_png.clone() },
+            .Str { key: "state", val: latest_json.clone() },
+            .Bool { key: "ok", val: ok_png != 0u32 },
+        ],
+    )
+    if ok_png != 0u32 { .Some(latest_png) } else { .None }
+}
+
+/// Periodically refresh `live.png` + `live_state.json` when Live Mirror (`F9` / `--debug-mirror`) is active,
+/// and emit a 1 Hz trace heartbeat of PC/camera telemetry.
+pub fn DebugSession.tick_mirror_and_heartbeat(
+    mut sess: DebugSession,
+    scene: LoadedScene,
+    cam: CameraSnapshot,
+    frame: u64,
+    now_ns: u64,
+) needs { GpuHostSys, KlLog } {
+    if !sess.enabled {
+        return
+    }
+    let ts_ms = if now_ns >= sess.start_ns { (now_ns - sess.start_ns) / 1_000_000u64 } else { 0u64 }
+
+    // 1 Hz throttled telemetry heartbeat at `trace` level
+    if now_ns >= sess.last_heartbeat_ns + 1_000_000_000u64 {
+        sess.last_heartbeat_ns = now_ns
+        let (px, py, pz) = if !scene.world.actors.is_empty() {
+            (scene.world.actors[0].x, scene.world.actors[0].y, scene.world.actors[0].z)
+        } else {
+            (cam.x, cam.y, cam.z)
+        }
+        kl_log_trace(
+            "telemetry.heartbeat",
+            "frame telemetry",
+            [
+                .UInt { key: "frame", val: frame },
+                .Float { key: "pc_x", val: px },
+                .Float { key: "pc_y", val: py },
+                .Float { key: "pc_z", val: pz },
+                .Float { key: "orbit_dist", val: cam.orbit_dist },
+                .Float { key: "safe_dist", val: cam.safe_dist },
+            ],
+        )
+    }
+
+    if sess.mirror_enabled && now_ns >= sess.last_mirror_ns + sess.mirror_interval_ns {
+        sess.last_mirror_ns = now_ns
+        let live_png = std.path.join(sess.debug_dir, "live.png")
+        let live_json = std.path.join(sess.debug_dir, "live_state.json")
+        let json_text = format_state_json(scene, cam, frame, ts_ms)
+        let _ok_p = GpuHostSys.save_screenshot_png(std.bytes.of_str(live_png))
+        let _ok_j = GpuHostSys.write_file_atomic(std.bytes.of_str(live_json), std.bytes.of_str(json_text))
+    }
+}
+
+/// Format a floating-point coordinate to 2 fixed decimal places (e.g. `-41.90`) for jitter-free HUD display.
+pub fn format_f32_fixed2(v: f32) -> str {
+    let neg = v < 0.0f32
+    let av = if neg { -v } else { v }
+    let scaled = (av.to_f64() * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    let frac_s = if frac < 10u64 { "0$frac" } else { "$frac" }
+    "${sign}${whole}.${frac_s}"
+}
+
+/// Parameters for the compact 2-line debug HUD overlay.
+pub struct DebugHudInfo {
+    pub module_name: str
+    pub third_person: bool
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub mirror_on: bool
+    pub transition_mod: str
+}
+
+/// Format the compact 2-line debug HUD overlay showing active module, camera mode, and live `(X, Y, Z)` map coordinates.
+pub fn format_debug_hud_text(info: DebugHudInfo) -> str {
+    let mode = if info.third_person { "3P" } else { "FREE" }
+    let xs = format_f32_fixed2(info.x)
+    let ys = format_f32_fixed2(info.y)
+    let zs = format_f32_fixed2(info.z)
+    let line1 = "${info.module_name} [$mode] X:$xs Y:$ys Z:$zs"
+    let line2 = if info.transition_mod != "" {
+        "F: TRAVEL -> ${info.transition_mod} | F10:SNAP"
+    } else if info.mirror_on {
+        "F10:SNAP | F9:MIRROR ON | TAB:CAM"
+    } else {
+        "F10:SNAP | F9:MIRROR | TAB:CAM"
+    }
+    "$line1\n$line2"
+}

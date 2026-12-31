@@ -12,24 +12,108 @@ pub const MDL_NODE_DANGLY: u16 = 0x0100u16
 pub const MDL_NODE_AABB: u16 = 0x0200u16
 pub const MDL_NODE_SABER: u16 = 0x0800u16
 
+/// MDL controller type IDs for node animation tracks.
+pub const MDL_CTRL_POSITION: u32 = 8u32
+pub const MDL_CTRL_ORIENTATION: u32 = 20u32
+pub const MDL_CTRL_SCALE: u32 = 36u32
+pub const MDL_CTRL_ALPHA: u32 = 132u32
+
 /// MDL binary header prefix size; all internal MDL offsets are relative to byte 12.
 priv const MDL_BASE: u64 = 12u64
 
-/// A single renderable sub-mesh extracted from an Odyssey `.mdl` + `.mdx` pair,
-/// with vertices already baked into model-local space (parent node transforms applied).
+/// Keyframe storing a 3D vector at timestamp `time` (seconds).
+@derive(Copy, Show)
+pub struct MdlKeyVec3 {
+    pub time: f32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// Keyframe storing a unit quaternion `(w, x, y, z)` at timestamp `time` (seconds).
+@derive(Copy, Show)
+pub struct MdlKeyQuat {
+    pub time: f32
+    pub w: f32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// Keyframe storing a scalar `f32` at timestamp `time` (seconds).
+@derive(Copy, Show)
+pub struct MdlKeyF32 {
+    pub time: f32
+    pub val: f32
+}
+
+/// Animation event marker (e.g. `snd_footstep`, `hit`, `detonate`).
+pub struct MdlAnimEvent {
+    pub time: f32
+    pub name: str
+}
+
+/// Keyframe animation tracks targeting a single named node.
+pub struct MdlAnimNode {
+    pub node_name: str
+    pub pos_keys: Vec<MdlKeyVec3>
+    pub orient_keys: Vec<MdlKeyQuat>
+    pub scale_keys: Vec<MdlKeyF32>
+    pub alpha_keys: Vec<MdlKeyF32>
+}
+
+/// A parsed animation clip stored inside an Odyssey binary `.mdl`.
+pub struct MdlAnimation {
+    pub name: str
+    pub length: f32
+    pub transition_time: f32
+    pub anim_root: str
+    pub events: Vec<MdlAnimEvent>
+    pub nodes: Vec<MdlAnimNode>
+}
+
+/// A single node in the model's bind-pose skeleton hierarchy.
+pub struct MdlNode {
+    pub node_num: u16
+    pub parent_idx: i32
+    pub name: str
+    pub node_type: u16
+    pub pos: [f32; 3]
+    /// Bind-pose local orientation quaternion `(w, x, y, z)`.
+    pub orient: [f32; 4]
+    /// Bind-pose model-space transform matrix (column-major 4x4).
+    pub bind_world: [f32; 16]
+    /// Bind-pose node alpha from geometry `MDL_CTRL_ALPHA` (default `1.0`).
+    pub alpha: f32
+    pub children: Vec<u32>
+    /// Index into `MdlModel.meshes`, or `-1` if this node has no renderable sub-mesh.
+    pub mesh_idx: i32
+}
+
+/// A single renderable sub-mesh extracted from an Odyssey `.mdl` + `.mdx` pair.
 pub struct MdlSubMesh {
     pub node_name: str
+    pub owner_node_idx: u32
     pub diffuse_tex: str
     pub lightmap_tex: str
     pub has_lightmap: bool
     pub render: bool
+    pub alpha: f32
     pub transparency_hint: u32
-    /// Packed 10 floats per vertex: `px, py, pz, nx, ny, nz, u0, v0, u1, v1`.
+    pub is_skinned: bool
+    /// Packed 10 floats per vertex baked into model-local bind space (fast path for static geometry).
     pub vertices: Vec<f32>
+    /// Packed 10 floats per vertex in owner-node local space (used for rigid animated nodes).
+    pub local_vertices: Vec<f32>
+    /// Packed 18 floats per vertex (`pos3, norm3, uv0_2, uv1_2, joints4, weights4`) in mesh-local space
+    /// for `MDL_NODE_SKIN` meshes; empty for non-skinned meshes.
+    pub skin_vertices: Vec<f32>
+    /// Bone slot (`0..N`) -> MDL `node_num` mapping for `skin_vertices`.
+    pub bone_node_nums: Vec<u16>
     pub indices: Vec<u32>
 }
 
-/// Parsed Odyssey binary model (`.mdl` + `.mdx`).
+/// Parsed Odyssey binary model (`.mdl` + `.mdx`), including skeleton hierarchy, skinning data, and animations.
 pub struct MdlModel {
     pub name: str
     pub supermodel: str
@@ -37,11 +121,13 @@ pub struct MdlModel {
     pub node_count: u32
     pub bb_min: [f32; 3]
     pub bb_max: [f32; 3]
+    pub nodes: Vec<MdlNode>
     pub meshes: Vec<MdlSubMesh>
+    pub animations: Vec<MdlAnimation>
 }
 
-/// Simple 4x4 column-major transform matrix helper for MDL node hierarchy composition.
-priv fn mat4_identity() -> [f32; 16] {
+/// Identity 4x4 column-major matrix.
+pub fn mat4_identity() -> [f32; 16] {
     [
         1.0f32, 0.0f32, 0.0f32, 0.0f32,
         0.0f32, 1.0f32, 0.0f32, 0.0f32,
@@ -50,7 +136,8 @@ priv fn mat4_identity() -> [f32; 16] {
     ]
 }
 
-priv fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+/// Column-major 4x4 matrix multiplication (`a * b`).
+pub fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
     let out = mat4_identity()
     for col in 0u64..4u64 {
         for row in 0u64..4u64 {
@@ -64,8 +151,12 @@ priv fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
     out
 }
 
-/// Build a column-major TRS matrix from position `(px, py, pz)` and quaternion `(qw, qx, qy, qz)`.
-priv fn mat4_from_pos_quat(px: f32, py: f32, pz: f32, qw: f32, qx: f32, qy: f32, qz: f32) -> [f32; 16] {
+/// Build a column-major TRS matrix from position `(px, py, pz)`, unit quaternion `(qw, qx, qy, qz)`, and uniform `scale`.
+pub fn mat4_from_pos_quat_scale(
+    px: f32, py: f32, pz: f32,
+    qw: f32, qx: f32, qy: f32, qz: f32,
+    scale: f32,
+) -> [f32; 16] {
     let xx = qx * qx
     let yy = qy * qy
     let zz = qz * qz
@@ -77,11 +168,16 @@ priv fn mat4_from_pos_quat(px: f32, py: f32, pz: f32, qw: f32, qx: f32, qy: f32,
     let wz = qw * qz
 
     [
-        1.0f32 - 2.0f32 * (yy + zz), 2.0f32 * (xy + wz),          2.0f32 * (xz - wy),          0.0f32,
-        2.0f32 * (xy - wz),          1.0f32 - 2.0f32 * (xx + zz), 2.0f32 * (yz + wx),          0.0f32,
-        2.0f32 * (xz + wy),          2.0f32 * (yz - wx),          1.0f32 - 2.0f32 * (xx + yy), 0.0f32,
-        px,                          py,                          pz,                          1.0f32,
+        (1.0f32 - 2.0f32 * (yy + zz)) * scale, (2.0f32 * (xy + wz)) * scale,          (2.0f32 * (xz - wy)) * scale,          0.0f32,
+        (2.0f32 * (xy - wz)) * scale,          (1.0f32 - 2.0f32 * (xx + zz)) * scale, (2.0f32 * (yz + wx)) * scale,          0.0f32,
+        (2.0f32 * (xz + wy)) * scale,          (2.0f32 * (yz - wx)) * scale,          (1.0f32 - 2.0f32 * (xx + yy)) * scale, 0.0f32,
+        px,                                    py,                                    pz,                                    1.0f32,
     ]
+}
+
+/// Build a column-major rigid TRS matrix from position and quaternion `(w, x, y, z)`.
+pub fn mat4_from_pos_quat(px: f32, py: f32, pz: f32, qw: f32, qx: f32, qy: f32, qz: f32) -> [f32; 16] {
+    mat4_from_pos_quat_scale(px, py, pz, qw, qx, qy, qz, 1.0f32)
 }
 
 priv fn transform_point(m: [f32; 16], x: f32, y: f32, z: f32) -> (f32, f32, f32) {
@@ -100,6 +196,21 @@ priv fn transform_normal(m: [f32; 16], x: f32, y: f32, z: f32) -> (f32, f32, f32
         (ox / len, oy / len, oz / len)
     } else {
         (0.0f32, 0.0f32, 1.0f32)
+    }
+}
+
+/// Decode an Odyssey 32-bit packed quaternion (`ncols == 2` in controller 20) into `(w, x, y, z)`.
+pub fn decode_compressed_quat(packed: u32) -> (f32, f32, f32, f32) {
+    let x = ((packed & 0x7FFu32).to_f32() / 1023.0f32) - 1.0f32
+    let y = (((packed >> 11u32) & 0x7FFu32).to_f32() / 1023.0f32) - 1.0f32
+    let z = (((packed >> 22u32) & 0x3FFu32).to_f32() / 511.0f32) - 1.0f32
+    let sq = x * x + y * y + z * z
+    if sq < 1.0f32 {
+        let w = std.f32.sqrt(1.0f32 - sq)
+        (w, x, y, z)
+    } else {
+        let inv = 1.0f32 / std.f32.sqrt(sq)
+        (0.0f32, x * inv, y * inv, z * inv)
     }
 }
 
@@ -142,30 +253,101 @@ priv fn read_mdl_node_names(mdl: [u8]) -> Vec<str> fails { FormatError } {
     out
 }
 
+/// Parse the bone-slot -> `node_num` mapping from an `MDL_NODE_SKIN` header.
+priv fn read_skin_bone_table(mdl: [u8], sk: u64) -> Vec<u16> fails { FormatError } {
+    let bone_map_off = read_u32_le_at(mdl, sk + 20u64)?.to_u64()
+    let bone_map_cnt = read_u32_le_at(mdl, sk + 24u64)?.to_u64()
+
+    let max_slot: u64 = 0u64
+    let slots = Vec.with_capacity<u16>(32u64)
+    for _i in 0u64..32u64 {
+        slots.push(0xFFFFu16)
+    }
+
+    if bone_map_off > 0u64 && bone_map_cnt > 0u64 && MDL_BASE + bone_map_off + bone_map_cnt * 4u64 <= mdl.len() {
+        for nn in 0u64..bone_map_cnt {
+            let slot_f = read_f32_le_at(mdl, MDL_BASE + bone_map_off + nn * 4u64)?
+            if slot_f >= 0.0f32 && slot_f < 32.0f32 {
+                let s = (slot_f + 0.5f32).to_u64()
+                if s < 32u64 {
+                    slots[s] = nn.to_u16()
+                    if s + 1u64 > max_slot {
+                        max_slot = s + 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to the 16-entry `bone_node_idx[16]` table at `sk + 64`.
+    if max_slot == 0u64 && sk + 96u64 <= mdl.len() {
+        for s in 0u64..16u64 {
+            let nn = read_u16_le_at(mdl, sk + 64u64 + s * 2u64)?
+            slots[s] = nn
+        }
+        max_slot = 16u64
+    }
+
+    let out = Vec.with_capacity<u16>(max_slot)
+    for s in 0u64..max_slot {
+        out.push(slots[s])
+    }
+    out
+}
+
+/// Read bind-pose `MDL_CTRL_ALPHA` (type 132) from a geometry node header's controller list, defaulting to `1.0`.
+priv fn read_node_bind_alpha(mdl: [u8], abs: u64) -> f32 fails { FormatError } {
+    let ctrl_off = read_u32_le_at(mdl, abs + 56u64)?.to_u64()
+    let ctrl_cnt = read_u32_le_at(mdl, abs + 60u64)?.to_u64()
+    let data_off = read_u32_le_at(mdl, abs + 68u64)?.to_u64()
+    let data_cnt = read_u32_le_at(mdl, abs + 72u64)?.to_u64()
+    let c_abs = MDL_BASE + ctrl_off
+    let d_abs = MDL_BASE + data_off
+    if ctrl_off == 0u64 || ctrl_cnt == 0u64 || c_abs + ctrl_cnt * 16u64 > mdl.len()
+        || data_off == 0u64 || d_abs + data_cnt * 4u64 > mdl.len()
+    {
+        return 1.0f32
+    }
+    for ci in 0u64..ctrl_cnt {
+        let cb = c_abs + ci * 16u64
+        let ctype = read_u32_le_at(mdl, cb)?
+        let nrows = read_u16_le_at(mdl, cb + 6u64)?.to_u64()
+        let dstart = read_u16_le_at(mdl, cb + 10u64)?.to_u64()
+        let ncols = (mdl[cb + 12u64] & 0x0Fu8).to_u64()
+        if ctype == MDL_CTRL_ALPHA && nrows > 0u64 && ncols == 1u64 && dstart < data_cnt {
+            return read_f32_le_at(mdl, d_abs + dstart * 4u64)?
+        }
+    }
+    1.0f32
+}
+
 priv fn walk_mdl_node(
     mdl: [u8],
     mdx: [u8],
     node_off: u64,
+    parent_idx: i32,
     parent_mat: [f32; 16],
     is_kotor2: bool,
     node_names: [str],
     depth: u32,
+    mut nodes: Vec<MdlNode>,
     mut meshes: Vec<MdlSubMesh>,
-) fails { FormatError } {
+) -> i32 fails { FormatError } {
     if depth > 64u32 || node_off == 0u64 {
-        return
+        return -1i32
     }
     let abs = MDL_BASE + node_off
     if abs + 80u64 > mdl.len() {
-        return
+        return -1i32
     }
 
     let node_type = read_u16_le_at(mdl, abs)?
-    let node_num = read_u16_le_at(mdl, abs + 4u64)?.to_u64()
+    let node_num_u16 = read_u16_le_at(mdl, abs + 4u64)?
+    let node_num = node_num_u16.to_u64()
     let px = read_f32_le_at(mdl, abs + 16u64)?
     let py = read_f32_le_at(mdl, abs + 20u64)?
     let pz = read_f32_le_at(mdl, abs + 24u64)?
-    // Odyssey MDL stores orientation quaternions as (w, x, y, z).
+    // Odyssey MDL node headers store orientation quaternions as (w, x, y, z).
     let qw = read_f32_le_at(mdl, abs + 28u64)?
     let qx = read_f32_le_at(mdl, abs + 32u64)?
     let qy = read_f32_le_at(mdl, abs + 36u64)?
@@ -180,8 +362,24 @@ priv fn walk_mdl_node(
         "node_$node_num"
     }
 
+    let bind_alpha = read_node_bind_alpha(mdl, abs)?
+    let my_idx = nodes.len().to_u32()
+    nodes.push(MdlNode {
+        node_num: node_num_u16,
+        parent_idx,
+        name: node_name.clone(),
+        node_type,
+        pos: [px, py, pz],
+        orient: [qw, qx, qy, qz],
+        bind_world: world_mat,
+        alpha: bind_alpha,
+        children: Vec.new<u32>(),
+        mesh_idx: -1i32,
+    })
+
     // Parse Trimesh (including Skin/Dangly base geometry, excluding invisible AABB walkmesh nodes).
     let is_trimesh = (node_type & MDL_NODE_TRIMESH) != 0u16
+    let is_skin_node = (node_type & MDL_NODE_SKIN) != 0u16
     let is_aabb = (node_type & MDL_NODE_AABB) != 0u16
     let is_saber = (node_type & MDL_NODE_SABER) != 0u16
     let trimesh_hdr_size: u64 = if is_kotor2 { 340u64 } else { 332u64 }
@@ -211,11 +409,27 @@ priv fn walk_mdl_node(
         let mdx_data_off = read_u32_le_at(mdl, mdx_data_off_pos)?.to_u64()
         let mdl_verts_off = read_u32_le_at(mdl, mdl_verts_off_pos)?.to_u64()
 
+        // Optional skinning header immediately following the trimesh header.
+        let sk_abs = tm + trimesh_hdr_size
+        let has_skin_hdr = is_skin_node && sk_abs + 96u64 <= mdl.len()
+        let mdx_weights_off: i32 = if has_skin_hdr { read_i32_le_at(mdl, sk_abs + 12u64)? } else { -1i32 }
+        let mdx_bone_idx_off: i32 = if has_skin_hdr { read_i32_le_at(mdl, sk_abs + 16u64)? } else { -1i32 }
+        let bone_node_nums = if has_skin_hdr { read_skin_bone_table(mdl, sk_abs)? } else { Vec.new<u16>() }
+        let can_skin = has_skin_hdr
+            && !bone_node_nums.is_empty()
+            && mdx_weights_off >= 0i32
+            && mdx_bone_idx_off >= 0i32
+            && (mdx_weights_off.to_u64() + 16u64) <= mdx_stride
+            && (mdx_bone_idx_off.to_u64() + 16u64) <= mdx_stride
+
         if render && vert_count > 0u64 && faces_count > 0u64 {
             let verts = Vec.with_capacity<f32>(vert_count * 10u64)
+            let local_verts = Vec.with_capacity<f32>(vert_count * 10u64)
+            let skin_verts = if can_skin { Vec.with_capacity<f32>(vert_count * 18u64) } else { Vec.new<f32>() }
             let use_mdx = mdx_stride > 0u64
                 && mdx_data_off != 0xFFFF_FFFFu64
                 && mdx_data_off + vert_count * mdx_stride <= mdx.len()
+            let max_bone_slot = bone_node_nums.len().to_f32()
 
             if use_mdx {
                 for vi in 0u64..vert_count {
@@ -266,6 +480,67 @@ priv fn walk_mdl_node(
                     verts.push(v0)
                     verts.push(u1)
                     verts.push(v1)
+
+                    local_verts.push(vx)
+                    local_verts.push(vy)
+                    local_verts.push(vz)
+                    local_verts.push(nx)
+                    local_verts.push(ny)
+                    local_verts.push(nz)
+                    local_verts.push(u0)
+                    local_verts.push(v0)
+                    local_verts.push(u1)
+                    local_verts.push(v1)
+
+                    if can_skin {
+                        let woff = vbase + mdx_weights_off.to_u64()
+                        let boff = vbase + mdx_bone_idx_off.to_u64()
+                        let bw0 = read_f32_le_at(mdx, woff)?
+                        let bw1 = read_f32_le_at(mdx, woff + 4u64)?
+                        let bw2 = read_f32_le_at(mdx, woff + 8u64)?
+                        let bw3 = read_f32_le_at(mdx, woff + 12u64)?
+                        let bi0 = read_f32_le_at(mdx, boff)?
+                        let bi1 = read_f32_le_at(mdx, boff + 4u64)?
+                        let bi2 = read_f32_le_at(mdx, boff + 8u64)?
+                        let bi3 = read_f32_le_at(mdx, boff + 12u64)?
+
+                        if bi0 < 0.0f32 || bi0 >= max_bone_slot { bi0 = 0.0f32; bw0 = 0.0f32 }
+                        if bi1 < 0.0f32 || bi1 >= max_bone_slot { bi1 = 0.0f32; bw1 = 0.0f32 }
+                        if bi2 < 0.0f32 || bi2 >= max_bone_slot { bi2 = 0.0f32; bw2 = 0.0f32 }
+                        if bi3 < 0.0f32 || bi3 >= max_bone_slot { bi3 = 0.0f32; bw3 = 0.0f32 }
+                        let wsum = bw0 + bw1 + bw2 + bw3
+                        if wsum > 0.0001f32 {
+                            bw0 = bw0 / wsum
+                            bw1 = bw1 / wsum
+                            bw2 = bw2 / wsum
+                            bw3 = bw3 / wsum
+                        } else {
+                            bi0 = 0.0f32
+                            bw0 = 1.0f32
+                            bw1 = 0.0f32
+                            bw2 = 0.0f32
+                            bw3 = 0.0f32
+                        }
+
+                        skin_verts.push(vx)
+                        skin_verts.push(vy)
+                        skin_verts.push(vz)
+                        skin_verts.push(nx)
+                        skin_verts.push(ny)
+                        skin_verts.push(nz)
+                        skin_verts.push(u0)
+                        skin_verts.push(v0)
+                        skin_verts.push(u1)
+                        skin_verts.push(v1)
+                        skin_verts.push(bi0)
+                        skin_verts.push(bi1)
+                        skin_verts.push(bi2)
+                        skin_verts.push(bi3)
+                        skin_verts.push(bw0)
+                        skin_verts.push(bw1)
+                        skin_verts.push(bw2)
+                        skin_verts.push(bw3)
+                    }
                 }
             } else if mdl_verts_off > 0u64 && MDL_BASE + mdl_verts_off + vert_count * 12u64 <= mdl.len() {
                 for vi in 0u64..vert_count {
@@ -284,6 +559,17 @@ priv fn walk_mdl_node(
                     verts.push(0.0f32)
                     verts.push(0.0f32)
                     verts.push(0.0f32)
+
+                    local_verts.push(vx)
+                    local_verts.push(vy)
+                    local_verts.push(vz)
+                    local_verts.push(0.0f32)
+                    local_verts.push(0.0f32)
+                    local_verts.push(1.0f32)
+                    local_verts.push(0.0f32)
+                    local_verts.push(0.0f32)
+                    local_verts.push(0.0f32)
+                    local_verts.push(0.0f32)
                 }
             }
 
@@ -304,14 +590,23 @@ priv fn walk_mdl_node(
             }
 
             if !indices.is_empty() {
+                let mesh_idx = meshes.len().to_i32()
+                nodes[my_idx.to_u64()].mesh_idx = mesh_idx
+                let is_skinned = !skin_verts.is_empty() && !bone_node_nums.is_empty()
                 meshes.push(MdlSubMesh {
-                    node_name,
+                    node_name: node_name.clone(),
+                    owner_node_idx: my_idx,
                     diffuse_tex,
                     lightmap_tex,
                     has_lightmap,
                     render,
+                    alpha: bind_alpha,
                     transparency_hint,
+                    is_skinned,
                     vertices: move verts,
+                    local_vertices: move local_verts,
+                    skin_vertices: move skin_verts,
+                    bone_node_nums: move bone_node_nums,
                     indices: move indices,
                 })
             }
@@ -325,9 +620,202 @@ priv fn walk_mdl_node(
     if children_off > 0u64 && children_count > 0u64 && ch_abs + children_count * 4u64 <= mdl.len() {
         for ci in 0u64..children_count {
             let child_off = read_u32_le_at(mdl, ch_abs + ci * 4u64)?.to_u64()
-            walk_mdl_node(mdl, mdx, child_off, world_mat, is_kotor2, node_names, depth + 1u32, mut meshes)?
+            let child_idx = walk_mdl_node(
+                mdl,
+                mdx,
+                child_off,
+                my_idx.to_i32(),
+                world_mat,
+                is_kotor2,
+                node_names,
+                depth + 1u32,
+                mut nodes,
+                mut meshes,
+            )?
+            if child_idx >= 0i32 {
+                nodes[my_idx.to_u64()].children.push(child_idx.to_u32())
+            }
         }
     }
+
+    my_idx.to_i32()
+}
+
+/// Recursively parse animation controller tracks for an animation's node hierarchy.
+priv fn walk_anim_node(
+    mdl: [u8],
+    node_off: u64,
+    node_names: [str],
+    depth: u32,
+    mut out: Vec<MdlAnimNode>,
+) fails { FormatError } {
+    if depth > 64u32 || node_off == 0u64 {
+        return
+    }
+    let abs = MDL_BASE + node_off
+    if abs + 80u64 > mdl.len() {
+        return
+    }
+
+    let node_num = read_u16_le_at(mdl, abs + 4u64)?.to_u64()
+    let node_name = if node_num < node_names.len() {
+        node_names[node_num].clone()
+    } else {
+        "node_$node_num"
+    }
+
+    let ctrl_off = read_u32_le_at(mdl, abs + 56u64)?.to_u64()
+    let ctrl_cnt = read_u32_le_at(mdl, abs + 60u64)?.to_u64()
+    let data_off = read_u32_le_at(mdl, abs + 68u64)?.to_u64()
+    let data_cnt = read_u32_le_at(mdl, abs + 72u64)?.to_u64()
+
+    let pos_keys = Vec.new<MdlKeyVec3>()
+    let orient_keys = Vec.new<MdlKeyQuat>()
+    let scale_keys = Vec.new<MdlKeyF32>()
+    let alpha_keys = Vec.new<MdlKeyF32>()
+
+    let c_abs = MDL_BASE + ctrl_off
+    let d_abs = MDL_BASE + data_off
+    if ctrl_off > 0u64 && ctrl_cnt > 0u64 && c_abs + ctrl_cnt * 16u64 <= mdl.len()
+        && data_off > 0u64 && d_abs + data_cnt * 4u64 <= mdl.len()
+    {
+        for ci in 0u64..ctrl_cnt {
+            let cb = c_abs + ci * 16u64
+            let ctype = read_u32_le_at(mdl, cb)?
+            let nrows = read_u16_le_at(mdl, cb + 6u64)?.to_u64()
+            let tstart = read_u16_le_at(mdl, cb + 8u64)?.to_u64()
+            let dstart = read_u16_le_at(mdl, cb + 10u64)?.to_u64()
+            let ncols_raw = mdl[cb + 12u64]
+            let is_bezier = (ncols_raw & 0x10u8) != 0u8
+            let ncols = (ncols_raw & 0x0Fu8).to_u64()
+
+            if nrows == 0u64 || tstart + nrows > data_cnt {
+                continue
+            }
+
+            if ctype == MDL_CTRL_POSITION && ncols == 3u64 {
+                let stride: u64 = if is_bezier { 9u64 } else { 3u64 }
+                if dstart + nrows * stride <= data_cnt {
+                    for r in 0u64..nrows {
+                        let t = read_f32_le_at(mdl, d_abs + (tstart + r) * 4u64)?
+                        let base = d_abs + (dstart + r * stride) * 4u64
+                        let x = read_f32_le_at(mdl, base)?
+                        let y = read_f32_le_at(mdl, base + 4u64)?
+                        let z = read_f32_le_at(mdl, base + 8u64)?
+                        pos_keys.push(MdlKeyVec3 { time: t, x, y, z })
+                    }
+                }
+            } else if ctype == MDL_CTRL_ORIENTATION && ncols == 4u64 {
+                // Odyssey controller 20 (ncols == 4) stores quaternions as (x, y, z, w).
+                if dstart + nrows * 4u64 <= data_cnt {
+                    for r in 0u64..nrows {
+                        let t = read_f32_le_at(mdl, d_abs + (tstart + r) * 4u64)?
+                        let base = d_abs + (dstart + r * 4u64) * 4u64
+                        let qx = read_f32_le_at(mdl, base)?
+                        let qy = read_f32_le_at(mdl, base + 4u64)?
+                        let qz = read_f32_le_at(mdl, base + 8u64)?
+                        let qw = read_f32_le_at(mdl, base + 12u64)?
+                        orient_keys.push(MdlKeyQuat { time: t, w: qw, x: qx, y: qy, z: qz })
+                    }
+                }
+            } else if ctype == MDL_CTRL_ORIENTATION && ncols == 2u64 {
+                // Compressed 32-bit packed quaternion (11/11/10 bits).
+                if dstart + nrows <= data_cnt {
+                    for r in 0u64..nrows {
+                        let t = read_f32_le_at(mdl, d_abs + (tstart + r) * 4u64)?
+                        let packed = read_u32_le_at(mdl, d_abs + (dstart + r) * 4u64)?
+                        let q = decode_compressed_quat(packed)
+                        orient_keys.push(MdlKeyQuat { time: t, w: q.0, x: q.1, y: q.2, z: q.3 })
+                    }
+                }
+            } else if ctype == MDL_CTRL_SCALE && ncols == 1u64 {
+                if dstart + nrows <= data_cnt {
+                    for r in 0u64..nrows {
+                        let t = read_f32_le_at(mdl, d_abs + (tstart + r) * 4u64)?
+                        let val = read_f32_le_at(mdl, d_abs + (dstart + r) * 4u64)?
+                        scale_keys.push(MdlKeyF32 { time: t, val })
+                    }
+                }
+            } else if ctype == MDL_CTRL_ALPHA && ncols == 1u64 {
+                if dstart + nrows <= data_cnt {
+                    for r in 0u64..nrows {
+                        let t = read_f32_le_at(mdl, d_abs + (tstart + r) * 4u64)?
+                        let val = read_f32_le_at(mdl, d_abs + (dstart + r) * 4u64)?
+                        alpha_keys.push(MdlKeyF32 { time: t, val })
+                    }
+                }
+            }
+        }
+    }
+
+    if !pos_keys.is_empty() || !orient_keys.is_empty() || !scale_keys.is_empty() || !alpha_keys.is_empty() {
+        out.push(MdlAnimNode {
+            node_name,
+            pos_keys,
+            orient_keys,
+            scale_keys,
+            alpha_keys,
+        })
+    }
+
+    let children_off = read_u32_le_at(mdl, abs + 44u64)?.to_u64()
+    let children_count = read_u32_le_at(mdl, abs + 48u64)?.to_u64()
+    let ch_abs = MDL_BASE + children_off
+    if children_off > 0u64 && children_count > 0u64 && ch_abs + children_count * 4u64 <= mdl.len() {
+        for ci in 0u64..children_count {
+            let child_off = read_u32_le_at(mdl, ch_abs + ci * 4u64)?.to_u64()
+            walk_anim_node(mdl, child_off, node_names, depth + 1u32, mut out)?
+        }
+    }
+}
+
+/// Parse all animation headers stored in the MDL's animation pointer array (`MDL_BASE + 88`).
+priv fn read_mdl_animations(mdl: [u8], node_names: [str]) -> Vec<MdlAnimation> fails { FormatError } {
+    let anim_off = read_u32_le_at(mdl, MDL_BASE + 88u64)?.to_u64()
+    let anim_cnt = read_u32_le_at(mdl, MDL_BASE + 92u64)?.to_u64()
+    let out = Vec.with_capacity<MdlAnimation>(anim_cnt)
+    if anim_off == 0u64 || anim_cnt == 0u64 || MDL_BASE + anim_off + anim_cnt * 4u64 > mdl.len() {
+        return out
+    }
+
+    for ai in 0u64..anim_cnt {
+        let ptr = read_u32_le_at(mdl, MDL_BASE + anim_off + ai * 4u64)?.to_u64()
+        let abs = MDL_BASE + ptr
+        if ptr == 0u64 || abs + 136u64 > mdl.len() {
+            continue
+        }
+        let name = read_resref_bytes(mdl[abs + 8u64..abs + 40u64])
+        let root_node_off = read_u32_le_at(mdl, abs + 40u64)?.to_u64()
+        let length = read_f32_le_at(mdl, abs + 80u64)?
+        let transition_time = read_f32_le_at(mdl, abs + 84u64)?
+        let anim_root = read_resref_bytes(mdl[abs + 88u64..abs + 120u64])
+        let ev_off = read_u32_le_at(mdl, abs + 120u64)?.to_u64()
+        let ev_cnt = read_u32_le_at(mdl, abs + 124u64)?.to_u64()
+
+        let events = Vec.with_capacity<MdlAnimEvent>(ev_cnt)
+        let ev_abs = MDL_BASE + ev_off
+        if ev_off > 0u64 && ev_cnt > 0u64 && ev_abs + ev_cnt * 36u64 <= mdl.len() {
+            for ei in 0u64..ev_cnt {
+                let eb = ev_abs + ei * 36u64
+                let etime = read_f32_le_at(mdl, eb)?
+                let ename = read_resref_bytes(mdl[eb + 4u64..eb + 36u64])
+                events.push(MdlAnimEvent { time: etime, name: ename })
+            }
+        }
+
+        let nodes = Vec.new<MdlAnimNode>()
+        walk_anim_node(mdl, root_node_off, node_names, 0u32, mut nodes)?
+        out.push(MdlAnimation {
+            name,
+            length,
+            transition_time,
+            anim_root,
+            events,
+            nodes,
+        })
+    }
+
+    out
 }
 
 /// Parse an Odyssey binary `.mdl` + `.mdx` model pair.
@@ -359,8 +847,21 @@ pub fn parse_mdl(mdl: [u8], mdx: [u8], profile: GameProfile) -> MdlModel fails {
     let supermodel = read_resref_bytes(mdl[MDL_BASE + 136u64..MDL_BASE + 168u64])
     let node_names = read_mdl_node_names(mdl)?
 
+    let nodes = Vec.new<MdlNode>()
     let meshes = Vec.new<MdlSubMesh>()
-    walk_mdl_node(mdl, mdx, root_node_off, mat4_identity(), is_kotor2, node_names.view_of(), 0u32, mut meshes)?
+    let _root_idx = walk_mdl_node(
+        mdl,
+        mdx,
+        root_node_off,
+        -1i32,
+        mat4_identity(),
+        is_kotor2,
+        node_names.view_of(),
+        0u32,
+        mut nodes,
+        mut meshes,
+    )?
+    let animations = read_mdl_animations(mdl, node_names.view_of())?
 
     MdlModel {
         name,
@@ -369,6 +870,8 @@ pub fn parse_mdl(mdl: [u8], mdx: [u8], profile: GameProfile) -> MdlModel fails {
         node_count,
         bb_min,
         bb_max,
+        nodes,
         meshes,
+        animations,
     }
 }

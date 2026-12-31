@@ -1,0 +1,100 @@
+namespace klotor
+
+/// Detected underlying container after stripping KotOR Miles Sound System wrapper headers.
+@derive(Copy, Eq, Show)
+pub enum AudioContainer {
+    RiffWav
+    RawMp3
+    OggVorbis
+    Unknown
+}
+
+/// Normalized audio payload slice descriptor (pure offset/length view into raw bytes).
+@derive(Copy, Eq, Show)
+pub struct NormalizedAudio {
+    pub container: AudioContainer
+    pub header_stripped: u64
+    pub payload_offset: u64
+    pub payload_len: u64
+}
+
+priv fn is_mp3_frame_sync(data: [u8], off: u64) -> bool {
+    if off + 2u64 > data.len() {
+        return false
+    }
+    data[off] == 0xFFu8 && (data[off + 1u64] & 0xE0u8) == 0xE0u8
+}
+
+/// Strip KotOR / Miles Sound System fake wrapper headers so FFmpeg can decode every
+/// `sounds.bif`, `streamsounds/`, `streammusic/`, `streamvoice/`, and mod `.wav`/`.mp3` file.
+///
+/// Known KotOR 2 header variants:
+/// - **470-byte fake MP3 header** (`sounds.bif` SFX): starts with `\xFF\xF3` (`LAME3.93...`)
+///   with a real `RIFF....WAVE` header beginning at byte `470`.
+/// - **58-byte fake WAV header** (`streammusic/*.wav`, `streamvoice/*/*.wav`): starts with
+///   `RIFF` + chunk size `50` (`0x32`) + `WAVEfmt ` followed by raw MP3 frames at byte `58`.
+/// - **Standard RIFF/WAVE** (PCM or IMA-ADPCM): begins at byte `0`.
+/// - **Raw MP3 / ID3 / Ogg** (`streamsounds/*.wav`, TSLRCM `.mp3`): begins at byte `0`.
+pub fn normalize_miles_audio(data: [u8]) -> NormalizedAudio fails { FormatError } {
+    if data.len() < 4u64 {
+        fail .Truncated
+    }
+
+    // 1. 470-byte Miles SFX fake MP3 prefix wrapping a real RIFF/WAVE payload.
+    if data.len() >= 482u64 && is_mp3_frame_sync(data, 0u64) && match_magic4(data, 470u64, b"RIFF") {
+        return NormalizedAudio {
+            container: .RiffWav,
+            header_stripped: 470u64,
+            payload_offset: 470u64,
+            payload_len: data.len() - 470u64,
+        }
+    }
+
+    // 2. 58-byte Miles fake RIFF/WAVE prefix (RIFF size == 50 / 0x32) wrapping raw MP3.
+    if data.len() >= 60u64 && match_magic4(data, 0u64, b"RIFF") && match_magic4(data, 8u64, b"WAVE") {
+        let riff_size = read_u32_le_at(data, 4u64)?
+        if riff_size == 50u32 {
+            return NormalizedAudio {
+                container: .RawMp3,
+                header_stripped: 58u64,
+                payload_offset: 58u64,
+                payload_len: data.len() - 58u64,
+            }
+        }
+        return NormalizedAudio {
+            container: .RiffWav,
+            header_stripped: 0u64,
+            payload_offset: 0u64,
+            payload_len: data.len(),
+        }
+    }
+
+    // 3. Raw MP3 or ID3-tagged MP3.
+    if is_mp3_frame_sync(data, 0u64)
+        || (data.len() >= 3u64 && data[0] == 73u8 && data[1] == 68u8 && data[2] == 51u8)
+    {
+        return NormalizedAudio {
+            container: .RawMp3,
+            header_stripped: 0u64,
+            payload_offset: 0u64,
+            payload_len: data.len(),
+        }
+    }
+
+    // 4. Ogg container (used by some mods).
+    if match_magic4(data, 0u64, b"OggS") {
+        return NormalizedAudio {
+            container: .OggVorbis,
+            header_stripped: 0u64,
+            payload_offset: 0u64,
+            payload_len: data.len(),
+        }
+    }
+
+    NormalizedAudio {
+        container: .Unknown,
+        header_stripped: 0u64,
+        payload_offset: 0u64,
+        payload_len: data.len(),
+    }
+}

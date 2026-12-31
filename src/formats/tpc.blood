@@ -437,7 +437,7 @@ pub fn parse_tga(data: [u8]) -> DecodedTexture fails { FormatError } {
     DecodedTexture {
         width: w,
         height: h,
-        encoding: 4u8,
+        encoding: if bpp == 32u8 { 4u8 } else { 2u8 },
         alpha_test: 0.0f32,
         blending_additive: false,
         blending_punchthrough: false,

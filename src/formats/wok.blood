@@ -9,6 +9,23 @@ pub struct WokFace {
     pub material: u32
 }
 
+/// Spatial AABB tree node stored in a `BWM V1.0` `.wok` walkmesh (44 bytes on disk).
+@derive(Copy, Show)
+pub struct WokAabbNode {
+    pub min_x: f32
+    pub min_y: f32
+    pub min_z: f32
+    pub max_x: f32
+    pub max_y: f32
+    pub max_z: f32
+    /// Face index when `>= 0` (leaf node); `-1` for internal split nodes.
+    pub leaf_face: i32
+    /// 0-based child node index (`0xFFFF_FFFF` or `0` = none).
+    pub left: u32
+    /// 0-based child node index (`0xFFFF_FFFF` or `0` = none).
+    pub right: u32
+}
+
 /// Parsed Odyssey walkmesh (`BWM V1.0`).
 pub struct WokMesh {
     pub walkmesh_type: u32
@@ -16,6 +33,9 @@ pub struct WokMesh {
     pub vertices: Vec<f32>
     pub faces: Vec<WokFace>
     pub aabb_count: u32
+    pub aabb_nodes: Vec<WokAabbNode>
+    /// Adjacent face indices per walkable face edge (`adj_count * 3`, `-1` = perimeter edge).
+    pub adjacencies: Vec<i32>
 }
 
 /// Return true if a KotOR 2 walkmesh surface material ID is walkable (dirt, grass, stone,
@@ -27,7 +47,7 @@ pub fn wok_material_is_walkable(mat: u32) -> bool {
     }
 }
 
-/// Parse a `BWM V1.0` walkmesh (`.wok`, `.pwk`, `.dwk`).
+/// Parse a `BWM V1.0` walkmesh (`.wok`, `.pwk`, `.dwk`), including optional AABB tree and edge adjacencies.
 pub fn parse_wok(data: [u8]) -> WokMesh fails { FormatError } {
     if data.len() < 136u64 {
         fail .Truncated
@@ -47,6 +67,9 @@ pub fn parse_wok(data: [u8]) -> WokMesh fails { FormatError } {
     let face_off = read_u32_le_at(data, 84u64)?.to_u64()
     let mat_off = read_u32_le_at(data, 88u64)?.to_u64()
     let aabb_count = read_u32_le_at(data, 100u64)?
+    let aabb_off = read_u32_le_at(data, 104u64)?.to_u64()
+    let adj_count = read_u32_le_at(data, 112u64)?.to_u64()
+    let adj_off = read_u32_le_at(data, 116u64)?.to_u64()
 
     if vert_off + vert_count * 12u64 > data.len()
         || face_off + face_count * 12u64 > data.len()
@@ -73,5 +96,41 @@ pub fn parse_wok(data: [u8]) -> WokMesh fails { FormatError } {
         faces.push(WokFace { v0, v1, v2, material })
     }
 
-    WokMesh { walkmesh_type, vertices, faces, aabb_count }
+    let aabb_nodes = Vec.new<WokAabbNode>()
+    let ac = aabb_count.to_u64()
+    if ac > 0u64 && aabb_off > 0u64 && aabb_off + ac * 44u64 <= data.len() {
+        for i in 0u64..ac {
+            let noff = aabb_off + i * 44u64
+            let min_x = read_f32_le_at(data, noff)?
+            let min_y = read_f32_le_at(data, noff + 4u64)?
+            let min_z = read_f32_le_at(data, noff + 8u64)?
+            let max_x = read_f32_le_at(data, noff + 12u64)?
+            let max_y = read_f32_le_at(data, noff + 16u64)?
+            let max_z = read_f32_le_at(data, noff + 20u64)?
+            let leaf_face = read_i32_le_at(data, noff + 24u64)?
+            // +28 = unk (u32), +32 = split_plane (u32)
+            let left = read_u32_le_at(data, noff + 36u64)?
+            let right = read_u32_le_at(data, noff + 40u64)?
+            aabb_nodes.push(WokAabbNode {
+                min_x,
+                min_y,
+                min_z,
+                max_x,
+                max_y,
+                max_z,
+                leaf_face,
+                left,
+                right,
+            })
+        }
+    }
+
+    let adjacencies = Vec.new<i32>()
+    if adj_count > 0u64 && adj_off > 0u64 && adj_off + adj_count * 12u64 <= data.len() {
+        for i in 0u64..(adj_count * 3u64) {
+            adjacencies.push(read_i32_le_at(data, adj_off + i * 4u64)?)
+        }
+    }
+
+    WokMesh { walkmesh_type, vertices, faces, aabb_count, aabb_nodes, adjacencies }
 }
